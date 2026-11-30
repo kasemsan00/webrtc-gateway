@@ -516,3 +516,87 @@ func TestBuildAuxSDPSectionDropsCameraParameterSetsAndRTCPPort(t *testing.T) {
 		t.Fatal("no primary video section means no auxiliary section")
 	}
 }
+
+func TestAuxRejectCacheIsScopedPerRemotePeer(t *testing.T) {
+	rig := newAuxStreamRig(t)
+	rig.respond = func(req *sip.Request) (*sip.Response, error) { return answerMirroring(req, 20000, 20002, 0) }
+
+	// Calling legacy peer 2002 refuses 2nd video -> cached for 2002 only.
+	assertOutcome(t, rig.srv.OpenScreenStream(rig.sess), "rejected", "not_supported")
+	assertOutcome(t, rig.srv.OpenScreenStream(rig.sess), "rejected", "not_supported")
+	if len(rig.requests) != 1 {
+		t.Fatalf("expected cached rejection for same peer 2002, got %d requests", len(rig.requests))
+	}
+
+	// A new call on the SAME trunk to a multiVideo-capable peer 3003 must NOT hit peer 2002's cache.
+	other := &session.Session{ID: "aux-stream-other", RTPBufferSize: 2048, State: session.StateActive}
+	other.SetCallInfo("outbound", "sip:1001@203.0.113.20:5060", "sip:3003@203.0.113.20:5060", "call-aux-other")
+	other.SetSIPDialogState("local-tag-2", "remote-tag-2", "<sip:3003@203.0.113.20:5060>", "203.0.113.20", 5060, 7, nil)
+	other.SetSIPAuthContext("trunk", "", 42, "203.0.113.20", "1001", "secret", 5060)
+	other.SetRTPConnection(nil, 12000)
+	other.SetAsteriskEndpoints(
+		&net.UDPAddr{IP: net.ParseIP("10.0.0.5"), Port: 20000},
+		&net.UDPAddr{IP: net.ParseIP("10.0.0.5"), Port: 20002},
+	)
+	t.Cleanup(func() { other.CloseMediaTransports() })
+
+	rig.respond = func(req *sip.Request) (*sip.Response, error) { return answerMirroring(req, 20000, 20002, 20008) }
+	assertOutcome(t, rig.srv.OpenScreenStream(other), "ok", "")
+	if len(rig.requests) != 2 {
+		t.Fatalf("expected fresh re-INVITE for different peer 3003, got %d requests", len(rig.requests))
+	}
+}
+
+func TestSimultaneousShareGlareYieldsInboundThenUpgradesToSendrecv(t *testing.T) {
+	rig := newAuxStreamRig(t)
+	notifier := &auxPeerNotifier{canReceive: map[string]bool{rig.sess.ID: true}}
+	rig.srv.midCallNotifier = notifier
+	rig.sess.ApplyMidCallSDPValidation(session.MidCallSDPValidation{
+		Accept: true, HasActiveVideo: true,
+		Audio: session.MidCallMedia{Direction: "sendrecv"},
+		Video: session.MidCallMedia{Direction: "sendrecv"},
+	})
+
+	// Simulate simultaneous start: our 1st re-INVITE gets 491, and during glare
+	// backoff the peer's winning sendonly re-INVITE arrives. Our retry must
+	// then rebuild its offer as sendrecv (dual screen share) instead of stale sendonly.
+	var inboundAnswer []byte
+	var inboundOpened bool
+	rig.srv.glareBackoff = func(s *session.Session) time.Duration {
+		base := rig.srv.createSDPOffer(12000, s)
+		inboundAnswer, inboundOpened = rig.srv.answerSDPForInboundOffer(s, base, []byte(offerWithSecondVideo), true)
+		return 0
+	}
+	rig.respond = func(req *sip.Request) (*sip.Response, error) {
+		if len(rig.requests) == 1 {
+			return sip.NewResponseFromRequest(req, 491, "Request Pending", nil), nil
+		}
+		// Peer accepts our upgraded sendrecv offer.
+		body := strings.ReplaceAll(string(req.Body()), "c=IN IP4 203.0.113.10", "c=IN IP4 10.0.0.77")
+		body = sdpMediaPort.ReplaceAllStringFunc(body, func(match string) string {
+			if strings.HasPrefix(match, "m=audio") {
+				return "m=audio 20000 "
+			}
+			return "m=video 20006 "
+		})
+		return sip.NewResponseFromRequest(req, 200, "OK", []byte(body)), nil
+	}
+
+	outcome := rig.srv.OpenScreenStream(rig.sess)
+	assertOutcome(t, outcome, "ok", "")
+	if !inboundOpened {
+		t.Fatal("inbound peer sendonly offer during glare must open receiving aux stream")
+	}
+	if !strings.HasSuffix(string(inboundAnswer), "a=content:slides\na=recvonly\n") {
+		t.Fatalf("inbound glare answer must be recvonly per RFC 3264, got:\n%s", inboundAnswer)
+	}
+	if len(rig.requests) != 2 {
+		t.Fatalf("expected 2 requests (initial + glare retry), got %d", len(rig.requests))
+	}
+	if !strings.HasSuffix(string(rig.requests[1].Body()), "a=content:slides\na=sendrecv\n") {
+		t.Fatalf("glare retry offer must upgrade to sendrecv, got:\n%s", rig.requests[1].Body())
+	}
+	if aux := rig.sess.AuxVideo(); aux == nil || aux.SIPDirection() != "sendrecv" {
+		t.Fatalf("final aux direction = %v, want sendrecv", aux)
+	}
+}

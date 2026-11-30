@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/emiago/sipgo/sip"
+	"github.com/pion/rtcp"
 
 	"webrtc-sip-gateway/internal/config"
 	"webrtc-sip-gateway/internal/session"
@@ -79,5 +80,40 @@ func assertHoldInvite(t *testing.T, req *sip.Request, wantCSeq uint32, wantDirec
 	}
 	if wantDirection == "inactive" && strings.Contains(body, "a=sendrecv") {
 		t.Fatalf("held SDP must not retain sendrecv: %s", body)
+	}
+}
+
+func TestSetHoldResumeUpdatesAuxRemoteEndpointAndKicksKeyframe(t *testing.T) {
+	rig := newAuxStreamRig(t)
+	rig.respond = func(req *sip.Request) (*sip.Response, error) { return answerMirroring(req, 20000, 20002, 20006) }
+	assertOutcome(t, rig.srv.OpenScreenStream(rig.sess), "ok", "")
+
+	aux := rig.sess.AuxVideo()
+	if aux == nil {
+		t.Fatal("expected open aux video")
+	}
+	pliCount := 0
+	aux.BindUplinkTrack(0x12345678, func([]rtcp.Packet) error {
+		pliCount++
+		return nil
+	})
+
+	// Hold succeeds.
+	rig.respond = func(req *sip.Request) (*sip.Response, error) { return answerMirroring(req, 20000, 20002, 20006) }
+	if err := rig.srv.SetHold(rig.sess, true); err != nil {
+		t.Fatalf("SetHold(true): %v", err)
+	}
+
+	// Unhold moves the aux RTP port from 20006 -> 20014.
+	rig.respond = func(req *sip.Request) (*sip.Response, error) { return answerMirroring(req, 20000, 20002, 20014) }
+	if err := rig.srv.SetHold(rig.sess, false); err != nil {
+		t.Fatalf("SetHold(false): %v", err)
+	}
+
+	if got := aux.RemoteRTPAddr(); got == nil || got.String() != "10.0.0.5:20014" {
+		t.Fatalf("aux remote RTP after unhold = %v, want 10.0.0.5:20014", got)
+	}
+	if pliCount == 0 {
+		t.Fatal("expected browser PLI keyframe request on unhold")
 	}
 }

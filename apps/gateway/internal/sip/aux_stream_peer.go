@@ -32,8 +32,10 @@ const (
 	screenStreamUnsupportedBody = "@screen:unsupported"
 	screenStreamMessagePrefix   = "@screen:"
 
-	// How long the sharing leg waits for the far end to confirm.
-	defaultScreenConfirmTimeout        = 3 * time.Second
+	// How long the sharing leg waits for the far end to confirm. Long enough
+	// to absorb a simultaneous-start SIP glare backoff (up to 4s) plus WebRTC
+	// renegotiation over TURN.
+	defaultScreenConfirmTimeout        = 6 * time.Second
 	defaultScreenKeyframeFollowupDelay = 1100 * time.Millisecond
 )
 

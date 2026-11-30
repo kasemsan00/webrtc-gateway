@@ -43,6 +43,9 @@ type AuxVideo struct {
 	sipDirection      string
 	// peerConfirmed is set once the far end reported it shows the stream.
 	peerConfirmed bool
+	// remoteHeld is set when an inbound SIP offer marks the auxiliary m-line
+	// inactive so resuming it kicks a fresh keyframe even if RTP ports did not move.
+	remoteHeld bool
 	// keyframeRelay, when set, is an extra path for a keyframe request to
 	// the sending side that does not depend on the SIP peer forwarding RTCP.
 	keyframeRelay func()
@@ -543,6 +546,29 @@ func (a *AuxVideo) PeerConfirmed() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.peerConfirmed
+}
+
+// SetRemoteHeld records whether the SIP peer currently holds the auxiliary
+// m-line as inactive.
+func (a *AuxVideo) SetRemoteHeld(held bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.remoteHeld = held
+	a.mu.Unlock()
+}
+
+// ClearRemoteHeld clears the remote-held flag and reports whether it was set.
+func (a *AuxVideo) ClearRemoteHeld() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	wasHeld := a.remoteHeld
+	a.remoteHeld = false
+	a.mu.Unlock()
+	return wasHeld
 }
 
 // SetKeyframeRelay sets a function called, without locks held, whenever a

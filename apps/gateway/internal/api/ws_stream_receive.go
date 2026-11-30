@@ -22,6 +22,17 @@ func (s *Server) CanReceiveAuxVideo(sessionID string) bool {
 	return client != nil && client.multiVideo && !client.publicOnly
 }
 
+var (
+	// How long NotifyAuxVideoOffered waits for an in-flight client screen
+	// stream_update (e.g. simultaneous-start SIP glare) before giving up.
+	streamAddedClientWaitTimeout  = 5 * time.Second
+	streamAddedClientWaitInterval = 20 * time.Millisecond
+)
+
+func isClientScreenRenegotiationSource(source string) bool {
+	return source == "client_stream_"+streamActionAdd || source == "client_stream_"+streamActionRemove
+}
+
 // NotifyAuxVideoOffered runs once the SIP side of a received screen stream is
 // open. On the first share of a call the client is asked to renegotiate: it
 // adds a receive-only video section and offers, as in agent_switch, but the
@@ -54,13 +65,6 @@ func (s *Server) NotifyAuxVideoOffered(sessionID string) {
 		return
 	}
 
-	// The send-only transceiver must exist before the client's offer is
-	// applied, so the new section pairs with it.
-	if err := sess.PrepareAuxDownlinkTrack(); err != nil {
-		fmt.Printf("[%s] stream_added prepare failed: %v\n", sessionID, err)
-		s.abortReceivedAuxStream(sess, "prepare-failed")
-		return
-	}
 	started, ok := sess.TryBeginMidCallRenegotiation(session.MidCallRenegotiationRequest{
 		Source:    session.MidCallRenegotiationSourceStreamAdded,
 		Method:    "INVITE",
@@ -68,14 +72,85 @@ func (s *Server) NotifyAuxVideoOffered(sessionID string) {
 		Timeout:   defaultMidCallRenegotiationTimeout,
 	})
 	if !ok {
+		if pending, hasPending := sess.GetPendingMidCallRenegotiation(); hasPending && isClientScreenRenegotiationSource(pending.Source) {
+			fmt.Printf("[%s] stream_added waiting for in-flight %s renegotiation\n", sessionID, pending.Source)
+			go s.waitAndNotifyAuxVideoOffered(sessionID)
+			return
+		}
 		fmt.Printf("[%s] stream_added skipped: another renegotiation is pending\n", sessionID)
 		s.abortReceivedAuxStream(sess, "renegotiation-busy")
 		return
 	}
-	s.scheduleMidCallRenegotiationTimeout(sessionID, started.ID, defaultMidCallRenegotiationTimeout)
+	s.beginStreamAddedRenegotiation(client, sess, started)
+}
+
+func (s *Server) waitAndNotifyAuxVideoOffered(sessionID string) {
+	deadline := time.Now().Add(streamAddedClientWaitTimeout)
+	for {
+		if s.sessionMgr == nil {
+			return
+		}
+		sess, ok := s.sessionMgr.GetSession(sessionID)
+		if !ok || sess == nil || sess.GetState() != session.StateActive {
+			return
+		}
+		if aux := sess.AuxVideo(); aux != nil && !aux.HasDownlink() {
+			return
+		}
+		s.mu.RLock()
+		client := s.wsClients[sessionID]
+		s.mu.RUnlock()
+		if client == nil {
+			s.abortReceivedAuxStream(sess, "client-missing")
+			return
+		}
+		if sess.HasNegotiatedAuxDownlink() {
+			if err := sess.AttachAuxDownlinkTrack(); err != nil {
+				fmt.Printf("[%s] stream_added reattach failed: %v\n", sessionID, err)
+				s.abortReceivedAuxStream(sess, "reattach-failed")
+				return
+			}
+			s.NotifyAuxVideoState(sessionID, true, "", "remote")
+			s.reportScreenStream(sess, true)
+			return
+		}
+		started, claimed := sess.TryBeginMidCallRenegotiation(session.MidCallRenegotiationRequest{
+			Source:    session.MidCallRenegotiationSourceStreamAdded,
+			Method:    "INVITE",
+			StartedAt: time.Now(),
+			Timeout:   defaultMidCallRenegotiationTimeout,
+		})
+		if claimed {
+			s.beginStreamAddedRenegotiation(client, sess, started)
+			return
+		}
+		if pending, hasPending := sess.GetPendingMidCallRenegotiation(); hasPending && !isClientScreenRenegotiationSource(pending.Source) {
+			fmt.Printf("[%s] stream_added aborted: non-screen renegotiation %s pending\n", sessionID, pending.Source)
+			s.abortReceivedAuxStream(sess, "renegotiation-busy")
+			return
+		}
+		if !time.Now().Before(deadline) {
+			fmt.Printf("[%s] stream_added timed out waiting for client screen renegotiation\n", sessionID)
+			s.abortReceivedAuxStream(sess, "renegotiation-busy")
+			return
+		}
+		time.Sleep(streamAddedClientWaitInterval)
+	}
+}
+
+func (s *Server) beginStreamAddedRenegotiation(client *WSClient, sess *session.Session, started session.MidCallRenegotiationSnapshot) {
+	// The send-only transceiver must exist before the client's offer is
+	// applied, so the new section pairs with it.
+	if err := sess.PrepareAuxDownlinkTrack(); err != nil {
+		sess.CompleteMidCallRenegotiation(started.ID, "")
+		fmt.Printf("[%s] stream_added prepare failed: %v\n", sess.ID, err)
+		s.abortReceivedAuxStream(sess, "prepare-failed")
+		return
+	}
+	s.scheduleMidCallRenegotiationTimeout(sess.ID, started.ID, defaultMidCallRenegotiationTimeout)
 	s.sendWSMessage(client, WSMessage{
 		Type:            "renegotiate",
-		SessionID:       sessionID,
+		SessionID:       sess.ID,
 		RenegotiationID: started.ID,
 		Reason:          "stream_added",
 		Role:            streamRoleScreen,
@@ -86,7 +161,7 @@ func (s *Server) NotifyAuxVideoOffered(sessionID string) {
 	})
 	s.logEvent(&logstore.Event{
 		Timestamp: time.Now(),
-		SessionID: sessionID,
+		SessionID: sess.ID,
 		Category:  "ws",
 		Name:      "ws_stream_added_renegotiate",
 		Data:      map[string]interface{}{"renegotiationId": started.ID, "role": streamRoleScreen},

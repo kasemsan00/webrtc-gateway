@@ -37,6 +37,35 @@ func (s *Server) SetHold(sess *session.Session, held bool) error {
 	}
 	if len(res.Body()) > 0 {
 		s.parseAsteriskSDPAndSetEndpoints(res.Body(), sess)
+		if aux := sess.AuxVideo(); aux != nil && offer.auxIndex >= 0 {
+			sections := describeSDPMediaSections(res.Body())
+			if offer.auxIndex < len(sections) {
+				answer := sections[offer.auxIndex]
+				if answer.kind == "video" && answer.port > 0 {
+					s.applyAuxRemoteDescription(sess, aux, answer)
+				} else if answer.kind == "video" && answer.port == 0 {
+					hadUplink := aux.HasUplink()
+					hadDownlink := aux.HasDownlink()
+					sess.CloseAuxVideo("peer-closed-on-hold")
+					if hadUplink {
+						s.notifyAuxVideoState(sess.ID, false, "peer_closed", "local")
+					}
+					if hadDownlink {
+						s.notifyAuxVideoState(sess.ID, false, "peer_closed", "remote")
+					}
+				}
+			}
+			// On resume, request fresh keyframes on both auxiliary directions so
+			// screen shares recover immediately even if the peer kept the same RTP port.
+			if !held && sess.AuxVideo() == aux {
+				if aux.HasUplink() {
+					aux.RequestKeyframeFromBrowser("sip-unhold")
+				}
+				if aux.HasDownlink() {
+					aux.RequestKeyframeFromSIP("sip-unhold")
+				}
+			}
+		}
 	}
 	sess.SetHeld(held)
 	return nil

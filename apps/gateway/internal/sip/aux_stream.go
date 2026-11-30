@@ -104,19 +104,70 @@ func (c *auxRejectCache) rejected(key string, now time.Time) bool {
 	return true
 }
 
-// auxRejectKey identifies the SIP account a session registered or dialed
-// with. Sessions without one are not cached.
+// auxRejectKey identifies the SIP account and remote peer a session is talking
+// to so rejecting a non-multiVideo peer does not block screen sharing on later
+// calls to other peers over the same trunk/account. Sessions without an account
+// context are not cached.
 func auxRejectKey(sess *session.Session) string {
 	_, accountKey, trunkID, domain, username, _, _ := sess.GetSIPAuthContext()
+	var scope string
 	switch {
 	case trunkID > 0:
-		return "trunk:" + strconv.FormatInt(trunkID, 10)
+		scope = "trunk:" + strconv.FormatInt(trunkID, 10)
 	case accountKey != "":
-		return "account:" + accountKey
+		scope = "account:" + accountKey
 	case username != "" && domain != "":
-		return "user:" + username + "@" + domain
+		scope = "user:" + username + "@" + domain
+	default:
+		return ""
 	}
-	return ""
+	direction, from, to, _ := sess.GetCallInfo()
+	if peer := normalizeAuxRejectPeer(direction, from, to); peer != "" {
+		return scope + "|peer:" + peer
+	}
+	return scope
+}
+
+func normalizeAuxRejectPeer(direction, from, to string) string {
+	raw := to
+	if strings.EqualFold(strings.TrimSpace(direction), "inbound") {
+		raw = from
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if start := strings.IndexByte(s, '<'); start >= 0 {
+		if end := strings.IndexByte(s[start+1:], '>'); end >= 0 {
+			s = s[start+1 : start+1+end]
+		}
+	}
+	s = strings.TrimSpace(s)
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "sips:"):
+		s = s[5:]
+	case strings.HasPrefix(lower, "sip:"):
+		s = s[4:]
+	}
+	if semi := strings.IndexByte(s, ';'); semi >= 0 {
+		s = s[:semi]
+	}
+	if q := strings.IndexByte(s, '?'); q >= 0 {
+		s = s[:q]
+	}
+	s = strings.TrimSpace(s)
+	// Strip trailing :port from host portion while preserving user@host.
+	if at := strings.LastIndexByte(s, '@'); at >= 0 {
+		host := s[at+1:]
+		if colon := strings.LastIndexByte(host, ':'); colon >= 0 && !strings.Contains(host, "]") {
+			host = host[:colon]
+		}
+		s = s[:at+1] + host
+	} else if colon := strings.LastIndexByte(s, ':'); colon >= 0 && !strings.Contains(s, "]") {
+		s = s[:colon]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 // auxRejectIsCacheable reports whether a final response refuses the offered
@@ -260,24 +311,38 @@ func (s *Server) reinviteGlareBackoff(sess *session.Session) time.Duration {
 // credentials, and a 491 glare is retried once after the glare back-off. Any
 // other final non-2xx response is returned as a *sipStatusError.
 func (s *Server) sendMidCallOffer(sess *session.Session, body []byte) (*sip.Response, error) {
+	_, res, err := s.sendMidCallOfferWithBuilder(sess, func() (midCallOffer, error) {
+		return midCallOffer{body: body, auxIndex: -1}, nil
+	})
+	return res, err
+}
+
+// sendMidCallOfferWithBuilder builds and sends a mid-call re-INVITE, rebuilding
+// the offer on a 491 glare retry so state changes that happened during glare
+// backoff (such as an inbound peer screen share opening downlink) are reflected.
+func (s *Server) sendMidCallOfferWithBuilder(sess *session.Session, build func() (midCallOffer, error)) (midCallOffer, *sip.Response, error) {
 	for attempt := 0; ; attempt++ {
-		req, err := s.createInDialogInvite(sess, body)
+		offer, err := build()
 		if err != nil {
-			return nil, fmt.Errorf("build in-dialog INVITE: %w", err)
+			return midCallOffer{}, nil, err
+		}
+		req, err := s.createInDialogInvite(sess, offer.body)
+		if err != nil {
+			return midCallOffer{}, nil, fmt.Errorf("build in-dialog INVITE: %w", err)
 		}
 		res, err := s.sendInDialogInvite(req)
 		if err != nil {
-			return nil, err
+			return midCallOffer{}, nil, err
 		}
 		if res.StatusCode == 401 || res.StatusCode == 407 {
 			authReq, authErr := s.authorizeInDialogInvite(sess, req, res)
 			if authErr != nil {
 				fmt.Printf("[%s] sip_reinvite auth (%d) skipped: %v\n", sess.ID, res.StatusCode, authErr)
-				return nil, &sipStatusError{Code: res.StatusCode, Reason: res.Reason}
+				return midCallOffer{}, nil, &sipStatusError{Code: res.StatusCode, Reason: res.Reason}
 			}
 			res, err = s.sendInDialogInvite(authReq)
 			if err != nil {
-				return nil, err
+				return midCallOffer{}, nil, err
 			}
 		}
 		if res.StatusCode == 491 && attempt == 0 {
@@ -287,9 +352,9 @@ func (s *Server) sendMidCallOffer(sess *session.Session, body []byte) (*sip.Resp
 			continue
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			return nil, &sipStatusError{Code: res.StatusCode, Reason: res.Reason}
+			return midCallOffer{}, nil, &sipStatusError{Code: res.StatusCode, Reason: res.Reason}
 		}
-		return res, nil
+		return offer, res, nil
 	}
 }
 
@@ -350,17 +415,55 @@ func (s *Server) OpenScreenStream(sess *session.Session) ScreenStreamOutcome {
 		return outcome
 	}
 
-	offer, err := s.buildMidCallOffer(sess, false)
-	if err != nil {
-		reason := "sip_error"
-		if errors.Is(err, errAuxNeedsPrimaryVideo) {
-			reason = "video_call_required"
+	errGlareNotActive := errors.New("session not active after glare backoff")
+	errGlareHeld := errors.New("session held after glare backoff")
+	attempt := 0
+	offer, res, err := s.sendMidCallOfferWithBuilder(sess, func() (midCallOffer, error) {
+		if attempt > 0 {
+			if sess.GetState() != session.StateActive || !sess.HasDialogState() {
+				return midCallOffer{}, errGlareNotActive
+			}
+			if sess.IsHeld() {
+				return midCallOffer{}, errGlareHeld
+			}
+			// While we waited out a 491 glare backoff, an inbound re-INVITE from
+			// the far end may have opened a receiving screen stream on aux (or
+			// closed it). Refresh aux state so the retry cleanly upgrades to
+			// sendrecv (dual share) instead of sending a stale sendonly offer.
+			current := sess.AuxVideo()
+			if current == nil {
+				opened, openErr := s.openAuxVideoForSession(sess)
+				if openErr != nil {
+					return midCallOffer{}, openErr
+				}
+				aux = opened
+				upgradedFromDownlink = false
+				aux.SetSIPDirection("sendonly")
+			} else {
+				aux = current
+				if aux.HasDownlink() {
+					upgradedFromDownlink = true
+					aux.PrepareUplinkStart()
+					aux.SetSIPDirection("sendrecv")
+				} else {
+					upgradedFromDownlink = false
+					aux.SetSIPDirection("sendonly")
+				}
+			}
 		}
-		return abort(ScreenStreamOutcome{Status: screenStreamFailed, Reason: reason}, previousLayout, false)
-	}
-
-	res, err := s.sendMidCallOffer(sess, offer.body)
+		attempt++
+		return s.buildMidCallOffer(sess, false)
+	})
 	if err != nil {
+		if errors.Is(err, errAuxNeedsPrimaryVideo) {
+			return abort(ScreenStreamOutcome{Status: screenStreamFailed, Reason: "video_call_required"}, previousLayout, false)
+		}
+		if errors.Is(err, errGlareNotActive) {
+			return abort(ScreenStreamOutcome{Status: screenStreamFailed, Reason: "not_active"}, previousLayout, false)
+		}
+		if errors.Is(err, errGlareHeld) {
+			return abort(ScreenStreamOutcome{Status: screenStreamFailed, Reason: "held"}, previousLayout, false)
+		}
 		var statusErr *sipStatusError
 		if !errors.As(err, &statusErr) {
 			fmt.Printf("[%s] aux_stream_add re-INVITE error: %v\n", sess.ID, err)
@@ -501,6 +604,7 @@ func (s *Server) answerSDPForInboundOffer(sess *session.Session, base, offer []b
 		switch desc.direction {
 		case "inactive":
 			answerDir = "inactive"
+			aux.SetRemoteHeld(true)
 		case "recvonly":
 			switch currentDir {
 			case "sendrecv":
@@ -515,13 +619,36 @@ func (s *Server) answerSDPForInboundOffer(sess *session.Session, base, offer []b
 				closeAll = true
 			}
 		case "sendonly":
-			if currentDir == "sendrecv" {
+			switch currentDir {
+			case "sendrecv":
 				// Peer stopped receiving our screen while still sending its own.
 				aux.StopUplink()
 				answerDir = "recvonly"
 				fmt.Printf("[%s] aux_stream local uplink closed by peer offer (keeping remote downlink)\n", sess.ID)
 				s.logAuxStreamEvent(sess, "sip_aux_stream_closed", map[string]interface{}{"reason": "peer_closed", "direction": "local"})
 				s.notifyAuxVideoState(sess.ID, false, "peer_closed", "local")
+			case "sendonly":
+				// Simultaneous-start glare: our outbound sendonly offer has not
+				// been answered yet (RemoteRTPAddr == nil) and the peer's
+				// sendonly offer won the race. Yield to receive the peer's screen
+				// now; our glaring retry will upgrade to sendrecv cleanly.
+				if aux.RemoteRTPAddr() == nil {
+					wanted := allowOpen && desc.h264PT != 0 && s.canReceiveAuxVideo(sess)
+					if wanted {
+						aux.SetSIPDirection("recvonly")
+						aux.SetKeyframeRelay(func() { s.relayAuxKeyframeToBridgedPeer(sess) })
+						answerDir = "recvonly"
+						opened = true
+						fmt.Printf("[%s] aux_stream yielded to inbound peer share during glare\n", sess.ID)
+						s.logAuxStreamEvent(sess, "sip_aux_stream_receive_opened", map[string]interface{}{"glareYield": true})
+					} else {
+						answerDir = "inactive"
+						if allowOpen {
+							s.logAuxStreamEvent(sess, "sip_aux_stream_receive_refused", map[string]interface{}{"glareYield": true})
+							go s.ReportScreenStreamToPeer(sess, false)
+						}
+					}
+				}
 			}
 		case "sendrecv", "":
 			if currentDir == "sendonly" {
@@ -545,6 +672,14 @@ func (s *Server) answerSDPForInboundOffer(sess *session.Session, base, offer []b
 			rtpPort, rtcpPort := aux.Ports()
 			if auxSection = buildAuxSDPAnswerSection(desc, rtpPort, rtcpPort, answerDir); auxSection != nil {
 				s.applyAuxRemoteDescription(sess, aux, desc)
+				if desc.direction != "inactive" && aux.ClearRemoteHeld() {
+					if aux.HasUplink() {
+						aux.RequestKeyframeFromBrowser("sip-remote-unhold")
+					}
+					if aux.HasDownlink() {
+						aux.RequestKeyframeFromSIP("sip-remote-unhold")
+					}
+				}
 			} else if opened {
 				aux.StopDownlink()
 				opened = false

@@ -85,6 +85,35 @@ func TestNotifyAuxVideoOfferedWhileBusyReportsUnsupported(t *testing.T) {
 	assertNoWSTestMessage(t, rig.client)
 }
 
+func TestNotifyAuxVideoOfferedWaitsForClientScreenUpdateDuringGlare(t *testing.T) {
+	rig := newStreamTestRig(t)
+	started, ok := rig.sess.TryBeginMidCallRenegotiation(session.MidCallRenegotiationRequest{
+		Source: "client_stream_add",
+		Method: "INVITE",
+	})
+	if !ok {
+		t.Fatal("could not claim client_stream_add")
+	}
+
+	// Inbound peer screen offer arrives while client_stream_add is still in flight
+	// (e.g. glare backoff). NotifyAuxVideoOffered must wait rather than aborting.
+	rig.srv.NotifyAuxVideoOffered(rig.sess.ID)
+	time.Sleep(40 * time.Millisecond)
+	if got := rig.maker.reported(); len(got) != 0 {
+		t.Fatalf("must not abort while client_stream_add is pending, got reports=%v", got)
+	}
+
+	// Release client_stream_add; the queued stream_added renegotiation must proceed.
+	rig.sess.CompleteMidCallRenegotiation(started.ID, "")
+	msg := readWSTestMessage(t, rig.client)
+	if msg.Type != "renegotiate" || msg.Reason != "stream_added" || msg.Role != "screen" {
+		t.Fatalf("expected renegotiate(stream_added) after client_stream_add finished, got %+v", msg)
+	}
+	if got := rig.maker.reported(); len(got) != 0 {
+		t.Fatalf("must not have reported failure, got %v", got)
+	}
+}
+
 func (r *streamTestRig) offerStream(t *testing.T) WSMessage {
 	t.Helper()
 	r.srv.NotifyAuxVideoOffered(r.sess.ID)
