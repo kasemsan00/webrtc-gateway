@@ -163,6 +163,13 @@ func (s *Server) createRegisterRequestWithParams(params RegisterParams) (*sip.Re
 		Port: params.Port,
 	}
 
+	// Resolve dialable destination (host:port) using SRV if needed
+	destination, err := resolveSIPDestination(params.Domain, params.Port, "tcp")
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	advertiseIP := s.advertiseIPForPeer(destination)
+
 	req := sip.NewRequest(sip.REGISTER, recipient)
 
 	// Via header
@@ -170,7 +177,7 @@ func (s *Server) createRegisterRequestWithParams(params RegisterParams) (*sip.Re
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       "TCP",
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -193,7 +200,7 @@ func (s *Server) createRegisterRequestWithParams(params RegisterParams) (*sip.Re
 	})
 
 	// Call-ID
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), s.publicAddress)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// CSeq
@@ -203,7 +210,7 @@ func (s *Server) createRegisterRequestWithParams(params RegisterParams) (*sip.Re
 	req.AppendHeader(&sip.ContactHeader{
 		Address: sip.Uri{
 			User: params.Username,
-			Host: s.publicAddress,
+			Host: advertiseIP,
 			Port: s.sipPort,
 		},
 	})
@@ -214,11 +221,6 @@ func (s *Server) createRegisterRequestWithParams(params RegisterParams) (*sip.Re
 	// User-Agent
 	req.AppendHeader(sip.NewHeader("User-Agent", "WebRTC-SIP-Gateway/1.0"))
 
-	// Resolve dialable destination (host:port) using SRV if needed
-	destination, err := resolveSIPDestination(params.Domain, params.Port, "tcp")
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve destination: %w", err)
-	}
 	req.SetDestination(destination)
 	fmt.Printf("Resolved %s:%d to %s\n", params.Domain, params.Port, destination)
 

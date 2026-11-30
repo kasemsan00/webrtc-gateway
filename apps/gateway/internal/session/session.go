@@ -397,6 +397,7 @@ type Session struct {
 	SIPDomain        string   `json:"-"` // SIP domain (dialog state + auth context)
 	SIPPort          int      `json:"-"` // SIP port (dialog state + auth context)
 	SIPRouteSet      []string `json:"-"` // Route headers from Record-Route (reversed order)
+	SIPAdvertiseIP   string   `json:"-"` // Local/public advertise IP selected for this SIP dialog
 	Held             bool     `json:"held,omitempty"`
 	RemoteHeld       bool     `json:"remoteHeld,omitempty"`
 	EndReason        string   `json:"endReason,omitempty"`
@@ -1566,6 +1567,26 @@ func (s *Session) SetSIPDialogState(fromTag, toTag, remoteContact, domain string
 	}
 	s.UpdatedAt = time.Now()
 	fmt.Printf("[%s] SIP Dialog state set - FromTag: %s, ToTag: %s, Domain: %s, RouteSet: %v\n", s.ID, fromTag, toTag, domain, s.SIPRouteSet)
+}
+
+// SetSIPAdvertiseIP records the local or public advertise IP chosen for this session's SIP dialog.
+func (s *Session) SetSIPAdvertiseIP(ip string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.SIPAdvertiseIP = ip
+}
+
+// GetSIPAdvertiseIP returns the advertise IP recorded for this session's SIP dialog.
+func (s *Session) GetSIPAdvertiseIP() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.SIPAdvertiseIP
 }
 
 // HasCachedSPSPPS checks if both SPS and PPS are cached (thread-safe)

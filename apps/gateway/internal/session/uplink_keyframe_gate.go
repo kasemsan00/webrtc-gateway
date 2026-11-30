@@ -63,7 +63,7 @@ func isDecoderJoinKeyframeKind(kind string) bool {
 	case "sip-rtcp-first", "sip-video-dest-ready", "remote-ssrc-learn", "sip-video-rtp-learn":
 		return true
 	default:
-		return strings.HasPrefix(kind, "bridged-")
+		return false
 	}
 }
 
@@ -72,7 +72,12 @@ func isSIPUplinkKeyframeKind(kind string) bool {
 	case "sip_info_fir", "sip_info_fir_retry", "pli", "fir":
 		return true
 	default:
-		return false
+		// Bridged peer kicks (bridged-peer-answered, bridged-keyframe-stale)
+		// act as far-end PLI/FIR because Asterisk does not relay RTCP feedback
+		// across bridged legs. They must not be suppressed by the 10s
+		// decoder-join idr-fresh window; they wait out an in-flight IDR and
+		// coalesce to SIPKeyframePLICoalesce (1s).
+		return strings.HasPrefix(kind, "bridged-")
 	}
 }
 

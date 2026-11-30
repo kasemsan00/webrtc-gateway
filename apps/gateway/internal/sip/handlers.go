@@ -279,10 +279,13 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 				// CRITICAL: Update the transaction - old one may have timed out
 				sess.UpdateIncomingInviteTransaction(tx, req, req.Body())
 				s.registerIncomingCancelHandler(sess, tx)
+				if sess.GetSIPAdvertiseIP() == "" {
+					sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+				}
 				fmt.Printf("📞 Resending 180 Ringing for session %s\n", sess.ID)
 				ringingRes := sip.NewResponseFromRequest(req, 180, "Ringing", nil)
 				ringingRes.AppendHeader(&sip.ContactHeader{
-					Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+					Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
 				})
 				tx.Respond(ringingRes)
 				// Stay in the handler so sipgo does not TerminateGracefully the
@@ -386,6 +389,7 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 
 		// Store SIP transaction, request, and INVITE body for later response
 		sess.SetIncomingInvite(tx, req, req.Body(), fromURI, toURI)
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
 		sess.SetSIPVideoPacketizationMode(sipVideoPacketizationMode(req.Body()))
 		if len(req.Body()) > 0 {
 			seedSIPVideoSPSPPSFromSDP(req.Body(), sess, "sip-invite")
@@ -413,7 +417,7 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 		// Send 180 Ringing only after admission accepts the call for ringing.
 		ringingRes := sip.NewResponseFromRequest(req, 180, "Ringing", nil)
 		ringingRes.AppendHeader(&sip.ContactHeader{
-			Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+			Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
 		})
 		tx.Respond(ringingRes)
 		fmt.Printf("✅ Sent 100 Trying + 180 Ringing for session %s\n", sess.ID)
@@ -562,6 +566,9 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	if rtpPort <= 0 {
 		rtpPort = 4000
 	}
+	if sess.GetSIPAdvertiseIP() == "" {
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+	}
 	answerSDP := sess.SIPAnswerSDP()
 	if len(answerSDP) == 0 {
 		answerSDP = s.createSDPAnswerForInvite(rtpPort, sess, req.Body())
@@ -580,7 +587,7 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	fmt.Printf("[%s] sip_reinvite answered sdp=%s bytes=%d mlines=%d\n", sess.ID, sdpStatus, len(answerSDP), len(sess.SIPMediaLayout()))
 	res := sip.NewResponseFromRequest(req, 200, "OK", answerSDP)
 	res.AppendHeader(&sip.ContactHeader{
-		Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+		Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
 	})
 	res.AppendHeader(&contentTypeHeaderSDPCall)
 	if err := tx.Respond(res); err != nil {
@@ -710,6 +717,9 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 	rtpPort := sess.RTPPort
 	if rtpPort <= 0 {
 		rtpPort = 4000
+	}
+	if sess.GetSIPAdvertiseIP() == "" {
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
 	}
 	answerSDP := s.createSDPAnswerForInvite(rtpPort, sess, req.Body())
 	answerSDP, auxOpened := s.answerSDPForInboundOffer(sess, answerSDP, req.Body(), !requiresClientRenegotiation)

@@ -181,11 +181,12 @@ func summarizeOrigins(origins []inviteOriginEvidence) []string {
 }
 
 type inviteMatchState struct {
-	publicIP   string
-	localPort  int
-	trunks     []*Trunk
-	owned      map[int64]bool
-	identities map[int64]*registrarIdentity
+	publicIP    string
+	autoLocalIP bool
+	localPort   int
+	trunks      []*Trunk
+	owned       map[int64]bool
+	identities  map[int64]*registrarIdentity
 }
 
 func mergeSortedUniqueInt64(a, b []int64) []int64 {
@@ -223,8 +224,9 @@ func (tm *TrunkManager) snapshotInviteMatchState(ruriUser, toUser string) invite
 	defer tm.mu.RUnlock()
 
 	state := inviteMatchState{
-		publicIP:  tm.publicIP,
-		localPort: tm.localPort,
+		publicIP:    tm.publicIP,
+		autoLocalIP: tm.autoLocalIP,
+		localPort:   tm.localPort,
 	}
 
 	// Fast path: INVITE has a target username in Request-URI and/or To header.
@@ -537,6 +539,12 @@ func (tm *TrunkManager) MatchTrunkFromInviteDetailed(req *gosip.Request) TrunkIn
 
 	localRURI := isLocalGatewayContact(state.publicIP, state.localPort, ruriHost, ruriPort)
 	localTo := isLocalGatewayContact(state.publicIP, state.localPort, toHost, toPort)
+	if state.autoLocalIP {
+		if peerLocalIP := resolveAdvertiseIP(state.publicIP, true, req.Source()); peerLocalIP != "" && peerLocalIP != state.publicIP {
+			localRURI = localRURI || isLocalGatewayContact(peerLocalIP, state.localPort, ruriHost, ruriPort)
+			localTo = localTo || isLocalGatewayContact(peerLocalIP, state.localPort, toHost, toPort)
+		}
+	}
 	matchTime := time.Now()
 	origins := extractInviteOrigins(req)
 	eligible := state.eligibleByUsername(sipUser, matchTime)

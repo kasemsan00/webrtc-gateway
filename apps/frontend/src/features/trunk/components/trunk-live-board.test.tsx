@@ -295,4 +295,155 @@ describe('TrunkLiveBoard transitions', () => {
     expect(within(idleSection).getByText('Multi-stream')).toBeTruthy()
     expect(screen.getByText('1 screen share')).toBeTruthy()
   })
+
+  it('shows iOS, Android, and fallback app icons for connected online apps', () => {
+    const trunks = [
+      makeTrunk({ id: 1, name: 'iPhone Line', username: '1001' }),
+      makeTrunk({ id: 2, name: 'Android Line', username: '1002' }),
+      makeTrunk({ id: 3, name: 'Unknown Line', username: '1003' }),
+      makeTrunk({
+        id: 4,
+        name: 'Fallback iOS Line',
+        username: '1004',
+        lastOnlinePlatform: 'ios',
+      }),
+      makeTrunk({ id: 5, name: 'Mixed Line', username: '1005' }),
+    ]
+    const clients = [
+      {
+        clientId: 'c-ios',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 1,
+        sipUsername: '1001',
+        devicePlatform: 'ios',
+      },
+      {
+        clientId: 'c-android',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 2,
+        sipUsername: '1002',
+        devicePlatform: 'android',
+      },
+      {
+        clientId: 'c-unknown',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 3,
+        sipUsername: '1003',
+      },
+      {
+        clientId: 'c-fallback',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 4,
+        sipUsername: '1004',
+      },
+      {
+        clientId: 'c-mix-ios',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 5,
+        sipUsername: '1005',
+        devicePlatform: 'ios',
+      },
+      {
+        clientId: 'c-mix-android',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 5,
+        sipUsername: '1005',
+        devicePlatform: 'android',
+      },
+    ]
+
+    const { container } = render(
+      <TrunkLiveBoard
+        trunks={trunks}
+        sessions={[]}
+        clients={clients}
+        filter="all"
+        onFilterChange={() => {}}
+        sessionsFetchedAt={Date.now()}
+      />,
+    )
+
+    const iosBadges = container.querySelectorAll('[data-client-platform="ios"]')
+    const androidBadges = container.querySelectorAll(
+      '[data-client-platform="android"]',
+    )
+    const unknownBadges = container.querySelectorAll(
+      '[data-client-platform="unknown"]',
+    )
+
+    expect(iosBadges).toHaveLength(3)
+    expect(androidBadges).toHaveLength(2)
+    expect(unknownBadges).toHaveLength(1)
+    expect(iosBadges[0].textContent).toContain('1 iOS')
+    expect(androidBadges[0].textContent).toContain('1 Android')
+    expect(unknownBadges[0].textContent).toContain('1 app')
+  })
+
+  it('shows Last used with device icon when no client is online', () => {
+    const trunks = [
+      makeTrunk({
+        id: 1,
+        name: 'Offline iOS',
+        username: '2001',
+        lastOnlinePlatform: 'ios',
+        lastOnlineAt: '2026-10-27T06:00:00Z',
+      }),
+      makeTrunk({
+        id: 2,
+        name: 'Offline Android',
+        username: '2002',
+        lastOnlinePlatform: 'android',
+        lastOnlineAt: '2026-10-27T06:05:00Z',
+      }),
+      makeTrunk({
+        id: 3,
+        name: 'Offline Unknown',
+        username: '2003',
+        lastOnlineAt: '2026-10-27T06:10:00Z',
+      }),
+      makeTrunk({
+        id: 4,
+        name: 'Never Used',
+        username: '2004',
+      }),
+    ]
+
+    const { container } = render(
+      <TrunkLiveBoard
+        trunks={trunks}
+        sessions={[]}
+        clients={[]}
+        filter="all"
+        onFilterChange={() => {}}
+        sessionsFetchedAt={Date.now()}
+      />,
+    )
+
+    const lastUsedBadges = container.querySelectorAll(
+      '[data-client-presence="last-used"]',
+    )
+    expect(lastUsedBadges).toHaveLength(3)
+
+    const iosBadge = container.querySelector(
+      '[data-client-presence="last-used"][data-client-platform="ios"]',
+    )
+    const androidBadge = container.querySelector(
+      '[data-client-presence="last-used"][data-client-platform="android"]',
+    )
+    const unknownBadge = container.querySelector(
+      '[data-client-presence="last-used"][data-client-platform="unknown"]',
+    )
+
+    expect(iosBadge?.textContent).toContain('Last used')
+    expect(iosBadge?.textContent).toContain('iOS')
+    expect(androidBadge?.textContent).toContain('Last used')
+    expect(androidBadge?.textContent).toContain('Android')
+    expect(unknownBadge?.textContent).toContain('Last used')
+  })
 })

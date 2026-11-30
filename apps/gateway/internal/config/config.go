@@ -121,6 +121,7 @@ type SIPConfig struct {
 	LocalPort         int
 	LocalIP           string // Local IP to bind listeners (prevents IPv6, default: 0.0.0.0)
 	PublicIP          string // Public IP address for NAT traversal (optional)
+	AutoLocalIP       bool   // Auto-detect local advertise IP for private/loopback SIP peers (SIP_AUTO_LOCAL_IP)
 	ListenTCP         bool   // Enable SIP TCP listener (default: true)
 	ListenUDP         bool   // Enable SIP UDP listener (default: false)
 	DebugSIPMessage   bool   // Enable verbose SIP MESSAGE logging
@@ -324,6 +325,7 @@ func Load() (*Config, error) {
 			LocalPort:                            sipLocalPortNum,
 			LocalIP:                              getEnvWithDefault("SIP_LOCAL_IP", "0.0.0.0"),
 			PublicIP:                             os.Getenv("SIP_PUBLIC_IP"),
+			AutoLocalIP:                          getEnvAsBool("SIP_AUTO_LOCAL_IP", false),
 			ListenTCP:                            getEnvAsBool("SIP_LISTEN_TCP", true),
 			ListenUDP:                            getEnvAsBool("SIP_LISTEN_UDP", false),
 			DebugSIPMessage:                      getEnvAsBool("DEBUG_SIP_MESSAGE", false),
@@ -545,6 +547,7 @@ func (c *Config) Display() {
 	fmt.Printf("  Debug SIP Trunk: %v\n", c.SIP.DebugSIPTrunk)
 	fmt.Printf("  SIP Listen TCP: %v\n", c.SIP.ListenTCP)
 	fmt.Printf("  SIP Listen UDP: %v\n", c.SIP.ListenUDP)
+	fmt.Printf("  SIP Auto Local IP: %v\n", c.SIP.AutoLocalIP)
 	fmt.Printf("  Audio Use AVPF: %v\n", c.SIP.AudioUseAVPF)
 	if c.SIP.AudioInboundGainEnable {
 		fmt.Printf("  Inbound Audio Gain: enabled (gain=%.2f, max=%.2f)\n", c.SIP.AudioInboundGain, c.SIP.AudioInboundGainMax)

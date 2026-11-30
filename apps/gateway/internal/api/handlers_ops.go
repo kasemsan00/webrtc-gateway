@@ -120,6 +120,7 @@ type WSClientResponse struct {
 	MultiVideo            bool   `json:"multiVideo,omitempty"`
 	ActiveCalls           int    `json:"activeCalls,omitempty"`
 	PresenceMode          string `json:"presenceMode,omitempty"`
+	DevicePlatform        string `json:"devicePlatform,omitempty"`
 	AgentTrunkRefCount    int    `json:"agentTrunkRefCount,omitempty"`
 }
 

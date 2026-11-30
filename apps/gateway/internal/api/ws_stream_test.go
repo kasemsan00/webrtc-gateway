@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"webrtc-sip-gateway/internal/session"
 	"webrtc-sip-gateway/internal/sip"
@@ -401,5 +404,65 @@ func TestAdminAPIExposesMultiVideoAndScreenShareState(t *testing.T) {
 			t.Fatalf("sipDir=%s: got %+v, want active=true dir=%s confirmed=%v",
 				tc.sipDir, sessions, tc.wantDir, tc.wantConfirm)
 		}
+	}
+}
+
+func TestWebSocketAcceptsLargeMultiVideoSDPMessageAbove16KB(t *testing.T) {
+	srv := &Server{
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(*http.Request) bool { return true },
+		},
+		wsClients:     make(map[string]*WSClient),
+		wsConnections: make(map[*WSClient]struct{}),
+	}
+	ts := httptest.NewServer(http.HandlerFunc(srv.handleWebSocket))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	// Dual screen share SDP offers with 3 video m-lines + ICE/TURN candidates
+	// exceed 16 KB after JSON escaping. Verify a >24 KB payload does not trip
+	// gorilla/websocket ErrReadLimit and disconnect the client.
+	largeSDP := offerCameraAndScreen + strings.Repeat("a=candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\r\n", 420)
+	payload, err := json.Marshal(WSMessage{
+		Type:            "renegotiate_answer",
+		SessionID:       "missing-session",
+		RenegotiationID: "reneg-large",
+		Status:          "ok",
+		SDP:             largeSDP,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if len(payload) <= 16384 {
+		t.Fatalf("test payload must exceed legacy 16384-byte limit, got %d", len(payload))
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+		t.Fatalf("write large ws message: %v", err)
+	}
+
+	// Follow up with a ping to confirm the WebSocket stayed open and responsive.
+	if err := conn.WriteJSON(WSMessage{Type: "ping"}); err != nil {
+		t.Fatalf("write ping after large message: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	gotPong := false
+	for i := 0; i < 4 && !gotPong; i++ {
+		_, raw, readErr := conn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("expected connection to stay open after %d-byte message, read failed: %v", len(payload), readErr)
+		}
+		var reply WSMessage
+		if err := json.Unmarshal(raw, &reply); err == nil && reply.Type == "pong" {
+			gotPong = true
+		}
+	}
+	if !gotPong {
+		t.Fatal("did not receive pong after large multi-video message")
 	}
 }

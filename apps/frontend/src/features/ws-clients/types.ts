@@ -18,6 +18,7 @@ export interface WSClient {
   multiVideo?: boolean
   activeCalls?: number
   presenceMode?: 'ephemeral' | 'sticky' | 'public' | string
+  devicePlatform?: string
   agentTrunkRefCount?: number
 }
 

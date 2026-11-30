@@ -98,6 +98,7 @@ func (s *Server) buildWSClientResponse(client *WSClient) WSClientResponse {
 		MultiCall:       client.multiCall,
 		MultiVideo:      client.multiVideo,
 		ActiveCalls:     client.activeCalls,
+		DevicePlatform:  client.devicePlatform,
 	}
 	if client.agentOnly {
 		resp.PresenceMode = "ephemeral"

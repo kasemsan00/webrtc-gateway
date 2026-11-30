@@ -161,9 +161,10 @@ type TrunkManager struct {
 	cfg        *config.Config
 	userAgent  *sipgo.UserAgent
 	sipClient  *sipgo.Client
-	instanceID string
-	publicIP   string
-	localPort  int
+	instanceID  string
+	publicIP    string
+	autoLocalIP bool
+	localPort   int
 
 	mu                sync.RWMutex
 	singleInstance    bool
@@ -357,6 +358,7 @@ func NewTrunkManager(db *pgxpool.Pool, cfg *config.Config, userAgent *sipgo.User
 		userAgent:              userAgent,
 		instanceID:             instanceID,
 		publicIP:               cfg.SIP.PublicIP,
+		autoLocalIP:            cfg.SIP.AutoLocalIP,
 		localPort:              cfg.SIP.LocalPort,
 		asyncDBSem:             make(chan struct{}, asyncDBWriteConcurrency),
 		inUseByGen:             make(map[int64]uint64),
@@ -1558,6 +1560,16 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) (err error) {
 		}
 	}()
 
+	// Resolve dialable destination (host:port) for SetDestination()
+	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
+	if err != nil {
+		tm.mu.Lock()
+		tm.setRegistrationAnnouncedLocked(trunkID, false)
+		tm.mu.Unlock()
+		return fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	advertiseIP := tm.advertiseIPForDestination(destination)
+
 	// Build REGISTER request (matching registration.go pattern)
 	recipient := sip.Uri{
 		User: trunk.Username,
@@ -1572,7 +1584,7 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) (err error) {
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       trunk.Transport,
-		Host:            tm.publicIP,
+		Host:            advertiseIP,
 		Port:            tm.localPort,
 	}
 	viaParams := sip.NewParams()
@@ -1595,14 +1607,14 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) (err error) {
 	})
 
 	// Call-ID
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), tm.publicIP)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// CSeq
 	req.AppendHeader(sip.NewHeader("CSeq", "1 REGISTER"))
 
 	// Contact
-	req.AppendHeader(tm.trunkContactHeader(trunk))
+	req.AppendHeader(tm.trunkContactHeaderWithHost(trunk, advertiseIP))
 
 	// Expires
 	expires := tm.cfg.SIPPublic.RegisterExpiresSeconds
@@ -1611,20 +1623,12 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) (err error) {
 	// User-Agent
 	req.AppendHeader(sip.NewHeader("User-Agent", "WebRTC-SIP-Gateway-Trunk/1.0"))
 
-	// Resolve dialable destination (host:port) for SetDestination()
-	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
-	if err != nil {
-		tm.mu.Lock()
-		tm.setRegistrationAnnouncedLocked(trunkID, false)
-		tm.mu.Unlock()
-		return fmt.Errorf("failed to resolve destination: %w", err)
-	}
 	tm.logTrunkInfoOrDebug(!previouslyAnnounced, "📞 [TrunkManager] Trunk %d REGISTER target=%s transport=%s contact=sip:%s@%s:%d\n",
 		trunkID,
 		destination,
 		trunk.Transport,
 		trunk.Username,
-		tm.publicIP,
+		advertiseIP,
 		tm.localPort,
 	)
 	req.SetDestination(destination)
@@ -1824,6 +1828,13 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 		return fmt.Errorf("SIP client not initialized")
 	}
 
+	// Resolve dialable destination (host:port) for SetDestination()
+	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
+	if err != nil {
+		return fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	advertiseIP := tm.advertiseIPForDestination(destination)
+
 	// Build REGISTER with Expires:0
 	recipient := sip.Uri{
 		User: trunk.Username,
@@ -1838,7 +1849,7 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       trunk.Transport,
-		Host:            tm.publicIP,
+		Host:            advertiseIP,
 		Port:            tm.localPort,
 	}
 	viaParams := sip.NewParams()
@@ -1861,19 +1872,14 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 	})
 
 	// Call-ID, CSeq, Contact
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), tm.publicIP)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 	req.AppendHeader(sip.NewHeader("CSeq", "1 REGISTER"))
-	req.AppendHeader(tm.trunkContactHeader(trunk))
+	req.AppendHeader(tm.trunkContactHeaderWithHost(trunk, advertiseIP))
 
 	// Expires:0
 	req.AppendHeader(sip.NewHeader("Expires", "0"))
 
-	// Resolve dialable destination (host:port) for SetDestination()
-	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
-	if err != nil {
-		return fmt.Errorf("failed to resolve destination: %w", err)
-	}
 	req.SetDestination(destination)
 
 	// CRITICAL: Force transport to prevent sipgo DoDigestAuth from switching transports
@@ -1910,11 +1916,23 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 	return nil
 }
 
+func (tm *TrunkManager) advertiseIPForDestination(destination string) string {
+	return resolveAdvertiseIP(tm.publicIP, tm.autoLocalIP, destination)
+}
+
 func (tm *TrunkManager) trunkContactHeader(trunk *Trunk) *sip.ContactHeader {
+	host := tm.publicIP
+	if trunk != nil && tm.autoLocalIP {
+		host = tm.advertiseIPForDestination(trunk.Domain)
+	}
+	return tm.trunkContactHeaderWithHost(trunk, host)
+}
+
+func (tm *TrunkManager) trunkContactHeaderWithHost(trunk *Trunk, host string) *sip.ContactHeader {
 	contact := &sip.ContactHeader{
 		Address: sip.Uri{
 			User: trunk.Username,
-			Host: tm.publicIP,
+			Host: host,
 			Port: tm.localPort,
 		},
 	}

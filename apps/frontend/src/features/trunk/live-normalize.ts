@@ -142,6 +142,7 @@ export function normalizeWSClient(raw: unknown): WSClient {
     multiVideo: bool(r.multiVideo),
     activeCalls: num(r.activeCalls),
     presenceMode: str(r.presenceMode),
+    devicePlatform: str(r.devicePlatform),
     agentTrunkRefCount: num(r.agentTrunkRefCount),
   }
 }

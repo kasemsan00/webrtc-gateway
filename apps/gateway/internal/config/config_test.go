@@ -637,3 +637,23 @@ func TestGatewaySingleInstanceConfig(t *testing.T) {
 		t.Fatalf("GATEWAY_SINGLE_INSTANCE=true -> false, want true")
 	}
 }
+
+func TestSIPAutoLocalIPConfig(t *testing.T) {
+	t.Setenv("SIP_AUTO_LOCAL_IP", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SIP.AutoLocalIP {
+		t.Fatalf("default SIP.AutoLocalIP = true, want false")
+	}
+
+	t.Setenv("SIP_AUTO_LOCAL_IP", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.SIP.AutoLocalIP {
+		t.Fatalf("SIP_AUTO_LOCAL_IP=true -> false, want true")
+	}
+}

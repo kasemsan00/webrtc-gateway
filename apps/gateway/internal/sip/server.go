@@ -298,6 +298,31 @@ func (s *Server) GetPublicAddress() string {
 	return s.publicAddress
 }
 
+// advertiseIPForPeer returns the local or public advertise IP for peerHostOrAddr.
+func (s *Server) advertiseIPForPeer(peerHostOrAddr string) string {
+	if s == nil {
+		return ""
+	}
+	return resolveAdvertiseIP(s.publicAddress, s.config.AutoLocalIP, peerHostOrAddr)
+}
+
+// advertiseIPForSession returns the advertise IP pinned for sess, falling back
+// to peer-based resolution from the session's SIP domain and then s.publicAddress.
+func (s *Server) advertiseIPForSession(sess *session.Session) string {
+	if s == nil {
+		return ""
+	}
+	if sess != nil {
+		if ip := sess.GetSIPAdvertiseIP(); ip != "" {
+			return ip
+		}
+		if _, _, _, domain, _, _, _ := sess.GetSIPAuthContext(); domain != "" {
+			return s.advertiseIPForPeer(domain)
+		}
+	}
+	return s.publicAddress
+}
+
 // GetSIPPort returns the SIP port
 func (s *Server) GetSIPPort() int {
 	return s.sipPort

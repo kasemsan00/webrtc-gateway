@@ -27,6 +27,8 @@ Setting them has no effect.
 
 - `SIP_LOCAL_IP` (default `0.0.0.0`)
 - `SIP_PUBLIC_IP` (optional, important behind NAT)
+- `SIP_AUTO_LOCAL_IP` (default `false`; when `true`, automatically advertises the OS-routed local IPv4 address in SIP `Via`/`Contact`/`Call-ID` and SDP `o=`/`c=` for private/RFC 1918, loopback, link-local, or RFC 6598 peers while keeping `SIP_PUBLIC_IP` for public peers — recommended with `network_mode: host` or bare-metal deploys)
+- `SIP_AUTO_LOCAL_IP` (default `false`; when `true`, SIP `Via`, `Contact`, `Call-ID`, and SDP `o=`/`c=IN IP4` toward private/LAN/loopback/CGNAT SIP peers automatically advertise the OS-routed local IPv4 address instead of `SIP_PUBLIC_IP`, while public SIP peers keep using `SIP_PUBLIC_IP`. Use with `network_mode: host` or bare-metal deployments where the host LAN NIC is visible to the process.)
 - `SIP_PORT` (default `5060`)
 - `SIP_LOCAL_PORT` (default `5060`)
 - `SIP_LISTEN_TCP` (default `true`)

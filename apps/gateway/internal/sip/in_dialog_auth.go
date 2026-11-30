@@ -87,7 +87,7 @@ func (s *Server) authorizeInDialogInvite(sess *session.Session, originalReq *sip
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transportUpper,
-		Host:            s.publicAddress,
+		Host:            s.advertiseIPForSession(sess),
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()

@@ -1,4 +1,6 @@
 import {
+  RiAndroidFill,
+  RiAppleFill,
   RiArrowLeftLine,
   RiArrowLeftRightLine,
   RiArrowRightLine,
@@ -50,6 +52,7 @@ import {
 } from '@/features/trunk/live-board'
 import { resolveWSClientPresenceLabel } from '@/features/ws-clients/types'
 import { useNow } from '@/features/trunk/use-trunk-live-data'
+import { formatThaiDateTime } from '@/lib/date-time'
 import { cn } from '@/lib/utils'
 
 type Tone =
@@ -454,31 +457,174 @@ function ScreenShareBadge({
   )
 }
 
+type ClientPlatform = 'ios' | 'android' | 'unknown'
+
+function normalizeClientPlatform(platform?: string): ClientPlatform {
+  const value = platform?.trim().toLowerCase()
+  if (value === 'ios') return 'ios'
+  if (value === 'android') return 'android'
+  return 'unknown'
+}
+
+const CLIENT_PLATFORM_META: Record<
+  ClientPlatform,
+  { label: string; icon: IconType; iconClassName?: string }
+> = {
+  ios: {
+    label: 'iOS',
+    icon: RiAppleFill,
+    iconClassName: 'text-foreground',
+  },
+  android: {
+    label: 'Android',
+    icon: RiAndroidFill,
+    iconClassName: 'text-emerald-600 dark:text-emerald-400',
+  },
+  unknown: {
+    label: 'app',
+    icon: RiSmartphoneLine,
+  },
+}
+
 function ConnectedChip({ row }: { row: TrunkLiveRow }) {
-  const { clients } = row
-  if (clients.length === 0) return null
-  const agents = clients.filter(
+  const { clients, trunk } = row
+  if (clients.length === 0) {
+    const rawPlatform = trunk.lastOnlinePlatform?.trim() ?? ''
+    const lastOnlineAt = trunk.lastOnlineAt?.trim() ?? ''
+    if (!rawPlatform && !lastOnlineAt) return null
+
+    const platform = normalizeClientPlatform(rawPlatform)
+    const meta = CLIENT_PLATFORM_META[platform]
+    const Icon = meta.icon
+    const platformName =
+      platform === 'unknown' ? rawPlatform || 'Unknown' : meta.label
+    const tooltip = [
+      `Last used: ${platformName}`,
+      lastOnlineAt ? formatThaiDateTime(lastOnlineAt) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-dashed px-2 py-0.5 text-xs whitespace-nowrap text-muted-foreground/80"
+        title={tooltip}
+        data-client-presence="last-used"
+        data-client-platform={platform}
+      >
+        <span>Last used</span>
+        <Icon
+          className={cn('size-3.5 shrink-0', meta.iconClassName)}
+          aria-hidden
+        />
+        {platform !== 'unknown' ? <span>{meta.label}</span> : null}
+      </span>
+    )
+  }
+
+  const agentClients = clients.filter(
     (client) => resolveWSClientPresenceLabel(client) === 'agent',
-  ).length
-  const apps = clients.length - agents
-  const label = [
-    agents > 0 ? `${agents} agent${agents === 1 ? '' : 's'}` : '',
-    apps > 0 ? `${apps} app${apps === 1 ? '' : 's'}` : '',
-  ]
-    .filter(Boolean)
-    .join(' + ')
+  )
+  const appClients = clients.filter(
+    (client) => resolveWSClientPresenceLabel(client) !== 'agent',
+  )
+
+  const resolveAppPlatform = (client: WSClient): ClientPlatform => {
+    const direct = normalizeClientPlatform(client.devicePlatform)
+    if (direct !== 'unknown') return direct
+    if (appClients.length === 1) {
+      return normalizeClientPlatform(trunk.lastOnlinePlatform)
+    }
+    return 'unknown'
+  }
+
+  const appCounts: Record<ClientPlatform, number> = {
+    ios: 0,
+    android: 0,
+    unknown: 0,
+  }
+  for (const client of appClients) {
+    appCounts[resolveAppPlatform(client)] += 1
+  }
+
+  const segments: Array<{
+    key: string
+    icon: IconType
+    iconClassName?: string
+    text: string
+    platform?: ClientPlatform
+  }> = []
+
+  if (agentClients.length > 0) {
+    segments.push({
+      key: 'agent',
+      icon: RiCustomerService2Line,
+      text: `${agentClients.length} agent${agentClients.length === 1 ? '' : 's'}`,
+    })
+  }
+  if (appCounts.ios > 0) {
+    segments.push({
+      key: 'ios',
+      icon: CLIENT_PLATFORM_META.ios.icon,
+      iconClassName: CLIENT_PLATFORM_META.ios.iconClassName,
+      text: `${appCounts.ios} iOS`,
+      platform: 'ios',
+    })
+  }
+  if (appCounts.android > 0) {
+    segments.push({
+      key: 'android',
+      icon: CLIENT_PLATFORM_META.android.icon,
+      iconClassName: CLIENT_PLATFORM_META.android.iconClassName,
+      text: `${appCounts.android} Android`,
+      platform: 'android',
+    })
+  }
+  if (appCounts.unknown > 0) {
+    segments.push({
+      key: 'unknown',
+      icon: CLIENT_PLATFORM_META.unknown.icon,
+      text: `${appCounts.unknown} app${appCounts.unknown === 1 ? '' : 's'}`,
+      platform: 'unknown',
+    })
+  }
+
+  const tooltip = clients
+    .map((client) => {
+      const presence = resolveWSClientPresenceLabel(client)
+      const platform = presence === 'agent' ? null : resolveAppPlatform(client)
+      const platformText =
+        platform && platform !== 'unknown'
+          ? ` (${CLIENT_PLATFORM_META[platform].label})`
+          : ''
+      return `${presence}${platformText}${client.sipUsername ? ` · ${client.sipUsername}` : ''}`
+    })
+    .join('\n')
+
   return (
     <span
       className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs whitespace-nowrap text-muted-foreground"
-      title={clients
-        .map(
-          (client) =>
-            `${resolveWSClientPresenceLabel(client)}${client.sipUsername ? ` · ${client.sipUsername}` : ''}`,
-        )
-        .join('\n')}
+      title={tooltip}
+      data-client-presence="online"
     >
-      <RiSmartphoneLine className="size-3.5" aria-hidden />
-      {label} online
+      {segments.map((segment, index) => {
+        const Icon = segment.icon
+        return (
+          <span
+            key={segment.key}
+            className="inline-flex items-center gap-1"
+            data-client-platform={segment.platform}
+          >
+            {index > 0 ? <span aria-hidden>+</span> : null}
+            <Icon
+              className={cn('size-3.5 shrink-0', segment.iconClassName)}
+              aria-hidden
+            />
+            <span>{segment.text}</span>
+          </span>
+        )
+      })}
+      <span>online</span>
     </span>
   )
 }

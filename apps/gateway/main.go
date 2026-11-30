@@ -199,6 +199,7 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 		sipServer.GetPublicAddress(),
 		sipServer.GetSIPPort(),
 	)
+	publicRegistry.SetAutoLocalIP(cfg.SIP.AutoLocalIP)
 	publicRegistry.Start()
 	defer publicRegistry.Stop()
 	sipServer.SetPublicAccountRegistry(publicRegistry)

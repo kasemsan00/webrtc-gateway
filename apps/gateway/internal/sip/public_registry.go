@@ -32,14 +32,25 @@ type PublicAccount struct {
 
 // PublicAccountRegistry manages multiple SIP public accounts
 type PublicAccountRegistry struct {
-	config     config.SIPPublicConfig
-	sipUA      *sipgo.UserAgent
-	publicAddr string
-	sipPort    int
-	accounts   map[string]*PublicAccount // key = username@domain (hostname) or username@ip:port (IP literal)
-	mu         sync.RWMutex
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
+	config      config.SIPPublicConfig
+	sipUA       *sipgo.UserAgent
+	publicAddr  string
+	autoLocalIP bool
+	sipPort     int
+	accounts    map[string]*PublicAccount // key = username@domain (hostname) or username@ip:port (IP literal)
+	mu          sync.RWMutex
+	stopCh      chan struct{}
+	wg          sync.WaitGroup
+}
+
+// SetAutoLocalIP enables or disables OS-route local IP auto-detection for private/loopback SIP peers.
+func (r *PublicAccountRegistry) SetAutoLocalIP(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.autoLocalIP = enabled
 }
 
 // NewPublicAccountRegistry creates a new public account registry
@@ -343,6 +354,16 @@ func (r *PublicAccountRegistry) createRegisterRequest(acc *PublicAccount) (*sip.
 		recipient.Port = acc.Port
 	}
 
+	// Resolve dialable destination (host:port) for SetDestination()
+	destination, err := resolveSIPDestination(acc.Domain, acc.Port, "tcp")
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	r.mu.RLock()
+	autoLocalIP := r.autoLocalIP
+	r.mu.RUnlock()
+	advertiseIP := resolveAdvertiseIP(r.publicAddr, autoLocalIP, destination)
+
 	req := sip.NewRequest(sip.REGISTER, recipient)
 
 	// Via
@@ -350,7 +371,7 @@ func (r *PublicAccountRegistry) createRegisterRequest(acc *PublicAccount) (*sip.
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       "TCP",
-		Host:            r.publicAddr,
+		Host:            advertiseIP,
 		Port:            r.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -373,7 +394,7 @@ func (r *PublicAccountRegistry) createRegisterRequest(acc *PublicAccount) (*sip.
 	})
 
 	// Call-ID
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), r.publicAddr)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// CSeq
@@ -383,7 +404,7 @@ func (r *PublicAccountRegistry) createRegisterRequest(acc *PublicAccount) (*sip.
 	req.AppendHeader(&sip.ContactHeader{
 		Address: sip.Uri{
 			User: acc.Username,
-			Host: r.publicAddr,
+			Host: advertiseIP,
 			Port: r.sipPort,
 		},
 	})
@@ -394,11 +415,6 @@ func (r *PublicAccountRegistry) createRegisterRequest(acc *PublicAccount) (*sip.
 	// User-Agent
 	req.AppendHeader(sip.NewHeader("User-Agent", "WebRTC-SIP-Gateway/1.0"))
 
-	// Resolve dialable destination (host:port) for SetDestination()
-	destination, err := resolveSIPDestination(acc.Domain, acc.Port, "tcp")
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve destination: %w", err)
-	}
 	req.SetDestination(destination)
 
 	// CRITICAL: Force TCP transport to prevent sipgo DoDigestAuth from switching to UDP

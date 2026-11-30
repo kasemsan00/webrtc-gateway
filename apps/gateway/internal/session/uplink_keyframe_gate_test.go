@@ -78,6 +78,29 @@ func TestDecideUplinkKeyframeRequestSIPCoalesce(t *testing.T) {
 	}
 }
 
+func TestDecideUplinkKeyframeRequestBridgedBypassesFreshWindow(t *testing.T) {
+	now := time.Unix(1_800_000_350, 0)
+	recentComplete := now.Add(-2 * time.Second)
+	for _, kind := range []string{"bridged-peer-answered", "bridged-keyframe-stale"} {
+		send, reason := DecideUplinkKeyframeRequest(kind, false, recentComplete, time.Time{}, now)
+		if !send || reason != "" {
+			t.Fatalf("%s 2s after prior IDR must send for bridged decoder: send=%v reason=%s", kind, send, reason)
+		}
+		send, reason = DecideUplinkKeyframeRequest(kind, true, time.Time{}, time.Time{}, now)
+		if send || reason != "idr-in-flight" {
+			t.Fatalf("%s while IDR in-flight: send=%v reason=%s, want idr-in-flight", kind, send, reason)
+		}
+		send, reason = DecideUplinkKeyframeRequest(kind, false, recentComplete, now.Add(-200*time.Millisecond), now)
+		if send || reason != "coalesced" {
+			t.Fatalf("%s 200ms after prior PLI: send=%v reason=%s, want coalesced", kind, send, reason)
+		}
+		send, reason = DecideUplinkKeyframeRequest(kind, false, recentComplete, now.Add(-SIPKeyframePLICoalesce), now)
+		if !send || reason != "" {
+			t.Fatalf("%s at 1s coalesce boundary: send=%v reason=%s", kind, send, reason)
+		}
+	}
+}
+
 func TestKickUplinkKeyframeSkipsRecentCompleteIDR(t *testing.T) {
 	sess := &Session{ID: "kick-skip"}
 	now := time.Now()

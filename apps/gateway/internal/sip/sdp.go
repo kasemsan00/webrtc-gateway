@@ -239,6 +239,8 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 		sdpUsername = "-" // RFC 4566 fallback when username is unavailable
 	}
 
+	sdpIP := s.advertiseIPForSession(sess)
+
 	sdp := fmt.Sprintf(`v=0
 o=%s %d %d IN IP4 %s
 s=Talk
@@ -252,8 +254,8 @@ a=fmtp:101 0-16
 a=ptime:20
 a=rtcp-mux
 a=sendrecv
-`, sdpUsername, sdpSessionID, sdpSessionVersion, s.publicAddress,
-		s.publicAddress,
+`, sdpUsername, sdpSessionID, sdpSessionVersion, sdpIP,
+		sdpIP,
 		rtpPort, audioProfile,
 		opusPT, opusPT, opusPT)
 

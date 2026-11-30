@@ -177,6 +177,9 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	default:
 	}
 
+	// Pin local/public advertise IP for this dialog before building SDP and INVITE.
+	sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(params.Domain))
+
 	// Create SDP offer for the outbound call (with ICE-lite)
 	// If SPS/PPS are available, they will be included in sprop-parameter-sets
 	sdpOffer := s.createSDPOffer(rtpPort, sess)
@@ -485,11 +488,15 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 	// Remove old Via header and add new one with fresh branch
 	authReq.RemoveHeader("Via")
 	transportUpper := strings.ToUpper(params.Transport)
+	advertiseIP := s.advertiseIPForSession(sess)
+	if advertiseIP == "" {
+		advertiseIP = s.advertiseIPForPeer(originalReq.Destination())
+	}
 	viaHop := &sip.ViaHeader{
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transportUpper,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -882,6 +889,10 @@ func (s *Server) acceptCall(sess *session.Session) error {
 		sess.SetSIPOpusPT(111) // Default
 	}
 
+	if sess.GetSIPAdvertiseIP() == "" {
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+	}
+
 	// Create SDP answer using negotiated Opus PT and constraints from INVITE offer.
 	sdpOffer := s.createSDPAnswerForInvite(rtpPort, sess, inviteBody)
 	if len(inviteBody) > 0 {
@@ -899,7 +910,7 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	// Create 200 OK response using original request
 	okRes := sip.NewResponseFromRequest(req, 200, "OK", sdpOffer)
 	okRes.AppendHeader(&sip.ContactHeader{
-		Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+		Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
 	})
 	okRes.AppendHeader(&contentTypeHeaderSDPCall)
 
@@ -1151,6 +1162,8 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 		Port: 0,
 	}
 
+	advertiseIP := s.advertiseIPForPeer(resolvedIP)
+
 	// Create INVITE request
 	req := sip.NewRequest(sip.INVITE, recipient)
 	req.SetBody(sdpBody)
@@ -1160,7 +1173,7 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transportUpper,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -1187,7 +1200,7 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 	})
 
 	// Add Call-ID
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), s.publicAddress)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// Add CSeq
@@ -1208,7 +1221,7 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 	// Add Contact header
 	contactUri := sip.Uri{
 		User: fromUser,
-		Host: s.publicAddress,
+		Host: advertiseIP,
 		Port: s.sipPort,
 	}
 	contactUriParams := sip.NewParams()
@@ -1404,6 +1417,11 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 		fmt.Printf("[%s] BYE Request-URI (debug): %s\n", sess.ID, recipient.String())
 	}
 
+	advertiseIP := sess.GetSIPAdvertiseIP()
+	if advertiseIP == "" {
+		advertiseIP = s.advertiseIPForPeer(resolvedIP)
+	}
+
 	// Create BYE request
 	req := sip.NewRequest(sip.BYE, recipient)
 
@@ -1412,7 +1430,7 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transportUpper,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -1514,7 +1532,7 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 	}
 	contactUri := sip.Uri{
 		User: contactUser,
-		Host: s.publicAddress,
+		Host: advertiseIP,
 		Port: s.sipPort,
 	}
 	byeContactParams := sip.NewParams()
@@ -1581,15 +1599,19 @@ func (s *Server) buildAckForInvite(inviteReq *sip.Request, res *sip.Response) *s
 	// Copy Via header from INVITE (with new branch)
 	inviteVia := inviteReq.Via()
 	transport := "TCP"
+	advertiseIP := s.advertiseIPForPeer(inviteReq.Destination())
 	if inviteVia != nil {
 		transport = inviteVia.Transport
+		if inviteVia.Host != "" {
+			advertiseIP = inviteVia.Host
+		}
 	}
 
 	viaHop := &sip.ViaHeader{
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transport,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	ackViaParams := sip.NewParams()

@@ -88,7 +88,8 @@ func (s *Server) updateTrunkPushContact(ctx context.Context, client *WSClient, t
 
 func (s *Server) handleWSTrunkPushToken(client *WSClient, msg WSMessage) {
 	ctx := context.Background()
-	if _, ok := normalizeDevicePlatform(msg.DevicePlatform); !ok {
+	devicePlatform, ok := normalizeDevicePlatform(msg.DevicePlatform)
+	if !ok {
 		s.sendWSError(client, msg.SessionID, "Invalid devicePlatform")
 		return
 	}
@@ -126,6 +127,15 @@ func (s *Server) handleWSTrunkPushToken(client *WSClient, msg WSMessage) {
 	if err := s.updateTrunkPushContact(ctx, client, targetTrunkID, msg); err != nil {
 		s.sendWSError(client, msg.SessionID, err.Error())
 		return
+	}
+	if devicePlatform != "" {
+		s.mu.Lock()
+		changed := client.devicePlatform != devicePlatform
+		client.devicePlatform = devicePlatform
+		s.mu.Unlock()
+		if changed {
+			s.notifyWSClientChanged("updated", client)
+		}
 	}
 }
 
@@ -312,6 +322,9 @@ func (s *Server) handleWSTrunkResolve(client *WSClient, msg WSMessage) {
 		s.mu.Lock()
 		client.trunkResolved = true
 		client.resolvedTrunkID = trunkID
+		if devicePlatform != "" {
+			client.devicePlatform = devicePlatform
+		}
 		s.mu.Unlock()
 		s.notifyWSClientChanged("updated", client)
 
