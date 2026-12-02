@@ -15,6 +15,8 @@ type sdpMediaDescription struct {
 	port              int
 	transport         string
 	ip                string
+	content           string
+	label             string
 	rtcpMux           bool
 	rtcpPort          int
 	h264PT            uint8
@@ -71,6 +73,10 @@ func describeSDPMediaSections(body []byte) []sdpMediaDescription {
 		switch {
 		case line == "a=rtcp-mux":
 			current.rtcpMux = true
+		case strings.HasPrefix(lower, "a=content:"):
+			current.content = strings.TrimSpace(line[len("a=content:"):])
+		case strings.HasPrefix(lower, "a=label:"):
+			current.label = strings.TrimSpace(line[len("a=label:"):])
 		case line == "a=sendrecv", line == "a=sendonly", line == "a=recvonly", line == "a=inactive":
 			current.direction = strings.TrimPrefix(line, "a=")
 		case strings.HasPrefix(lower, "a=rtcp:"):
@@ -99,6 +105,10 @@ func describeSDPMediaSections(body []byte) []sdpMediaDescription {
 // profile, payload type and feedback. The camera's parameter sets are not
 // carried over: the screen has its own.
 func buildAuxSDPSection(videoSection []string, rtpPort, rtcpPort int, direction string) []string {
+	return buildAuxSDPSectionWithContent(videoSection, rtpPort, rtcpPort, direction, true)
+}
+
+func buildAuxSDPSectionWithContent(videoSection []string, rtpPort, rtcpPort int, direction string, includeContentSlides bool) []string {
 	if len(videoSection) == 0 {
 		return nil
 	}
@@ -123,13 +133,20 @@ func buildAuxSDPSection(videoSection []string, rtpPort, rtcpPort int, direction 
 			section = append(section, line)
 		}
 	}
-	return append(section, "a=content:slides", "a="+direction)
+	if includeContentSlides {
+		section = append(section, "a=content:slides")
+	}
+	return append(section, "a="+direction)
 }
 
 // buildAuxSDPAnswerSection answers the peer's auxiliary video m-section. An
 // answer must use the offer's transport and payload type for that m-line,
 // which need not be the camera's. It is nil when the offer has no H.264.
 func buildAuxSDPAnswerSection(offer sdpMediaDescription, rtpPort, rtcpPort int, direction string) []string {
+	return buildAuxSDPAnswerSectionWithContent(offer, rtpPort, rtcpPort, direction, true)
+}
+
+func buildAuxSDPAnswerSectionWithContent(offer sdpMediaDescription, rtpPort, rtcpPort int, direction string, includeContentSlides bool) []string {
 	if offer.h264PT == 0 || offer.kind != "video" {
 		return nil
 	}
@@ -151,7 +168,10 @@ func buildAuxSDPAnswerSection(offer sdpMediaDescription, rtpPort, rtcpPort int, 
 	if strings.HasSuffix(strings.ToUpper(transport), "AVPF") {
 		section = append(section, strings.Split(strings.TrimSuffix(sipVideoRTCPFeedbackSDP, "\n"), "\n")...)
 	}
-	return append(section, "a=content:slides", "a="+direction)
+	if includeContentSlides {
+		section = append(section, "a=content:slides")
+	}
+	return append(section, "a="+direction)
 }
 
 func stripSDPFmtpParameter(line, key string) string {

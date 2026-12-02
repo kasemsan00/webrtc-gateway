@@ -255,6 +255,7 @@ func (s *Session) createReplacementPeerConnection(
 			videoOnTrackObserved.Store(true)
 		}
 		codec := track.Codec()
+		s.SetMediaCodec(kind, codec.MimeType)
 		fmt.Printf("[%s] 🎬 OnTrack (renegotiated): kind=%s mime=%s pt=%d ssrc=%d clockRate=%d fmtp=%q\n",
 			id, kind, codec.MimeType, track.PayloadType(), track.SSRC(), codec.ClockRate, codec.SDPFmtpLine)
 		if kind == "video" {

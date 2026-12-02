@@ -578,7 +578,7 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	// ones the gateway does not use (a second m=video, unknown media).
 	// A second m=video from the far end (its shared screen) is accepted only
 	// when this offer needs no other client renegotiation.
-	answerSDP, auxOpened := s.answerSDPForInboundOffer(sess, answerSDP, req.Body(), !requiresClientRenegotiation)
+	answerSDP, auxOpened, sfuOffered := s.answerSDPForInboundOfferDetailed(sess, answerSDP, req.Body(), !requiresClientRenegotiation)
 	answerSDP, sdpChanged := finalizeInboundAnswerSDP(sess, answerSDP)
 	sdpStatus := "unchanged"
 	if sdpChanged {
@@ -600,6 +600,9 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	}
 	if auxOpened {
 		s.startAuxVideoClientRenegotiation(sess)
+	}
+	for _, item := range sfuOffered {
+		s.notifySFUParticipantOffered(sess, item.streamID, item.label)
 	}
 	s.logEvent(&logstore.Event{
 		Timestamp:     time.Now(),
@@ -722,7 +725,7 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
 	}
 	answerSDP := s.createSDPAnswerForInvite(rtpPort, sess, req.Body())
-	answerSDP, auxOpened := s.answerSDPForInboundOffer(sess, answerSDP, req.Body(), !requiresClientRenegotiation)
+	answerSDP, auxOpened, sfuOffered := s.answerSDPForInboundOfferDetailed(sess, answerSDP, req.Body(), !requiresClientRenegotiation)
 	answerSDP, _ = finalizeInboundAnswerSDP(sess, answerSDP)
 	res := sip.NewResponseFromRequest(req, 200, "OK", answerSDP)
 	res.AppendHeader(&contentTypeHeaderSDPCall)
@@ -735,6 +738,9 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	if auxOpened {
 		s.startAuxVideoClientRenegotiation(sess)
+	}
+	for _, item := range sfuOffered {
+		s.notifySFUParticipantOffered(sess, item.streamID, item.label)
 	}
 	s.logEvent(&logstore.Event{
 		Timestamp:     time.Now(),

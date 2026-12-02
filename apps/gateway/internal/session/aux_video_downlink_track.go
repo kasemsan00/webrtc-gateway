@@ -400,6 +400,25 @@ func (s *Session) prepareAuxForReplacement(pc *webrtc.PeerConnection, offerSDP s
 		s.setAuxResumeOutcome(outcome)
 		return
 	}
+	if aux.IsPrimaryVideo() {
+		// SFU primary downlink writes directly to the primary VideoTrack; no
+		// auxiliary WebRTC downlink transceiver is negotiated on resume.
+		if s.SFUScreenUplink() != nil {
+			outcome.Sending = true
+			if uplinkMid, ok := AuxUplinkMidFromOffer(offerSDP, ""); ok && uplinkMid != "" {
+				s.SetAuxUplinkMid(uplinkMid)
+			} else {
+				outcome.LostUplink = true
+				outcome.Lost = true
+				s.SetAuxUplinkMid("")
+			}
+		} else {
+			s.SetAuxUplinkMid("")
+		}
+		s.setAuxResumeOutcome(outcome)
+		aux.RequestKeyframeFromSIP("webrtc-resume")
+		return
+	}
 	hasUplink := aux.HasUplink()
 	hasDownlink := aux.HasDownlink()
 	outcome.Sending = hasUplink && !hasDownlink

@@ -291,6 +291,9 @@ func (s *Session) sendSIPFeedback(kind string, force bool, trigger string, autho
 	if strings.TrimSpace(trigger) == "" {
 		trigger = kind
 	}
+	if aux := s.AuxVideo(); aux != nil && aux.IsPrimaryVideo() && aux.HasDownlink() {
+		return aux.RequestKeyframeFromSIP(trigger)
+	}
 	s.mu.Lock()
 	decision := DecideSIPKeyframeFeedback(s.sipKeyframeFeedbackInputLocked(kind, now))
 	if decision.PendingRTCP {

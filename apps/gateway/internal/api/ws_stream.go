@@ -171,6 +171,9 @@ func (s *Server) handleWSStreamUpdate(client *WSClient, msg WSMessage) {
 		}
 		if offerSDP == "" {
 			finish(streamStatusOK, "", "")
+			if sfuScreen := sess.SFUScreenUplink(); sfuScreen != nil && sfuScreen.PeerConfirmed() {
+				s.NotifyAuxVideoState(sess.ID, true, "", "local")
+			}
 			return
 		}
 
@@ -186,6 +189,9 @@ func (s *Server) handleWSStreamUpdate(client *WSClient, msg WSMessage) {
 			return
 		}
 		finish(streamStatusOK, "", answerSDP)
+		if sfuScreen := sess.SFUScreenUplink(); sfuScreen != nil && sfuScreen.PeerConfirmed() {
+			s.NotifyAuxVideoState(sess.ID, true, "", "local")
+		}
 	}()
 }
 

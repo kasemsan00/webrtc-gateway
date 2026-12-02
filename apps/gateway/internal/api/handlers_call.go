@@ -348,8 +348,11 @@ func sessionScreenShareSummary(sess *session.Session) (active bool, direction st
 	if sess == nil {
 		return false, "", false
 	}
+	if sfuScreen := sess.SFUScreenUplink(); sfuScreen != nil {
+		return true, "sending", sfuScreen.PeerConfirmed()
+	}
 	aux := sess.AuxVideo()
-	if aux == nil {
+	if aux == nil || aux.IsPrimaryVideo() {
 		return false, "", false
 	}
 	hasUp := aux.HasUplink()
@@ -376,6 +379,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		authMode, _, trunkID, _, sipUsername, _, _ := sess.GetSIPAuthContext()
 		snap := sess.Snapshot()
 		screenActive, screenDir, screenConfirmed := sessionScreenShareSummary(sess)
+		audioCodec, videoCodec := sess.GetMediaCodecs()
 
 		durationSec := int64(time.Since(sess.CreatedAt).Seconds())
 
@@ -405,6 +409,8 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			ScreenShareActive:    screenActive,
 			ScreenShareDirection: screenDir,
 			ScreenShareConfirmed: screenConfirmed,
+			AudioCodec:           audioCodec,
+			VideoCodec:           videoCodec,
 			AnsweredAt:           sessionAnsweredAt(sess),
 		}
 	}
@@ -432,6 +438,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	authMode, _, trunkID, _, sipUsername, _, _ := sess.GetSIPAuthContext()
 	snap := sess.Snapshot()
 	screenActive, screenDir, screenConfirmed := sessionScreenShareSummary(sess)
+	audioCodec, videoCodec := sess.GetMediaCodecs()
 
 	durationSec := int64(time.Since(sess.CreatedAt).Seconds())
 
@@ -461,6 +468,8 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		ScreenShareActive:    screenActive,
 		ScreenShareDirection: screenDir,
 		ScreenShareConfirmed: screenConfirmed,
+		AudioCodec:           audioCodec,
+		VideoCodec:           videoCodec,
 		AnsweredAt:           sessionAnsweredAt(sess),
 	}
 

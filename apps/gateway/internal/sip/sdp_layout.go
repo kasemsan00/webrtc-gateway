@@ -65,6 +65,7 @@ type gatewaySDPParts struct {
 	// aux is the auxiliary video section to place at the layout's auxiliary
 	// slot. It is not part of the gateway's base SDP; the caller sets it.
 	aux             []string
+	extra           map[int][]string
 	trailingNewline bool
 }
 
@@ -151,6 +152,8 @@ func layoutSDPLines(parts gatewaySDPParts, layout []session.SIPMediaSlot) (lines
 			videoPlaced = true
 		case i == auxIndex:
 			lines = append(lines, parts.aux...)
+		case len(parts.extra[i]) > 0:
+			lines = append(lines, parts.extra[i]...)
 		default:
 			lines = append(lines, slot.DeclinedLine)
 		}
@@ -166,11 +169,16 @@ func layoutSDPLines(parts gatewaySDPParts, layout []session.SIPMediaSlot) (lines
 // audio[+video] order the result is byte-identical to base. A non-empty aux
 // section is written at the layout's auxiliary slot instead of a refusal.
 func renderSDPAnswerForLayout(base []byte, layout []session.SIPMediaSlot, aux []string) []byte {
+	return renderSDPAnswerForLayoutWithExtra(base, layout, aux, nil)
+}
+
+func renderSDPAnswerForLayoutWithExtra(base []byte, layout []session.SIPMediaSlot, aux []string, extra map[int][]string) []byte {
 	if len(layout) == 0 {
 		return base
 	}
 	parts := splitGatewaySDP(base)
 	parts.aux = aux
+	parts.extra = extra
 	lines, _, _ := layoutSDPLines(parts, layout)
 	return parts.join(lines)
 }
@@ -183,11 +191,16 @@ func renderSDPAnswerForLayout(base []byte, layout []session.SIPMediaSlot, aux []
 // layout's auxiliary slot; the caller makes sure the layout has one
 // (ensureAuxSlot).
 func renderSDPOfferForLayout(base []byte, layout []session.SIPMediaSlot, aux []string) []byte {
+	return renderSDPOfferForLayoutWithExtra(base, layout, aux, nil)
+}
+
+func renderSDPOfferForLayoutWithExtra(base []byte, layout []session.SIPMediaSlot, aux []string, extra map[int][]string) []byte {
 	if len(layout) == 0 {
 		return base
 	}
 	parts := splitGatewaySDP(base)
 	parts.aux = aux
+	parts.extra = extra
 	lines, audioPlaced, videoPlaced := layoutSDPLines(parts, layout)
 	if !audioPlaced {
 		lines = append(lines, parts.audio...)

@@ -343,8 +343,16 @@ type Session struct {
 	// auxDownlink is the send-only transceiver that carries a received
 	// auxiliary stream to the client; auxResume is what the last resume did
 	// with the stream (aux_video_downlink_track.go). Both under s.mu.
-	auxDownlink                *auxDownlinkTrack `json:"-"`
-	auxResume                  AuxResumeOutcome  `json:"-"`
+	auxDownlink                *auxDownlinkTrack             `json:"-"`
+	sfuPrimarySink             *primaryVideoAuxSink          `json:"-"`
+	sfuMode                    bool                          `json:"-"`
+	sfuParticipants            map[int]*SFUParticipantStream `json:"-"`
+	sfuDownlinks               map[string]*sfuParticipantTrack `json:"-"`
+	sfuScreenUplink            *AuxVideo                     `json:"-"`
+	sfuScreenOpenedAt          time.Time                     `json:"-"`
+	sfuScreenSlotIndex         int                           `json:"-"`
+	sfuScreenSlotSet           bool                          `json:"-"`
+	auxResume                  AuxResumeOutcome              `json:"-"`
 	lastBrowserPLIReason       string            `json:"-"`
 	mode0NeedsIDR              bool              `json:"-"`
 	mode0PLIAt                 time.Time         `json:"-"`
@@ -402,9 +410,11 @@ type Session struct {
 	RemoteHeld       bool     `json:"remoteHeld,omitempty"`
 	EndReason        string   `json:"endReason,omitempty"`
 	// SIP Codec Payload Types (for RTP rewriting between SIP <-> WebRTC)
-	SIPOpusPT                 uint8 `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
-	SIPVideoPT                uint8 `json:"-"` // H.264 payload type negotiated with SIP peer (e.g., 96, 99, 103)
-	SIPVideoPacketizationMode uint8 `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1)
+	SIPOpusPT                 uint8  `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
+	SIPVideoPT                uint8  `json:"-"` // H.264 payload type negotiated with SIP peer (e.g., 96, 99, 103)
+	SIPVideoPacketizationMode uint8  `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1)
+	AudioCodec                string `json:"-"` // Negotiated WebRTC audio codec (e.g., Opus, PCMU)
+	VideoCodec                string `json:"-"` // Negotiated WebRTC video codec (e.g., H264)
 	// Incoming call state
 	IncomingSIPTx   interface{} `json:"-"` // Store SIP ServerTransaction for delayed response
 	IncomingSIPReq  interface{} `json:"-"` // Store original SIP INVITE Request for 200 OK
@@ -526,6 +536,8 @@ type Snapshot struct {
 	VideoRTCPPort             int
 	SIPOpusPT                 uint8
 	SIPVideoPT                uint8
+	AudioCodec                string
+	VideoCodec                string
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
 	TranslatorEnabled         bool
@@ -559,6 +571,8 @@ func (s *Session) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	audioCodec, videoCodec := resolveMediaCodecs(s.AudioCodec, s.SIPOpusPT, s.VideoCodec, s.SIPVideoPT)
+
 	return Snapshot{
 		ID:                        s.ID,
 		State:                     s.State,
@@ -572,6 +586,8 @@ func (s *Session) Snapshot() Snapshot {
 		VideoRTCPPort:             s.VideoRTCPPort,
 		SIPOpusPT:                 s.SIPOpusPT,
 		SIPVideoPT:                s.SIPVideoPT,
+		AudioCodec:                audioCodec,
+		VideoCodec:                videoCodec,
 		CreatedAt:                 s.CreatedAt,
 		UpdatedAt:                 s.UpdatedAt,
 		TranslatorEnabled:         s.TranslatorEnabled,
@@ -1087,6 +1103,7 @@ func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.Pe
 		}
 		kind := track.Kind().String()
 		codec := track.Codec()
+		s.SetMediaCodec(kind, codec.MimeType)
 		fmt.Printf("[%s] 🎬 OnTrack: kind=%s mime=%s pt=%d ssrc=%d clockRate=%d fmtp=%q\n",
 			id, kind, codec.MimeType, track.PayloadType(), track.SSRC(), codec.ClockRate, codec.SDPFmtpLine)
 

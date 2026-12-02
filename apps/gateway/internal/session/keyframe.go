@@ -70,6 +70,13 @@ func (s *Session) SendBrowserRecoveryToAsterisk(trigger string) string {
 	now := time.Now()
 	s.noteClientKeyframeRequest(trigger, now)
 
+	if aux := s.AuxVideo(); aux != nil && aux.IsPrimaryVideo() && aux.HasDownlink() {
+		if aux.RequestKeyframeFromSIP(trigger) {
+			return "pli"
+		}
+		return "none"
+	}
+
 	if isBrowserRecoveryTrigger(trigger) && trigger != "switch" {
 		if s.RequestSIPVideoIDRReplay(trigger) {
 			s.mu.RLock()

@@ -118,6 +118,8 @@ export function normalizeSession(raw: unknown): ActiveSession {
     screenShareActive: bool(r.screenShareActive),
     screenShareDirection: str(r.screenShareDirection),
     screenShareConfirmed: bool(r.screenShareConfirmed),
+    audioCodec: str(r.audioCodec),
+    videoCodec: str(r.videoCodec),
   }
 }
 

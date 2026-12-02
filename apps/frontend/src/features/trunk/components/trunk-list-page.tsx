@@ -19,7 +19,10 @@ import type {
   VisibilityState,
 } from '@tanstack/react-table'
 
-import type { LiveFilter } from '@/features/trunk/live-board'
+import {
+  formatCallCodecs,
+  type LiveFilter,
+} from '@/features/trunk/live-board'
 import type {
   CreateTrunkPayload,
   TestIncomingPushChannel,
@@ -424,6 +427,22 @@ export function TrunkListPage() {
     }
     return { pageActiveCalls: calls, pageTrunksOnCall: onCall }
   }, [trunks])
+
+  const codecsByTrunkId = useMemo(() => {
+    const map = new Map<number, Array<string>>()
+    for (const session of liveData.sessions) {
+      if (!session.trunkId) continue
+      const label = formatCallCodecs(session.videoCodec, session.audioCodec)
+      if (!label) continue
+      const existing = map.get(session.trunkId)
+      if (existing) {
+        if (!existing.includes(label)) existing.push(label)
+      } else {
+        map.set(session.trunkId, [label])
+      }
+    }
+    return map
+  }, [liveData.sessions])
 
   // Map sortMode to backend sort parameters
   const getSortParams = useCallback((): {
@@ -1707,9 +1726,27 @@ function TrunkTable({
       {
         id: 'calls',
         header: 'Calls',
-        cell: ({ row }) => (
-          <ActiveCallsDisplay count={row.original.activeCallCount} />
-        ),
+        cell: ({ row }) => {
+          const codecs =
+            row.original.activeCallCount > 0
+              ? (codecsByTrunkId.get(row.original.id) ?? [])
+              : []
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <ActiveCallsDisplay count={row.original.activeCallCount} />
+              {codecs.map((codec) => (
+                <span
+                  key={codec}
+                  className="inline-flex items-center rounded-full border border-border/80 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-muted-foreground"
+                  data-call-codecs={codec}
+                  title={`Negotiated codecs: ${codec}`}
+                >
+                  {codec}
+                </span>
+              ))}
+            </div>
+          )
+        },
       },
       {
         id: 'owner',

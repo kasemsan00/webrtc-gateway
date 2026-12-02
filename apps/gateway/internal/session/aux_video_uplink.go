@@ -319,7 +319,7 @@ func (s *Session) forwardAuxUplinkOnPC(pc *webrtc.PeerConnection, reader rtpByte
 			continue
 		}
 
-		aux := s.AuxVideo()
+		aux := s.AuxUplinkVideo()
 		if aux == nil {
 			bound = nil
 			cache.observe(packet)

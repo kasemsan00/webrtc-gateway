@@ -27,6 +27,14 @@ type AuxVideoReceiver interface {
 	NotifyAuxVideoOffered(sessionID string)
 }
 
+// SFUVideoReceiver is optionally implemented by the API server to negotiate
+// additional ConfBridge SFU participant video streams (slot 3+) over WebRTC.
+type SFUVideoReceiver interface {
+	CanReceiveSFUVideo(sessionID string) bool
+	NotifySFUParticipantOffered(sessionID, streamID, label string)
+	NotifySFUParticipantState(sessionID, streamID, label string, active bool, reason string)
+}
+
 const (
 	screenStreamReadyBody       = "@screen:ready"
 	screenStreamUnsupportedBody = "@screen:unsupported"
@@ -50,6 +58,23 @@ func (s *Server) canReceiveAuxVideo(sess *session.Session) bool {
 func (s *Server) startAuxVideoClientRenegotiation(sess *session.Session) {
 	if receiver, ok := s.midCallNotifier.(AuxVideoReceiver); ok {
 		receiver.NotifyAuxVideoOffered(sess.ID)
+	}
+}
+
+func (s *Server) canReceiveSFUVideo(sess *session.Session) bool {
+	receiver, ok := s.midCallNotifier.(SFUVideoReceiver)
+	return ok && sess != nil && receiver.CanReceiveSFUVideo(sess.ID)
+}
+
+func (s *Server) notifySFUParticipantOffered(sess *session.Session, streamID, label string) {
+	if receiver, ok := s.midCallNotifier.(SFUVideoReceiver); ok && sess != nil {
+		receiver.NotifySFUParticipantOffered(sess.ID, streamID, label)
+	}
+}
+
+func (s *Server) notifySFUParticipantState(sess *session.Session, streamID, label string, active bool, reason string) {
+	if receiver, ok := s.midCallNotifier.(SFUVideoReceiver); ok && sess != nil {
+		receiver.NotifySFUParticipantState(sess.ID, streamID, label, active, reason)
 	}
 }
 
@@ -153,12 +178,12 @@ func (s *Server) scheduleAuxKeyframeFollowup(sess *session.Session, aux *session
 		delay = defaultScreenKeyframeFollowupDelay
 	}
 	time.AfterFunc(delay, func() {
-		if sess.AuxVideo() == aux {
+		if sess.AuxUplinkVideo() == aux {
 			aux.RequestKeyframeFromBrowser("peer-ready-followup")
 		}
 	})
 	time.AfterFunc(delay*2, func() {
-		if sess.AuxVideo() == aux && aux.Stats().UplinkForwarded == 0 {
+		if sess.AuxUplinkVideo() == aux && aux.Stats().UplinkForwarded == 0 {
 			aux.RequestKeyframeFromBrowser("peer-ready-stalled")
 		}
 	})

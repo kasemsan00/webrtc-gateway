@@ -21,6 +21,8 @@ export interface ActiveSession {
   screenShareActive?: boolean
   screenShareDirection?: 'sending' | 'receiving' | 'both' | string
   screenShareConfirmed?: boolean
+  audioCodec?: string
+  videoCodec?: string
 }
 
 export interface ActiveSessionsListResponse {

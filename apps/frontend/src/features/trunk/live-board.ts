@@ -61,6 +61,10 @@ export interface LiveCall {
   screenShareConfirmed: boolean
   /** True when the WS client handling this call opted into multiVideo. */
   multiVideo: boolean
+  /** Negotiated audio codec label (e.g. Opus, PCMU). */
+  audioCodec: string
+  /** Negotiated video codec label (e.g. H264). */
+  videoCodec: string
 }
 
 export type OperatorKind = 'agent' | 'app' | 'user' | 'line'
@@ -168,6 +172,13 @@ function normalizeDirection(direction: string): LiveCall['direction'] {
   return 'unknown'
 }
 
+export function formatCallCodecs(
+  videoCodec?: string,
+  audioCodec?: string,
+): string {
+  return [videoCodec?.trim(), audioCodec?.trim()].filter(Boolean).join(' + ')
+}
+
 function normalizeScreenShareMode(
   active?: boolean,
   direction?: string,
@@ -211,6 +222,8 @@ export function toLiveCall(session: ActiveSession): LiveCall | null {
     ),
     screenShareConfirmed: Boolean(session.screenShareConfirmed),
     multiVideo: false,
+    audioCodec: (session.audioCodec ?? '').trim(),
+    videoCodec: (session.videoCodec ?? '').trim(),
   }
 }
 

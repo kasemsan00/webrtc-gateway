@@ -74,6 +74,46 @@ func (s *Server) openAuxVideoForSession(sess *session.Session) (*session.AuxVide
 	return aux, nil
 }
 
+func (s *Server) openSFUParticipantForSession(sess *session.Session, slotIndex int, streamID, label string) (*session.SFUParticipantStream, error) {
+	if sess == nil {
+		return nil, fmt.Errorf("session required")
+	}
+	port, rtpConn, rtcpConn, err := s.bindRTPPortPair()
+	if err != nil {
+		return nil, err
+	}
+	part, err := sess.OpenSFUParticipant(slotIndex, streamID, label, rtpConn, rtcpConn, port, port+1)
+	if err != nil {
+		rtpConn.Close()
+		rtcpConn.Close()
+		return nil, err
+	}
+
+	go s.readAuxVideoSocket(rtpConn, part.Aux, true)
+	go s.readAuxVideoSocket(rtcpConn, part.Aux, false)
+	return part, nil
+}
+
+func (s *Server) openSFUScreenUplinkForSession(sess *session.Session) (*session.AuxVideo, error) {
+	if sess == nil {
+		return nil, fmt.Errorf("session required")
+	}
+	port, rtpConn, rtcpConn, err := s.bindRTPPortPair()
+	if err != nil {
+		return nil, err
+	}
+	aux, err := sess.OpenSFUScreenUplink(rtpConn, rtcpConn, port, port+1)
+	if err != nil {
+		rtpConn.Close()
+		rtcpConn.Close()
+		return nil, err
+	}
+
+	go s.readAuxVideoSocket(rtpConn, aux, true)
+	go s.readAuxVideoSocket(rtcpConn, aux, false)
+	return aux, nil
+}
+
 // auxSocketMaxConsecutiveReadErrors ends a read loop whose socket keeps
 // failing without having been closed.
 const auxSocketMaxConsecutiveReadErrors = 50

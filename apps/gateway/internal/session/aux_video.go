@@ -41,6 +41,10 @@ type AuxVideo struct {
 	payloadType       uint8
 	packetizationMode uint8
 	sipDirection      string
+	// primaryVideo marks a SIP 2nd m=video downlink (e.g. Asterisk ConfBridge
+	// SFU) that feeds the primary WebRTC camera VideoTrack rather than a
+	// separate screen-share track.
+	primaryVideo      bool
 	// peerConfirmed is set once the far end reported it shows the stream.
 	peerConfirmed bool
 	// remoteHeld is set when an inbound SIP offer marks the auxiliary m-line
@@ -150,6 +154,24 @@ func (s *Session) OpenAuxVideo(rtpConn, rtcpConn *net.UDPConn, rtpPort, rtcpPort
 	return aux, nil
 }
 
+func (a *AuxVideo) SetPrimaryVideo(v bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.primaryVideo = v
+	a.mu.Unlock()
+}
+
+func (a *AuxVideo) IsPrimaryVideo() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.primaryVideo
+}
+
 // AuxVideo returns the session's open auxiliary video stream, or nil.
 func (s *Session) AuxVideo() *AuxVideo {
 	if s == nil {
@@ -191,8 +213,13 @@ func (s *Session) CloseAuxVideo(reason string) bool {
 // open; a new track can be attached with SetLocalTrack.
 func (s *Session) detachAuxVideoTrack() {
 	if aux := s.AuxVideo(); aux != nil {
-		aux.SetLocalTrack(nil)
+		if !aux.IsPrimaryVideo() {
+			aux.SetLocalTrack(nil)
+		}
 		aux.BindUplinkTrack(0, nil)
+	}
+	if sfuScreen := s.SFUScreenUplink(); sfuScreen != nil {
+		sfuScreen.BindUplinkTrack(0, nil)
 	}
 	s.mu.Lock()
 	s.auxUplinkPC = nil
@@ -204,6 +231,7 @@ func (s *Session) detachAuxVideoTrack() {
 		cache.reset()
 	}
 	s.dropAuxDownlinkTrack()
+	s.detachSFUParticipantTracks()
 }
 
 func (s *Session) clearAuxUplinkBinding(pc *webrtc.PeerConnection, ssrc uint32) {
@@ -271,8 +299,13 @@ func (s *Session) routeAuxUplinkTrack(pc *webrtc.PeerConnection, track *webrtc.T
 	s.auxUplinkPC = pc
 	s.auxUplinkSSRC = ssrc
 	s.auxUplinkWriteRTCP = pc.WriteRTCP
-	aux := s.auxVideo
+	sfuScreen := s.sfuScreenUplink
+	regularAux := s.auxVideo
 	s.mu.Unlock()
+	aux := sfuScreen
+	if aux == nil && regularAux != nil && !regularAux.IsPrimaryVideo() {
+		aux = regularAux
+	}
 	fmt.Printf("[%s] aux_video_uplink_track mid=%s ssrc=%d pt=%d\n", s.ID, mid, track.SSRC(), track.PayloadType())
 	if aux != nil {
 		aux.BindUplinkTrack(ssrc, pc.WriteRTCP)

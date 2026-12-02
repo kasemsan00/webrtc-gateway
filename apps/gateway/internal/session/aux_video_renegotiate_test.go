@@ -23,6 +23,7 @@ func TestAuxVideoMidFromOffer(t *testing.T) {
 	}{
 		{name: "camera and screen", sdp: "v=0\r\n" + audio + camera + screen, wantMid: "screen-2", wantOK: true},
 		{name: "camera, remote screen recvonly, and local screen sendonly", sdp: "v=0\r\n" + audio + camera + remoteScreen + screen, wantMid: "screen-2", wantOK: true},
+		{name: "camera, two SFU participants recvonly, and local screen sendonly", sdp: "v=0\r\n" + audio + camera + remoteScreen + strings.Replace(remoteScreen, "remote-screen", "sfu-4", 1) + screen, wantMid: "screen-2", wantOK: true},
 		{name: "camera only", sdp: "v=0\r\n" + audio + camera},
 		{name: "audio only", sdp: "v=0\r\n" + audio},
 		{name: "three videos (ambiguous two sendonly)", sdp: "v=0\r\n" + audio + camera + screen + screen},

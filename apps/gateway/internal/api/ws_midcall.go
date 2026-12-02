@@ -55,6 +55,10 @@ func (s *Server) handleWSRenegotiateAnswer(client *WSClient, msg WSMessage) {
 		s.handleStreamAddedAnswer(client, sess, pending, msg, status)
 		return
 	}
+	if strings.HasPrefix(pending.Source, sfuStreamAddedSourcePrefix) {
+		s.handleSFUStreamAddedAnswer(client, sess, pending, msg, status)
+		return
+	}
 
 	resultSDP := ""
 	var completed bool
@@ -145,6 +149,11 @@ func (s *Server) scheduleMidCallRenegotiationTimeout(sessionID, renegotiationID 
 		if pending.ID == renegotiationID && pending.Source == session.MidCallRenegotiationSourceStreamAdded {
 			// The client never added the screen. Close the SIP stream and let the sharing leg know.
 			s.abortReceivedAuxStream(sess, "client-timeout")
+		} else if pending.ID == renegotiationID && strings.HasPrefix(pending.Source, sfuStreamAddedSourcePrefix) {
+			streamID := strings.TrimPrefix(pending.Source, sfuStreamAddedSourcePrefix)
+			if part := sess.SFUParticipantByStreamID(streamID); part != nil {
+				sess.CloseSFUParticipant(part.SlotIndex, "client-timeout")
+			}
 		}
 
 		s.mu.RLock()
@@ -190,9 +199,12 @@ func (s *Server) handleWSClientState(client *WSClient, msg WSMessage) {
 	if client.multiCall {
 		client.activeCalls = max(msg.ActiveCalls, 0)
 	}
-	// Same opt-in rule for a second (screen) video stream.
+	// Same opt-in rule for a second (screen) video stream and SFU participants.
 	if !client.publicOnly && msg.MultiVideo {
 		client.multiVideo = true
+	}
+	if !client.publicOnly && msg.SFUVideo && client.multiVideo {
+		client.sfuVideo = true
 	}
 	s.mu.Unlock()
 	s.notifyWSClientChanged("updated", client)

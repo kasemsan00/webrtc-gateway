@@ -44,6 +44,7 @@ import {
   buildTrunkLiveRows,
   callTimerSec,
   collectNonTrunkCalls,
+  formatCallCodecs,
   formatCallDuration,
   isActiveLiveRow,
   matchesLiveFilter,
@@ -393,6 +394,26 @@ function MultiStreamChip({ active }: { active: boolean }) {
     >
       <RiComputerLine className="size-3.5" aria-hidden />
       Multi-stream
+    </span>
+  )
+}
+
+function CodecBadge({
+  videoCodec,
+  audioCodec,
+}: {
+  videoCodec?: string
+  audioCodec?: string
+}) {
+  const label = formatCallCodecs(videoCodec, audioCodec)
+  if (!label) return null
+  return (
+    <span
+      className="inline-flex items-center rounded-full border border-border/80 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-muted-foreground"
+      data-call-codecs={label}
+      title={`Negotiated codecs: ${label}`}
+    >
+      {label}
     </span>
   )
 }
@@ -801,6 +822,7 @@ function CallFlow({
   const elapsed = formatCallDuration(callTimerSec(call, now, fetchedAt))
   const Arrow = inbound ? RiArrowLeftLine : RiArrowRightLine
   const MobileGlyph = ringing ? Arrow : RiArrowLeftRightLine
+  const codecLabel = formatCallCodecs(call.videoCodec, call.audioCodec)
 
   return (
     <motion.div
@@ -826,8 +848,12 @@ function CallFlow({
           <span className="font-mono tabular-nums">{elapsed}</span>
           {!inbound ? <Arrow className="size-4" aria-hidden /> : null}
         </LinkCell>
-        {call.screenShare ? (
-          <div className="flex justify-center">
+        {call.screenShare || codecLabel ? (
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <CodecBadge
+              videoCodec={call.videoCodec}
+              audioCodec={call.audioCodec}
+            />
             <ScreenShareBadge
               mode={call.screenShare}
               confirmed={call.screenShareConfirmed}

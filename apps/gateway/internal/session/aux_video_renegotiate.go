@@ -58,7 +58,7 @@ func AuxVideoMidFromOffer(sdp string) (string, bool) {
 // section named by excludeMid).
 func AuxUplinkMidFromOffer(sdp, excludeMid string) (string, bool) {
 	activeCount, auxSections := parseAuxOfferVideoSections(sdp)
-	if activeCount < 2 || activeCount > 3 {
+	if activeCount < 2 {
 		return "", false
 	}
 	if activeCount == 2 {
@@ -69,7 +69,7 @@ func AuxUplinkMidFromOffer(sdp, excludeMid string) (string, bool) {
 		return sec.mid, true
 	}
 
-	// Three active video sections: camera + downlink (recvonly) + uplink (sendonly/sendrecv).
+	// Three or more active video sections: camera + downlink(s) (recvonly) + uplink (sendonly/sendrecv).
 	var candidates []auxOfferVideoSection
 	for _, sec := range auxSections {
 		if sec.mid == "" {

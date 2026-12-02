@@ -446,4 +446,45 @@ describe('TrunkLiveBoard transitions', () => {
     expect(androidBadge?.textContent).toContain('Android')
     expect(unknownBadge?.textContent).toContain('Last used')
   })
+
+  it('displays negotiated codec badges on active calls and omits when absent', () => {
+    const trunks = [
+      makeTrunk({ id: 1, name: 'Video Trunk', username: '1001' }),
+      makeTrunk({ id: 2, name: 'Audio Trunk', username: '1002' }),
+      makeTrunk({ id: 3, name: 'Plain Trunk', username: '1003' }),
+    ]
+    const sessions = [
+      makeSession({
+        id: 's-av',
+        trunkId: 1,
+        videoCodec: 'H264',
+        audioCodec: 'Opus',
+      }),
+      makeSession({
+        id: 's-a',
+        trunkId: 2,
+        audioCodec: 'Opus',
+      }),
+      makeSession({
+        id: 's-none',
+        trunkId: 3,
+      }),
+    ]
+
+    const { container } = render(
+      <TrunkLiveBoard
+        trunks={trunks}
+        sessions={sessions}
+        clients={[]}
+        filter="all"
+        onFilterChange={() => {}}
+        sessionsFetchedAt={Date.now()}
+      />,
+    )
+
+    const codecBadges = container.querySelectorAll('[data-call-codecs]')
+    expect(codecBadges).toHaveLength(2)
+    expect(screen.getByText('H264 + Opus')).toBeTruthy()
+    expect(screen.getByText('Opus')).toBeTruthy()
+  })
 })

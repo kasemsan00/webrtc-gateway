@@ -56,6 +56,9 @@ type SessionResponse struct {
 	ScreenShareActive    bool   `json:"screenShareActive,omitempty"`
 	ScreenShareDirection string `json:"screenShareDirection,omitempty"` // "sending" | "receiving" | "both"
 	ScreenShareConfirmed bool   `json:"screenShareConfirmed,omitempty"`
+	// Negotiated media codecs for live call display.
+	AudioCodec string `json:"audioCodec,omitempty"`
+	VideoCodec string `json:"videoCodec,omitempty"`
 	// AnsweredAt is RFC3339 and null until the call first becomes active.
 	AnsweredAt *string `json:"answeredAt"`
 }

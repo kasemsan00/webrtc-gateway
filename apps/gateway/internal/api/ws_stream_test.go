@@ -466,3 +466,30 @@ func TestWebSocketAcceptsLargeMultiVideoSDPMessageAbove16KB(t *testing.T) {
 		t.Fatal("did not receive pong after large multi-video message")
 	}
 }
+
+func TestStreamUpdateSFUScreenShareEmitsConfirmedState(t *testing.T) {
+	rig := newStreamTestRig(t)
+	rig.sess.SetSFUMode(true)
+	rig.sess.SetAuxUplinkMid("2")
+	rig.maker.onOpen = func() {
+		_, err := rig.sess.OpenSFUScreenUplink(nil, nil, 30000, 30001)
+		if err != nil {
+			t.Errorf("OpenSFUScreenUplink: %v", err)
+			return
+		}
+		rig.sess.SFUScreenUplink().MarkPeerConfirmed()
+	}
+
+	rig.srv.handleWSStreamUpdate(rig.client, WSMessage{
+		Type:      "stream_update",
+		SessionID: rig.sess.ID,
+		Role:      "screen",
+		Action:    "add",
+	})
+	first := readWSTestMessage(t, rig.client)
+	assertStreamResult(t, first, "ok", "")
+	second := readWSTestMessage(t, rig.client)
+	if second.Type != "stream_state" || second.Active == nil || !*second.Active || second.Direction != "local" {
+		t.Fatalf("expected stream_state(active=true, direction=local), got %+v", second)
+	}
+}

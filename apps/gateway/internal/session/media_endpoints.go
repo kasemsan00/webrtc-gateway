@@ -12,6 +12,8 @@ import (
 func (s *Session) CloseMediaTransports() {
 	s.DisableInboundGain()
 	s.CloseAuxVideo("media-transports-closed")
+	s.CloseSFUScreenUplink("media-transports-closed")
+	s.CloseAllSFUParticipants("media-transports-closed")
 
 	s.mu.Lock()
 	audioRTP := s.RTPConn
