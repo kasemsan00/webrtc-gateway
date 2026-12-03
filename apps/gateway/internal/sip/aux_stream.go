@@ -1079,7 +1079,7 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 			case offeredI && allowOpen && (sess.IsSFUMode() || (aux != nil && aux.HasUplink() && !aux.HasDownlink())) &&
 				s.canReceiveSFUVideo(sess) && descI.direction == "sendonly":
 				sess.SetSFUMode(true)
-				sharerID, sharerLabel, matchedScreen := s.matchActiveSFUScreenSharer(sess)
+				sharerID, sharerLabel, matchedScreen := s.matchActiveSFUScreenSharer(sess, descI.label)
 				isSlides := strings.EqualFold(descI.content, "slides")
 				var streamID, label string
 				if matchedScreen || isSlides {
@@ -1177,7 +1177,7 @@ func sfuConferenceRoomKey(sess *session.Session) string {
 
 const sfuScreenCorrelateWindow = 10 * time.Second
 
-func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessionID, sharerLabel string, matched bool) {
+func (s *Server) matchActiveSFUScreenSharer(sess *session.Session, label string) (sharerSessionID, sharerLabel string, matched bool) {
 	if s == nil || s.sessionMgr == nil || sess == nil {
 		return "", "", false
 	}
@@ -1191,6 +1191,9 @@ func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessio
 	var bestLate *session.Session
 	var bestLateOpenedAt time.Time
 	otherRoomSessions := 0
+	candidates := 0
+	var named *session.Session
+	namedCount := 0
 	for _, other := range s.sessionMgr.ListSessions() {
 		if other == nil || other.ID == sess.ID || other.GetState() != session.StateActive {
 			continue
@@ -1204,6 +1207,12 @@ func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessio
 		}
 		if sess.HasSFUScreenFromSharer(other.ID) {
 			continue
+		}
+		candidates++
+		_, from, _, _ := other.GetCallInfo()
+		if label != "" && label == extractUsernameFromURI(from) {
+			named = other
+			namedCount++
 		}
 		openedAt := other.SFUScreenOpenedAt()
 		if !openedAt.IsZero() && now.Sub(openedAt) <= sfuScreenCorrelateWindow {
@@ -1239,6 +1248,12 @@ func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessio
 	}
 	if best == nil {
 		return "", "", false
+	}
+	if candidates > 1 {
+		if namedCount != 1 {
+			return "", "", true
+		}
+		best = named
 	}
 	_, from, _, _ := best.GetCallInfo()
 	return best.ID, extractUsernameFromURI(from), true
@@ -1290,5 +1305,3 @@ func (s *Server) relaySFUScreenKeyframeToSharer(sharerSessionID string) {
 	// or sfu-ready PLI (<1s ago) cannot stall initial decode on viewer attach/reuse.
 	sfuScreen.RequestKeyframeFromBrowserForced("sfu-peer-request")
 }
-
-

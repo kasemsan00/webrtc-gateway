@@ -1072,4 +1072,17 @@ func TestSFULateJoinerCorrelatesActiveScreenAfterWindow(t *testing.T) {
 	if len(thirdParts) != 2 || thirdParts[0].StreamID != "sfu-3" || thirdParts[1].StreamID != "sfu-screen-4" || thirdParts[1].Label != "00025" {
 		t.Fatalf("expected 3rd joiner slot 3=sfu-3 and slot 4=sfu-screen-4 (00025), got %+v", thirdParts)
 	}
+	if _, err := rejoiner.OpenSFUScreenUplink(nil, nil, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	viewer := createJoiner("viewer", "call-sfu-two-sharers")
+	for _, tt := range []struct{ label, wantID string }{
+		{"", ""}, {"lab90001", rejoiner.ID}, {"00025", sharer.ID},
+	} {
+		id, _, screen := srv.matchActiveSFUScreenSharer(viewer, tt.label)
+		if !screen || id != tt.wantID {
+			t.Fatalf("label %q: got owner %q, screen %v; want %q", tt.label, id, screen, tt.wantID)
+		}
+	}
+
 }
