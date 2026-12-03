@@ -154,6 +154,17 @@ func (s *Session) TryMarkRemoteVideoReady(hasParameterSets bool) bool {
 	return true
 }
 
+// ResetRemoteVideoReady clears the one-shot ready latch so a subsequent SFU
+// primary video stream can notify media receiving again.
+func (s *Session) ResetRemoteVideoReady() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.remoteVideoReadyNotified = false
+	s.mu.Unlock()
+}
+
 // TryMarkRemoteAudioReady marks the first remote-audio-ready notify.
 func (s *Session) TryMarkRemoteAudioReady() bool {
 	s.mu.Lock()

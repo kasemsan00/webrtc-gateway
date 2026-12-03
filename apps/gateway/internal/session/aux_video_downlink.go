@@ -40,6 +40,9 @@ func (h *auxRTPHistory) get(seq uint16) []byte {
 // track. Packets are passed through unchanged; the track rewrites SSRC and
 // payload type for the browser. data is copied, so the caller may reuse it.
 func (a *AuxVideo) HandleSIPRTP(data []byte) {
+	if a == nil {
+		return
+	}
 	var header rtp.Header
 	headerLen, err := header.Unmarshal(data)
 	if err != nil || headerLen > len(data) {
@@ -52,6 +55,11 @@ func (a *AuxVideo) HandleSIPRTP(data []byte) {
 		return
 	}
 	a.stats.DownlinkPackets++
+	if a.reorder == nil || a.sipDirection == "sendonly" {
+		a.stats.DownlinkDropped++
+		a.mu.Unlock()
+		return
+	}
 	sourceChanged := a.remoteSSRC != header.SSRC
 	if sourceChanged {
 		a.remoteSSRC = header.SSRC

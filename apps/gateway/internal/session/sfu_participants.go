@@ -20,6 +20,7 @@ type SFUParticipantStream struct {
 	StreamID        string
 	Label           string
 	SharerSessionID string
+	Hidden          bool
 	Aux             *AuxVideo
 }
 
@@ -243,6 +244,48 @@ func (s *Session) SetSFUParticipantSharer(slotIndex int, sharerSessionID string)
 	s.mu.Unlock()
 }
 
+// IsSFUParticipantHidden reports whether an SFU participant slot is currently hidden
+// (for example, a paused screen-share downlink waiting to be retired on re-INVITE).
+func (s *Session) IsSFUParticipantHidden(slotIndex int) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	part := s.sfuParticipants[slotIndex]
+	hidden := part != nil && part.Hidden
+	s.mu.RUnlock()
+	return hidden
+}
+
+// PauseSFUScreenFromSharer hides an active sfu-screen-* downlink sourced by
+// sharerSessionID and detaches its writer so late RTP packets are dropped cleanly.
+func (s *Session) PauseSFUScreenFromSharer(sharerSessionID string) (streamID, label string, slotIndex int, paused bool) {
+	if s == nil || sharerSessionID == "" {
+		return "", "", -1, false
+	}
+	var aux *AuxVideo
+	s.mu.Lock()
+	for _, part := range s.sfuParticipants {
+		if part != nil && strings.HasPrefix(part.StreamID, "sfu-screen-") && part.SharerSessionID == sharerSessionID && !part.Hidden {
+			part.Hidden = true
+			streamID = part.StreamID
+			label = part.Label
+			slotIndex = part.SlotIndex
+			aux = part.Aux
+			paused = true
+			s.UpdatedAt = time.Now()
+			break
+		}
+	}
+	s.mu.Unlock()
+	if paused && aux != nil {
+		aux.setLocalWriter(nil)
+	}
+	return streamID, label, slotIndex, paused
+}
+
+
+
 // HasSFUScreenFromSharer reports whether this session already has an active
 // sfu-screen-* downlink attributed to sharerSessionID.
 func (s *Session) HasSFUScreenFromSharer(sharerSessionID string) bool {
@@ -252,7 +295,7 @@ func (s *Session) HasSFUScreenFromSharer(sharerSessionID string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, part := range s.sfuParticipants {
-		if part != nil && strings.HasPrefix(part.StreamID, "sfu-screen-") && part.SharerSessionID == sharerSessionID {
+		if part != nil && !part.Hidden && strings.HasPrefix(part.StreamID, "sfu-screen-") && part.SharerSessionID == sharerSessionID {
 			return true
 		}
 	}

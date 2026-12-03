@@ -170,6 +170,9 @@ func (b *VideoReorderBuffer) Serialize(fn func()) {
 // Push adds a packet to the reorder buffer. It may trigger immediate or
 // deferred flushes depending on sequence position relative to nextSeq.
 func (b *VideoReorderBuffer) Push(seq uint16, data []byte, isKeyframe bool) {
+	if b == nil {
+		return
+	}
 	b.emitMu.Lock()
 	writes, skips := b.pushCollect(seq, data, isKeyframe)
 	b.writeLocked(writes)
@@ -433,6 +436,9 @@ func (b *VideoReorderBuffer) Pending() int {
 // Reset drops packets pending from the previous SIP media generation and lets
 // the next packet establish a fresh source sequence baseline.
 func (b *VideoReorderBuffer) Reset() {
+	if b == nil {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.timer != nil {
@@ -449,6 +455,9 @@ func (b *VideoReorderBuffer) Reset() {
 // Drain flushes all remaining buffered packets and stops the timer.
 // Called on session teardown.
 func (b *VideoReorderBuffer) Drain() {
+	if b == nil {
+		return
+	}
 	var writes []reorderWrite
 
 	b.emitMu.Lock()

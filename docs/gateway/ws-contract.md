@@ -280,13 +280,13 @@ Additive server→client signal when remote SIP media is first observed as ready
 }
 ```
 
-| Field       | Values             | Meaning                 |
-| ----------- | ------------------ | ----------------------- |
-| `kind`      | `video` \| `audio` | Media type              |
-| `direction` | `remote`           | SIP→WebRTC (v1)         |
-| `state`     | `receiving`        | First ready observation |
+| Field       | Values                 | Meaning                                  |
+| ----------- | ---------------------- | ---------------------------------------- |
+| `kind`      | `video` \| `audio`     | Media type                               |
+| `direction` | `remote`               | SIP→WebRTC (v1)                          |
+| `state`     | `receiving` \| `stopped` | First ready observation or SFU stream stop |
 
-Video `receiving` is emitted once per session when the gateway has parameter sets (SPS/PPS) and observes a complete IDR (or legacy keyframe with cached sets). Audio `receiving` is emitted once on the first accepted SIP audio RTP write to the WebRTC track. SSRC-learn alone does not emit video ready. Missing WS clients are non-fatal.
+Video `receiving` is emitted once per session when the gateway has parameter sets (SPS/PPS) and observes a complete IDR (or legacy keyframe with cached sets). Audio `receiving` is emitted once on the first accepted SIP audio RTP write to the WebRTC track. Video `stopped` is emitted when an SFU primary remote video stream closes (`m=video 0`) or becomes `a=inactive` so the client can clear the frozen last frame; the per-session ready latch resets so a later joining participant emits `receiving` again. Older clients safely ignore states other than `receiving`. SSRC-learn alone does not emit video ready. Missing WS clients are non-fatal.
 
 ### Admin WebSocket connection diagnostics
 

@@ -223,6 +223,13 @@ func (s *Server) notifyRemoteMediaReady(sess *session.Session, kind string) {
 	s.remoteMediaNotifier.NotifyRemoteMedia(sess.ID, kind, "remote", "receiving")
 }
 
+func (s *Server) notifyRemoteMediaStopped(sess *session.Session, kind string) {
+	if sess == nil || s.remoteMediaNotifier == nil {
+		return
+	}
+	s.remoteMediaNotifier.NotifyRemoteMedia(sess.ID, kind, "remote", "stopped")
+}
+
 func (s *Server) SetSwitchVideoRenegotiationStarter(starter SwitchVideoRenegotiationStarter) {
 	s.switchRenegotiationStarter = starter
 }

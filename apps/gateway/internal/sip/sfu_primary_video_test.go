@@ -337,3 +337,106 @@ func TestSFUPrimaryVideoLeaveRejoinSequenceMonotonicityAndScreenShareRejection(t
 		t.Fatalf("expected monotonic outgoing seq across SSRC switch: seq1=%d seq2=%d", seq1, seq2)
 	}
 }
+
+type remoteMediaEvent struct {
+	sessionID string
+	kind      string
+	direction string
+	state     string
+}
+
+type stubRemoteMediaNotifier struct {
+	mu     sync.Mutex
+	events []remoteMediaEvent
+}
+
+func (n *stubRemoteMediaNotifier) NotifyRemoteMedia(sessionID, kind, direction, state string) {
+	n.mu.Lock()
+	n.events = append(n.events, remoteMediaEvent{
+		sessionID: sessionID,
+		kind:      kind,
+		direction: direction,
+		state:     state,
+	})
+	n.mu.Unlock()
+}
+
+func (n *stubRemoteMediaNotifier) snapshot() []remoteMediaEvent {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]remoteMediaEvent, len(n.events))
+	copy(out, n.events)
+	return out
+}
+
+func TestSFUPrimaryVideoEmitsMediaStoppedAndReceivingAcrossLeaveRejoinAndInactive(t *testing.T) {
+	srv, _, sess, _ := newSFUTestSessionAndServer(
+		t, "outbound", "sip:00025@203.0.113.20", "sip:8888@203.0.113.20", "call-sfu-media-events", true,
+	)
+	mediaNotifier := &stubRemoteMediaNotifier{}
+	srv.SetRemoteMediaNotifier(mediaNotifier)
+	spy := &spyVideoEgressTrack{}
+	sess.VideoTrack = spy
+
+	// 1. Join #1 + first H.264 IDR -> receiving
+	tx1 := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-media-events", sfuOfferBody(20006, "sendonly", "")), tx1)
+	assertResponseCodes(t, tx1, []int{100, 200})
+	aux1 := sess.AuxVideo()
+	if aux1 == nil || !aux1.IsPrimaryVideo() {
+		t.Fatalf("expected aux1 IsPrimaryVideo, got %+v", aux1)
+	}
+	aux1.HandleSIPRTP(sfuH264IDRPacket(10, 90000, 0xAAAA0001))
+	waitFor(t, "join #1 media receiving", func() bool {
+		return len(mediaNotifier.snapshot()) >= 1
+	})
+
+	// 2. a=inactive on slot 2 -> stopped, then unhold + IDR -> receiving
+	txInactive := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-media-events", sfuOfferBody(20006, "inactive", "")), txInactive)
+	assertResponseCodes(t, txInactive, []int{100, 200})
+	waitFor(t, "inactive media stopped", func() bool {
+		return len(mediaNotifier.snapshot()) >= 2
+	})
+
+	txUnhold := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-media-events", sfuOfferBody(20006, "sendonly", "")), txUnhold)
+	assertResponseCodes(t, txUnhold, []int{100, 200})
+	aux1.HandleSIPRTP(sfuH264IDRPacket(11, 93000, 0xAAAA0001))
+	waitFor(t, "unhold media receiving", func() bool {
+		return len(mediaNotifier.snapshot()) >= 3
+	})
+
+	// 3. Leave (m=video 0) -> stopped
+	txLeave := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-media-events", sfuOfferBody(0, "inactive", "")), txLeave)
+	assertResponseCodes(t, txLeave, []int{100, 200})
+	waitFor(t, "leave media stopped", func() bool {
+		return len(mediaNotifier.snapshot()) >= 4
+	})
+
+	// 4. Rejoin #2 + IDR -> receiving again
+	tx2 := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-media-events", sfuOfferBody(20010, "sendonly", "")), tx2)
+	assertResponseCodes(t, tx2, []int{100, 200})
+	aux2 := sess.AuxVideo()
+	if aux2 == nil || !aux2.IsPrimaryVideo() {
+		t.Fatalf("expected aux2 IsPrimaryVideo, got %+v", aux2)
+	}
+	aux2.HandleSIPRTP(sfuH264IDRPacket(20, 180000, 0xBBBB0002))
+	waitFor(t, "rejoin #2 media receiving", func() bool {
+		return len(mediaNotifier.snapshot()) >= 5
+	})
+
+	events := mediaNotifier.snapshot()
+	wantStates := []string{"receiving", "stopped", "receiving", "stopped", "receiving"}
+	if len(events) != len(wantStates) {
+		t.Fatalf("got %d events %+v, want %v", len(events), events, wantStates)
+	}
+	for i, want := range wantStates {
+		ev := events[i]
+		if ev.sessionID != sess.ID || ev.kind != "video" || ev.direction != "remote" || ev.state != want {
+			t.Fatalf("event[%d] = %+v, want session=%s kind=video direction=remote state=%s", i, ev, sess.ID, want)
+		}
+	}
+}

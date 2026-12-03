@@ -63,4 +63,10 @@ func TestSessionRemoteVideoReadyDedupeWithNotify(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Type != "media" {
 		t.Fatalf("expected single media emit, got %+v", msgs)
 	}
+
+	srv.NotifyRemoteMedia(sess.ID, "video", "remote", "stopped")
+	msgs = readWSMessages(t, client.send)
+	if len(msgs) != 1 || msgs[0].Type != "media" || msgs[0].Kind != "video" || msgs[0].Direction != "remote" || msgs[0].State != "stopped" {
+		t.Fatalf("expected stopped media notify, got %+v", msgs)
+	}
 }

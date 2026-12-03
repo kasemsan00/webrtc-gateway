@@ -21,8 +21,9 @@ type primaryVideoAuxSink struct {
 	lastInTS    uint32
 	outSeq      uint16
 	outTS       uint32
-	lastWriteAt time.Time
-	nowFn       func() time.Time
+	lastWriteAt  time.Time
+	nowFn        func() time.Time
+	onVideoReady func()
 }
 
 func (t *primaryVideoAuxSink) NormalizeDownlink(data []byte) ([]byte, uint16, uint16) {
@@ -94,7 +95,14 @@ func (t *primaryVideoAuxSink) Write(data []byte) (int, error) {
 		var hdr rtp.Header
 		if hlen, herr := hdr.Unmarshal(data); herr == nil && hlen < len(data) && isH264KeyframeStart(data[hlen:]) {
 			t.sess.RecordKeyframe()
-			t.sess.TryMarkRemoteVideoReady(true)
+			if t.sess.TryMarkRemoteVideoReady(true) {
+				t.normMu.Lock()
+				cb := t.onVideoReady
+				t.normMu.Unlock()
+				if cb != nil {
+					cb()
+				}
+			}
 		}
 	}
 	return n, err
@@ -120,9 +128,20 @@ func (s *Session) PrimaryVideoAuxSink() *primaryVideoAuxSink {
 // AttachPrimaryVideoAuxDownlink routes an AuxVideo downlink into the session's
 // primary WebRTC VideoTrack instead of a separate screen-share track.
 func (s *Session) AttachPrimaryVideoAuxDownlink(aux *AuxVideo) {
+	s.AttachPrimaryVideoAuxDownlinkWithReady(aux, nil)
+}
+
+// AttachPrimaryVideoAuxDownlinkWithReady routes an AuxVideo downlink into the
+// session's primary WebRTC VideoTrack and invokes onVideoReady when the first
+// H.264 IDR frame transitions the session's ready latch.
+func (s *Session) AttachPrimaryVideoAuxDownlinkWithReady(aux *AuxVideo, onVideoReady func()) {
 	if s == nil || aux == nil {
 		return
 	}
+	sink := s.PrimaryVideoAuxSink()
+	sink.normMu.Lock()
+	sink.onVideoReady = onVideoReady
+	sink.normMu.Unlock()
 	aux.SetPrimaryVideo(true)
-	aux.setLocalWriter(s.PrimaryVideoAuxSink())
+	aux.setLocalWriter(sink)
 }

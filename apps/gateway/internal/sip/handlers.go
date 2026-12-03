@@ -587,10 +587,11 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	fmt.Printf("[%s] sip_reinvite answered sdp=%s bytes=%d mlines=%d\n", sess.ID, sdpStatus, len(answerSDP), len(sess.SIPMediaLayout()))
 	res := sip.NewResponseFromRequest(req, 200, "OK", answerSDP)
 	res.AppendHeader(&sip.ContactHeader{
-		Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
+		Address: s.sessionContactURI(sess, req),
 	})
 	res.AppendHeader(&contentTypeHeaderSDPCall)
 	if err := tx.Respond(res); err != nil {
+		fmt.Printf("[%s] sip_reinvite 200 OK respond error: %v\n", sess.ID, err)
 		_ = sess.FailMidCallRenegotiation(started.ID, 500, err.Error())
 		return
 	}
@@ -620,6 +621,49 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 			"latencyMs":       time.Since(started.StartedAt).Milliseconds(),
 		},
 	})
+}
+
+func (s *Server) sessionContactURI(sess *session.Session, req *sip.Request) sip.Uri {
+	uri := sip.Uri{
+		Host: s.advertiseIPForSession(sess),
+		Port: s.sipPort,
+	}
+	if sess != nil {
+		_, _, _, _, sipUsername, _, _ := sess.GetSIPAuthContext()
+		dir, from, to, _ := sess.GetCallInfo()
+		user := strings.TrimSpace(sipUsername)
+		if user == "" {
+			if strings.EqualFold(strings.TrimSpace(dir), "inbound") {
+				user = extractUsernameFromURI(to)
+			} else {
+				user = extractUsernameFromURI(from)
+			}
+		}
+		if user != "" {
+			uri.User = user
+		}
+	}
+	transportLower := ""
+	if req != nil {
+		if t := strings.ToLower(strings.TrimSpace(req.Transport())); t == "tcp" || t == "tls" {
+			transportLower = t
+		}
+	}
+	if transportLower == "" && sess != nil {
+		if _, lower := s.dialogTransport(sess); lower == "tcp" || lower == "tls" {
+			// Only infer TCP/TLS from dialogTransport when req wasn't explicitly UDP, or for outbound calls where a proxy may have converted hop transport without ;transport=tcp on the 200 Contact.
+			dir, _, _, _ := sess.GetCallInfo()
+			if req == nil || strings.EqualFold(strings.TrimSpace(dir), "outbound") || strings.TrimSpace(req.Transport()) == "" {
+				transportLower = lower
+			}
+		}
+	}
+	if transportLower == "tcp" || transportLower == "tls" {
+		params := sip.NewParams()
+		params.Add("transport", transportLower)
+		uri.UriParams = params
+	}
+	return uri
 }
 
 func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {

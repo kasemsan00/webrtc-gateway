@@ -406,3 +406,359 @@ func TestSFUScreenShareCorrelatesSiblingReceiverAsSFUScreenStream(t *testing.T) 
 		t.Fatalf("expected slot 3 as sfu-screen-3 and slot 4 as normal camera sfu-4, got %+v", parts)
 	}
 }
+
+func TestSFUReInvite200OKContactPreservesTransportTCPAndUser(t *testing.T) {
+	srv, _, sess, _ := newSFUTestSessionAndServer(
+		t, "outbound", "sip:lab90001@203.0.113.20", "sip:8888@203.0.113.20", "call-sfu-contact-tcp", true,
+	)
+	sess.SetSIPAuthContext("trunk", "", 262, "203.0.113.20", "lab90001", "pw", 5060)
+
+	req := newMidCallInviteRequest("call-sfu-contact-tcp", sfuMultiOfferBody([]int{20006}, nil))
+	req.SetTransport("TCP")
+	tx := &midCallServerTxStub{}
+	srv.handleINVITE(req, tx)
+	assertResponseCodes(t, tx, []int{100, 200})
+
+	contact := tx.responses[1].Contact()
+	if contact == nil {
+		t.Fatal("expected Contact header on 200 OK")
+	}
+	if contact.Address.User != "lab90001" {
+		t.Fatalf("Contact user = %q, want lab90001", contact.Address.User)
+	}
+	if got := contact.Address.UriParams.GetOr("transport", ""); got != "tcp" {
+		t.Fatalf("Contact transport = %q, want tcp (contact=%s)", got, contact.String())
+	}
+}
+
+func TestSFUStaleScreenSlotAllowsPeerScreenShareAndSiblingPauseResume(t *testing.T) {
+	srv, mgr, sharer, _ := newSFUTestSessionAndServer(
+		t, "outbound", "sip:lab90001@203.0.113.20", "sip:8888@203.0.113.20", "call-sfu-stale-a", true,
+	)
+	srv.rtpConfig.PortMin, srv.rtpConfig.PortMax = findFreeContiguousUDPBlock(t, 12)
+	sharer.SetSIPDialogState("s-local", "s-remote", "<sip:8888@203.0.113.20>", "203.0.113.20", 5060, 1, nil)
+	sharer.SetSIPAuthContext("trunk", "", 262, "203.0.113.20", "lab90001", "pw", 5060)
+
+	receiver, err := mgr.CreateSession(config.TURNConfig{})
+	if err != nil {
+		t.Fatalf("CreateSession receiver: %v", err)
+	}
+	t.Cleanup(func() { mgr.DeleteSession(receiver.ID) })
+	initialOffer := []byte("v=0\r\no=- 200 200 IN IP4 127.0.0.1\r\ns=Asterisk\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+		"m=audio 20000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n" +
+		"m=video 20002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42E01F;packetization-mode=1\r\na=sendrecv\r\n")
+	receiver.SetCallInfo("outbound", "sip:00025@203.0.113.20", "sip:8888@203.0.113.20", "call-sfu-stale-b")
+	receiver.SetState(session.StateActive)
+	receiver.SetRTPConnection(nil, 12010)
+	ans := srv.createSDPAnswerForInvite(12010, receiver, initialOffer)
+	receiver.RememberSIPAnswer(ans)
+	receiver.SeedInitialSIPMediaState(string(initialOffer))
+	ans, _ = srv.answerSDPForInboundOffer(receiver, ans, initialOffer, false)
+	receiver.RememberLastWireSIPAnswer(ans)
+	receiver.SetSIPDialogState("r-local", "r-remote", "<sip:8888@203.0.113.20>", "203.0.113.20", 5060, 1, nil)
+	receiver.SetSIPAuthContext("trunk", "", 42, "203.0.113.20", "00025", "pw", 5060)
+
+	sfuNotif := &sfuTestNotifier{
+		auxPeerNotifier: auxPeerNotifier{canReceive: map[string]bool{sharer.ID: true, receiver.ID: true}},
+		canReceiveSFU:   map[string]bool{sharer.ID: true, receiver.ID: true},
+	}
+	srv.midCallNotifier = sfuNotif
+
+	srv.inDialogInvite = func(req *sip.Request) (*sip.Response, error) {
+		offerLines := sdpMediaLines(req.Body())
+		ans := []string{
+			"v=0",
+			"o=- 1 1 IN IP4 203.0.113.20",
+			"s=Asterisk",
+			"c=IN IP4 203.0.113.20",
+			"t=0 0",
+		}
+		for i, line := range offerLines {
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				continue
+			}
+			if i == 0 {
+				ans = append(ans, "m=audio 21000 "+fields[2]+" "+strings.Join(fields[3:], " "), "a=sendrecv", "a=rtpmap:111 opus/48000/2")
+				continue
+			}
+			if fields[1] == "0" {
+				ans = append(ans, line)
+				continue
+			}
+			dir := "sendonly"
+			if i >= 3 {
+				dir = "recvonly"
+			}
+			ans = append(ans,
+				fmt.Sprintf("m=video %d %s %s", 21000+i*2, fields[2], strings.Join(fields[3:], " ")),
+				"a="+dir,
+				"a=rtpmap:102 H264/90000",
+				"a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+				"a=rtcp-mux",
+			)
+		}
+		return sip.NewResponseFromRequest(req, 200, "OK", []byte(strings.Join(ans, "\r\n")+"\r\n")), nil
+	}
+
+	// Both sessions enter SFU room 8888 (slot 2 primary).
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-stale-a", sfuMultiOfferBody([]int{20006}, nil)), &midCallServerTxStub{})
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-stale-b", sfuMultiOfferBody([]int{20010}, nil)), &midCallServerTxStub{})
+
+	// 1. lab90001 (sharer) shares screen on slot 3 -> 00025 (receiver) opens sfu-screen-3.
+	if out := srv.OpenScreenStream(sharer); out.Status != screenStreamOK || sharer.SFUScreenSlotIndex() != 3 {
+		t.Fatalf("sharer OpenScreenStream failed: out=%+v slot=%d", out, sharer.SFUScreenSlotIndex())
+	}
+	txRecv := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-stale-b", sfuMultiOfferBody([]int{20010, 20012}, nil)), txRecv)
+	assertResponseCodes(t, txRecv, []int{100, 200})
+	if parts := receiver.ListSFUParticipants(); len(parts) != 1 || parts[0].StreamID != "sfu-screen-3" {
+		t.Fatalf("expected sfu-screen-3 on receiver, got %+v", parts)
+	}
+
+	// 2. lab90001 stops sharing -> sibling 00025 immediately receives active=false, reason="peer_closed".
+	if !srv.CloseScreenStream(sharer, "client-remove") {
+		t.Fatal("CloseScreenStream failed")
+	}
+	_, statesAfterStop := sfuNotif.snapshotSFU()
+	if len(statesAfterStop) != 1 || statesAfterStop[0].sessionID != receiver.ID ||
+		statesAfterStop[0].streamID != "sfu-screen-3" || statesAfterStop[0].active || statesAfterStop[0].reason != "peer_closed" {
+		t.Fatalf("expected sibling sfu-screen-3 paused on stop share, got %+v", statesAfterStop)
+	}
+
+	// 3. lab90001 re-shares -> sibling 00025 receives a re-INVITE carrying dead slot 3
+	// plus new slot 4; gateway must reject dead slot 3 with port 0 (without emitting a
+	// duplicate peer_closed event) and correlate new slot 4 as sfu-screen-4.
+	if out := srv.OpenScreenStream(sharer); out.Status != screenStreamOK {
+		t.Fatalf("sharer re-share failed: %+v", out)
+	}
+	_, statesBeforeReinvite := sfuNotif.snapshotSFU()
+	if len(statesBeforeReinvite) != 1 {
+		t.Fatalf("expected no immediate resume event before re-INVITE, got %+v", statesBeforeReinvite)
+	}
+	txRecvReshare := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-stale-b", sfuMultiOfferBody([]int{20010, 20012, 20016}, nil)), txRecvReshare)
+	assertResponseCodes(t, txRecvReshare, []int{100, 200})
+
+	reshareAnsLines := sdpMediaLines(txRecvReshare.responses[1].Body())
+	if len(reshareAnsLines) != 5 || !strings.HasPrefix(reshareAnsLines[3], "m=video 0 ") || strings.HasPrefix(reshareAnsLines[4], "m=video 0 ") {
+		t.Fatalf("expected dead slot 3 rejected (port 0) and slot 4 active in answer, got %q", reshareAnsLines)
+	}
+	recvParts := receiver.ListSFUParticipants()
+	if len(recvParts) != 1 || recvParts[0].StreamID != "sfu-screen-4" || recvParts[0].Label != "lab90001" {
+		t.Fatalf("expected receiver to correlate slot 4 as sfu-screen-4 with label lab90001, got %+v", recvParts)
+	}
+	_, statesAfterReinvite := sfuNotif.snapshotSFU()
+	if len(statesAfterReinvite) != 1 {
+		t.Fatalf("expected closing hidden dead slot 3 not to emit duplicate peer_closed state, got %+v", statesAfterReinvite)
+	}
+
+	if !srv.CloseScreenStream(sharer, "client-remove") {
+		t.Fatal("CloseScreenStream after re-share failed")
+	}
+	_, statesAfterReshareStop := sfuNotif.snapshotSFU()
+	if len(statesAfterReshareStop) != 2 || statesAfterReshareStop[1].sessionID != receiver.ID ||
+		statesAfterReshareStop[1].streamID != "sfu-screen-4" || statesAfterReshareStop[1].active || statesAfterReshareStop[1].reason != "peer_closed" {
+		t.Fatalf("expected sibling sfu-screen-4 paused on second stop share, got %+v", statesAfterReshareStop)
+	}
+
+	// 4. Now 00025 (receiver) shares screen -> lab90001 has stale sfuScreenSlot=3, sfuScreen==nil;
+	// Asterisk sends slot 3 a=sendonly to lab90001 -> must accept on slot 3 and clear stale sfuScreenSlot!
+	if out := srv.OpenScreenStream(receiver); out.Status != screenStreamOK {
+		t.Fatalf("receiver OpenScreenStream failed: %+v", out)
+	}
+	txSharerRecv := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-stale-a", sfuMultiOfferBody([]int{20006, 20014}, nil)), txSharerRecv)
+	assertResponseCodes(t, txSharerRecv, []int{100, 200})
+
+	sharerParts := sharer.ListSFUParticipants()
+	if len(sharerParts) != 1 || sharerParts[0].StreamID != "sfu-screen-3" || sharerParts[0].Label != "00025" {
+		t.Fatalf("expected lab90001 to open sfu-screen-3 after stale slot cleared, got %+v", sharerParts)
+	}
+	if sharer.SFUScreenSlotIndex() != -1 {
+		t.Fatalf("expected stale SFUScreenSlotIndex cleared to -1, got %d", sharer.SFUScreenSlotIndex())
+	}
+	ansLines := sdpMediaLines(txSharerRecv.responses[1].Body())
+	if len(ansLines) != 4 || strings.HasPrefix(ansLines[3], "m=video 0 ") {
+		t.Fatalf("expected active slot 3 in answer to lab90001, got %q", ansLines)
+	}
+}
+
+func TestSFUSimultaneousScreenShareAppendsFreshSlotAfterDeclinedDownlink(t *testing.T) {
+	srv, mgr, lab90001, _ := newSFUTestSessionAndServer(
+		t, "outbound", "sip:lab90001@203.0.113.20", "sip:8888@203.0.113.20", "call-sfu-sim-a", true,
+	)
+	srv.rtpConfig.PortMin, srv.rtpConfig.PortMax = findFreeContiguousUDPBlock(t, 12)
+	lab90001.SetSIPDialogState("l-local", "l-remote", "<sip:8888@203.0.113.20>", "203.0.113.20", 5060, 1, nil)
+	lab90001.SetSIPAuthContext("trunk", "", 262, "203.0.113.20", "lab90001", "pw", 5060)
+
+	p00025, err := mgr.CreateSession(config.TURNConfig{})
+	if err != nil {
+		t.Fatalf("CreateSession 00025: %v", err)
+	}
+	t.Cleanup(func() { mgr.DeleteSession(p00025.ID) })
+	initialOffer := []byte("v=0\r\no=- 200 200 IN IP4 127.0.0.1\r\ns=Asterisk\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+		"m=audio 20000 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=sendrecv\r\n" +
+		"m=video 20002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42E01F;packetization-mode=1\r\na=sendrecv\r\n")
+	p00025.SetCallInfo("outbound", "sip:00025@203.0.113.20", "sip:8888@203.0.113.20", "call-sfu-sim-b")
+	p00025.SetState(session.StateActive)
+	p00025.SetRTPConnection(nil, 12010)
+	ans := srv.createSDPAnswerForInvite(12010, p00025, initialOffer)
+	p00025.RememberSIPAnswer(ans)
+	p00025.SeedInitialSIPMediaState(string(initialOffer))
+	ans, _ = srv.answerSDPForInboundOffer(p00025, ans, initialOffer, false)
+	p00025.RememberLastWireSIPAnswer(ans)
+	p00025.SetSIPDialogState("r-local", "r-remote", "<sip:8888@203.0.113.20>", "203.0.113.20", 5060, 1, nil)
+	p00025.SetSIPAuthContext("trunk", "", 42, "203.0.113.20", "00025", "pw", 5060)
+
+	sfuNotif := &sfuTestNotifier{
+		auxPeerNotifier: auxPeerNotifier{canReceive: map[string]bool{lab90001.ID: true, p00025.ID: true}},
+		canReceiveSFU:   map[string]bool{lab90001.ID: true, p00025.ID: true},
+	}
+	srv.midCallNotifier = sfuNotif
+
+	var labOffers [][]string
+	srv.inDialogInvite = func(req *sip.Request) (*sip.Response, error) {
+		offerLines := sdpMediaLines(req.Body())
+		if cid := req.CallID(); cid != nil && strings.Contains(cid.Value(), "sim-a") {
+			labOffers = append(labOffers, offerLines)
+		}
+		sections := describeSDPMediaSections(req.Body())
+		ansLines := []string{
+			"v=0",
+			"o=- 1 1 IN IP4 203.0.113.20",
+			"s=Asterisk",
+			"c=IN IP4 203.0.113.20",
+			"t=0 0",
+		}
+		for i, line := range offerLines {
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				continue
+			}
+			if i == 0 {
+				ansLines = append(ansLines, "m=audio 21000 "+fields[2]+" "+strings.Join(fields[3:], " "), "a=sendrecv", "a=rtpmap:111 opus/48000/2")
+				continue
+			}
+			if fields[1] == "0" {
+				ansLines = append(ansLines, line)
+				continue
+			}
+			dir := "sendonly"
+			if i >= 3 && i < len(sections) && sections[i].direction == "sendonly" {
+				dir = "recvonly"
+			}
+			ansLines = append(ansLines,
+				fmt.Sprintf("m=video %d %s %s", 21000+i*2, fields[2], strings.Join(fields[3:], " ")),
+				"a="+dir,
+				"a=rtpmap:102 H264/90000",
+				"a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+				"a=rtcp-mux",
+			)
+		}
+		return sip.NewResponseFromRequest(req, 200, "OK", []byte(strings.Join(ansLines, "\r\n")+"\r\n")), nil
+	}
+
+	// Both enter SFU mode.
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-sim-a", sfuMultiOfferBody([]int{20006}, nil)), &midCallServerTxStub{})
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-sim-b", sfuMultiOfferBody([]int{20010}, nil)), &midCallServerTxStub{})
+
+	// 1. 00025 shares -> stops -> shares again; lab90001 retires dead slot 3 (m=video 0) and receives 00025 on slot 4.
+	if out := srv.OpenScreenStream(p00025); out.Status != screenStreamOK {
+		t.Fatalf("00025 first share failed: %+v", out)
+	}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-sim-a", sfuMultiOfferBody([]int{20006, 20008}, nil)), &midCallServerTxStub{})
+	if !srv.CloseScreenStream(p00025, "client-remove") {
+		t.Fatal("00025 CloseScreenStream failed")
+	}
+	if out := srv.OpenScreenStream(p00025); out.Status != screenStreamOK {
+		t.Fatalf("00025 second share failed: %+v", out)
+	}
+	txLabSecond := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-sim-a", sfuMultiOfferBody([]int{20006, 20008, 20012}, nil)), txLabSecond)
+	assertResponseCodes(t, txLabSecond, []int{100, 200})
+	if parts := lab90001.ListSFUParticipants(); len(parts) != 1 || parts[0].SlotIndex != 4 || parts[0].StreamID != "sfu-screen-4" {
+		t.Fatalf("expected lab90001 to have sfu-screen-4 after retiring slot 3, got %+v", parts)
+	}
+
+	// 2. While 00025 is still sharing, lab90001 starts simultaneous screen share:
+	// must append fresh slot 5 instead of scavenging declined slot 3!
+	if out := srv.OpenScreenStream(lab90001); out.Status != screenStreamOK {
+		t.Fatalf("lab90001 simultaneous OpenScreenStream failed: %+v", out)
+	}
+	if lab90001.SFUScreenSlotIndex() != 5 {
+		t.Fatalf("expected lab90001 SFUScreenSlotIndex=5 (fresh slot), got %d", lab90001.SFUScreenSlotIndex())
+	}
+	if len(labOffers) == 0 {
+		t.Fatal("expected lab90001 to send mid-call offer")
+	}
+	lastLabOffer := labOffers[len(labOffers)-1]
+	if len(lastLabOffer) != 6 || !strings.HasPrefix(lastLabOffer[3], "m=video 0 ") ||
+		strings.HasPrefix(lastLabOffer[4], "m=video 0 ") || strings.HasPrefix(lastLabOffer[5], "m=video 0 ") {
+		t.Fatalf("expected declined slot 3 at port 0, active slot 4, and new uplink slot 5, got %q", lastLabOffer)
+	}
+	if parts := lab90001.ListSFUParticipants(); len(parts) != 1 || parts[0].SlotIndex != 4 || parts[0].StreamID != "sfu-screen-4" || parts[0].Label != "00025" {
+		t.Fatalf("expected 00025 downlink sfu-screen-4 preserved while lab90001 shares, got %+v", parts)
+	}
+
+	// 3. Asterisk fans out lab90001's screen to 00025 on slot 4 while 00025 keeps its own screen uplink on slot 3.
+	offerTo00025 := strings.Join([]string{
+		"v=0",
+		"o=- 301 302 IN IP4 127.0.0.1",
+		"s=Asterisk",
+		"c=IN IP4 127.0.0.1",
+		"t=0 0",
+		"m=audio 20000 RTP/AVP 111",
+		"a=rtpmap:111 opus/48000/2",
+		"a=rtcp-mux",
+		"a=sendrecv",
+		"m=video 20002 RTP/AVP 96",
+		"a=rtpmap:96 H264/90000",
+		"a=fmtp:96 profile-level-id=42E01F;packetization-mode=1",
+		"a=rtcp-mux",
+		"a=sendrecv",
+		"m=video 20010 RTP/AVPF 99",
+		"a=rtpmap:99 H264/90000",
+		"a=fmtp:99 profile-level-id=42E01F;packetization-mode=1",
+		"a=rtcp-mux",
+		"a=sendonly",
+		"m=video 20014 RTP/AVP 96",
+		"a=rtpmap:96 H264/90000",
+		"a=fmtp:96 profile-level-id=42E01F;packetization-mode=1",
+		"a=rtcp-mux",
+		"a=recvonly",
+		"a=content:slides",
+		"m=video 20016 RTP/AVPF 99",
+		"a=rtpmap:99 H264/90000",
+		"a=fmtp:99 profile-level-id=42E01F;packetization-mode=1",
+		"a=rtcp-mux",
+		"a=sendonly",
+		"",
+	}, "\r\n")
+	tx00025Fanout := &midCallServerTxStub{}
+	srv.handleINVITE(newMidCallInviteRequest("call-sfu-sim-b", offerTo00025), tx00025Fanout)
+	assertResponseCodes(t, tx00025Fanout, []int{100, 200})
+
+	if p00025.SFUScreenUplink() == nil {
+		t.Fatal("expected 00025 own screen uplink preserved during simultaneous share")
+	}
+	if parts := p00025.ListSFUParticipants(); len(parts) != 1 || parts[0].StreamID != "sfu-screen-4" || parts[0].Label != "lab90001" {
+		t.Fatalf("expected 00025 to receive lab90001 on sfu-screen-4, got %+v", parts)
+	}
+
+	// 4. Stopping lab90001 pauses only lab90001's downlink on 00025; 00025 keeps sharing and lab90001 still receives 00025.
+	if !srv.CloseScreenStream(lab90001, "client-remove") {
+		t.Fatal("lab90001 CloseScreenStream failed")
+	}
+	if p00025.SFUScreenUplink() == nil {
+		t.Fatal("00025 uplink must stay open when lab90001 stops sharing")
+	}
+	_, states := sfuNotif.snapshotSFU()
+	lastState := states[len(states)-1]
+	if lastState.sessionID != p00025.ID || lastState.streamID != "sfu-screen-4" || lastState.active || lastState.reason != "peer_closed" {
+		t.Fatalf("expected sfu-screen-4 paused on 00025, got %+v", lastState)
+	}
+	if parts := lab90001.ListSFUParticipants(); len(parts) != 1 || parts[0].Hidden {
+		t.Fatalf("expected 00025 sfu-screen-4 to remain active and visible on lab90001, got %+v", parts)
+	}
+}

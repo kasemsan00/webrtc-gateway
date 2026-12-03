@@ -414,7 +414,7 @@ func (a *AuxVideo) LearnSymmetricRTP(remoteAddr *net.UDPAddr) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed {
+	if a.closed || a.reorder == nil || a.sipDirection == "sendonly" {
 		return
 	}
 	if a.remoteRTP == nil || a.remoteRTP.IP.IsUnspecified() ||

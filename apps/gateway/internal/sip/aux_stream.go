@@ -263,7 +263,9 @@ func (s *Server) buildMidCallOffer(sess *session.Session, held bool) (midCallOff
 			offer.layout = plainSIPMediaLayout(parts)
 		}
 		screenSlot := sess.SFUScreenSlotIndex()
-		if screenSlot < 0 || screenSlot >= len(offer.layout) {
+		if screenSlot < 0 || screenSlot >= len(offer.layout) || sess.SFUParticipant(screenSlot) != nil || extraSections[screenSlot] != nil {
+			// Never scavenge a declined slot that may have belonged to an earlier
+			// Asterisk ConfBridge SFU downlink; append a fresh m=video slot instead.
 			offer.layout = append(append([]session.SIPMediaSlot(nil), offer.layout...),
 				session.SIPMediaSlot{Kind: session.SIPMediaSlotDeclined, DeclinedLine: declinedSDPMediaLine(screenSec[0])})
 			screenSlot = len(offer.layout) - 1
@@ -662,6 +664,7 @@ func (s *Server) CloseScreenStream(sess *session.Session, reason string) bool {
 		return false
 	}
 	if sess.CloseSFUScreenUplink(reason) {
+		s.pauseSiblingSFUScreenStreams(sess, "peer_closed")
 		if sess.GetState() != session.StateActive || !sess.HasDialogState() {
 			return true
 		}
@@ -793,6 +796,8 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 			case "inactive":
 				answerDir = "inactive"
 				aux.SetRemoteHeld(true)
+				sess.ResetRemoteVideoReady()
+				s.notifyRemoteMediaStopped(sess, "video")
 			case "recvonly":
 				closeAll = true
 			}
@@ -807,6 +812,8 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 			}
 			if auxSection == nil {
 				sess.CloseAuxVideo("peer-closed")
+				sess.ResetRemoteVideoReady()
+				s.notifyRemoteMediaStopped(sess, "video")
 				fmt.Printf("[%s] sfu_primary_video closed by peer offer\n", sess.ID)
 			}
 			break
@@ -915,6 +922,8 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 	case aux != nil:
 		if aux.IsPrimaryVideo() {
 			sess.CloseAuxVideo("peer-closed")
+			sess.ResetRemoteVideoReady()
+			s.notifyRemoteMediaStopped(sess, "video")
 			fmt.Printf("[%s] sfu_primary_video closed by peer offer\n", sess.ID)
 			break
 		}
@@ -935,11 +944,15 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 				fmt.Printf("[%s] sfu_primary_video receive refused: %v\n", sess.ID, err)
 			} else {
 				sess.SetSFUMode(true)
+				sess.ResetRemoteVideoReady()
 				received.SetSIPDirection("recvonly")
-				sess.AttachPrimaryVideoAuxDownlink(received)
+				sess.AttachPrimaryVideoAuxDownlinkWithReady(received, func() {
+					s.notifyRemoteMediaReady(sess, "video")
+				})
 				rtpPort, rtcpPort := received.Ports()
 				auxSection = buildAuxSDPAnswerSectionWithContent(desc, rtpPort, rtcpPort, "recvonly", false)
 				s.applyAuxRemoteDescription(sess, received, desc)
+				received.RequestKeyframeFromSIP("sfu-primary-open")
 				// Keep opened=false: RTP goes directly to the primary VideoTrack,
 				// so no auxiliary WebRTC renegotiation or @screen:ready is needed.
 				fmt.Printf("[%s] sfu_primary_video receive opened rtp_port=%d remote=%s pt=%d\n",
@@ -984,10 +997,11 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 			}
 			seenSlots[i] = true
 			offeredI := descI.port > 0 && descI.h264PT != 0
-			if sfuScreenSlot >= 0 && i == sfuScreenSlot {
-				if sfuScreen != nil && offeredI {
+			if sfuScreen != nil && sfuScreenSlot >= 0 && i == sfuScreenSlot {
+				if offeredI {
 					if descI.direction == "sendonly" {
 						sess.CloseSFUScreenUplink("peer-closed")
+						s.pauseSiblingSFUScreenStreams(sess, "peer_closed")
 						s.notifyAuxVideoState(sess.ID, false, "peer_closed", "local")
 					} else {
 						answerDir := "sendonly"
@@ -1007,18 +1021,28 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 							}
 						} else {
 							sess.CloseSFUScreenUplink("peer-closed")
+							s.pauseSiblingSFUScreenStreams(sess, "peer_closed")
 							s.notifyAuxVideoState(sess.ID, false, "peer_closed", "local")
 						}
 					}
-				} else if sfuScreen != nil {
+				} else {
 					sess.CloseSFUScreenUplink("peer-closed")
+					s.pauseSiblingSFUScreenStreams(sess, "peer_closed")
 					s.notifyAuxVideoState(sess.ID, false, "peer_closed", "local")
 				}
 				continue
 			}
+			if sfuScreen == nil && sfuScreenSlot >= 0 && i == sfuScreenSlot && offeredI && descI.direction == "sendonly" {
+				sess.SetSFUScreenSlotIndex(-1)
+				sfuScreenSlot = -1
+			}
 			existing := sess.SFUParticipant(i)
 			switch {
 			case existing != nil && offeredI:
+				if sess.IsSFUParticipantHidden(i) {
+					_, _, _ = sess.CloseSFUParticipant(i, "stale-screen-closed")
+					continue
+				}
 				if descI.direction == "recvonly" {
 					sid, lbl, closed := sess.CloseSFUParticipant(i, "peer-closed")
 					if closed {
@@ -1190,3 +1214,27 @@ func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessio
 	_, from, _, _ := best.GetCallInfo()
 	return best.ID, extractUsernameFromURI(from), true
 }
+
+func (s *Server) pauseSiblingSFUScreenStreams(sharer *session.Session, reason string) {
+	if s == nil || s.sessionMgr == nil || sharer == nil {
+		return
+	}
+	room := sfuConferenceRoomKey(sharer)
+	if room == "" {
+		return
+	}
+	for _, other := range s.sessionMgr.ListSessions() {
+		if other == nil || other.ID == sharer.ID || other.GetState() != session.StateActive {
+			continue
+		}
+		if sfuConferenceRoomKey(other) != room {
+			continue
+		}
+		if streamID, label, _, paused := other.PauseSFUScreenFromSharer(sharer.ID); paused {
+			fmt.Printf("[%s] sfu_screen_sibling_paused sharer=%s streamId=%s reason=%s\n", other.ID, sharer.ID, streamID, reason)
+			s.notifySFUParticipantState(other, streamID, label, false, reason)
+		}
+	}
+}
+
+

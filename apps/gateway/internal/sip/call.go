@@ -910,7 +910,7 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	// Create 200 OK response using original request
 	okRes := sip.NewResponseFromRequest(req, 200, "OK", sdpOffer)
 	okRes.AppendHeader(&sip.ContactHeader{
-		Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
+		Address: s.sessionContactURI(sess, req),
 	})
 	okRes.AppendHeader(&contentTypeHeaderSDPCall)
 
