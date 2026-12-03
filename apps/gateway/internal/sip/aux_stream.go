@@ -1102,6 +1102,8 @@ func (s *Server) answerSDPForInboundOfferDetailed(sess *session.Session, base, o
 				}
 				if sharerID != "" {
 					sess.SetSFUParticipantSharer(i, sharerID)
+					targetSharerID := sharerID
+					part.Aux.SetKeyframeRelay(func() { s.relaySFUScreenKeyframeToSharer(targetSharerID) })
 				}
 				rtpPort, rtcpPort := part.Aux.Ports()
 				if sec := buildAuxSDPAnswerSectionWithContent(descI, rtpPort, rtcpPort, "recvonly", false); sec != nil {
@@ -1184,8 +1186,11 @@ func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessio
 		return "", "", false
 	}
 	now := time.Now()
-	var best *session.Session
-	var bestOpenedAt time.Time
+	var bestRecent *session.Session
+	var bestRecentOpenedAt time.Time
+	var bestLate *session.Session
+	var bestLateOpenedAt time.Time
+	otherRoomSessions := 0
 	for _, other := range s.sessionMgr.ListSessions() {
 		if other == nil || other.ID == sess.ID || other.GetState() != session.StateActive {
 			continue
@@ -1193,19 +1198,43 @@ func (s *Server) matchActiveSFUScreenSharer(sess *session.Session) (sharerSessio
 		if sfuConferenceRoomKey(other) != room {
 			continue
 		}
+		otherRoomSessions++
 		if other.SFUScreenUplink() == nil {
-			continue
-		}
-		openedAt := other.SFUScreenOpenedAt()
-		if openedAt.IsZero() || now.Sub(openedAt) > sfuScreenCorrelateWindow {
 			continue
 		}
 		if sess.HasSFUScreenFromSharer(other.ID) {
 			continue
 		}
-		if best == nil || openedAt.After(bestOpenedAt) {
-			best = other
-			bestOpenedAt = openedAt
+		openedAt := other.SFUScreenOpenedAt()
+		if !openedAt.IsZero() && now.Sub(openedAt) <= sfuScreenCorrelateWindow {
+			if bestRecent == nil || openedAt.After(bestRecentOpenedAt) {
+				bestRecent = other
+				bestRecentOpenedAt = openedAt
+			}
+		} else {
+			if bestLate == nil || (!openedAt.IsZero() && (bestLateOpenedAt.IsZero() || openedAt.Before(bestLateOpenedAt))) {
+				bestLate = other
+				bestLateOpenedAt = openedAt
+			}
+		}
+	}
+	best := bestRecent
+	if best == nil && bestLate != nil {
+		// Late joiner / rejoiner fallback: once every other participant's camera in the
+		// room is already accounted for (primary SFU video + visible sfu-* camera slots),
+		// any additional sendonly video m-line belongs to an active screen sharer even if
+		// they started sharing longer than sfuScreenCorrelateWindow ago.
+		accountedCameras := 0
+		if aux := sess.AuxVideo(); aux != nil && aux.IsPrimaryVideo() {
+			accountedCameras++
+		}
+		for _, part := range sess.ListSFUParticipants() {
+			if part != nil && !part.Hidden && !strings.HasPrefix(part.StreamID, "sfu-screen-") {
+				accountedCameras++
+			}
+		}
+		if accountedCameras >= otherRoomSessions {
+			best = bestLate
 		}
 	}
 	if best == nil {
@@ -1235,6 +1264,31 @@ func (s *Server) pauseSiblingSFUScreenStreams(sharer *session.Session, reason st
 			s.notifySFUParticipantState(other, streamID, label, false, reason)
 		}
 	}
+}
+
+func (s *Server) relaySFUScreenKeyframeToSharer(sharerSessionID string) {
+	if s == nil || s.sessionMgr == nil || sharerSessionID == "" {
+		return
+	}
+	var sharer *session.Session
+	for _, candidate := range s.sessionMgr.ListSessions() {
+		if candidate != nil && candidate.ID == sharerSessionID {
+			sharer = candidate
+			break
+		}
+	}
+	if sharer == nil || sharer.GetState() != session.StateActive {
+		return
+	}
+	sfuScreen := sharer.SFUScreenUplink()
+	if sfuScreen == nil {
+		return
+	}
+	sfuScreen.ReplayCachedIDR("sfu-peer-request")
+	// Viewer-side RequestKeyframeFromSIP already rate-limits per viewer once
+	// RTP is flowing; force on the sharer uplink so a recent uplink-track-routed
+	// or sfu-ready PLI (<1s ago) cannot stall initial decode on viewer attach/reuse.
+	sfuScreen.RequestKeyframeFromBrowserForced("sfu-peer-request")
 }
 
 

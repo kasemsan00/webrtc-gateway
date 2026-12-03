@@ -179,6 +179,7 @@ func (s *Server) scheduleAuxKeyframeFollowup(sess *session.Session, aux *session
 	}
 	time.AfterFunc(delay, func() {
 		if sess.AuxUplinkVideo() == aux {
+			aux.ReplayCachedIDR("peer-ready-followup")
 			aux.RequestKeyframeFromBrowser("peer-ready-followup")
 		}
 	})

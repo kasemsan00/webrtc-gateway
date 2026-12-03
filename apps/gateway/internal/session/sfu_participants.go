@@ -176,9 +176,12 @@ func (s *Session) CloseSFUParticipant(slotIndex int, reason string) (streamID, l
 	}
 	if part.Aux != nil {
 		part.Aux.close()
+		fmt.Printf("[%s] sfu_participant_closed slot=%d streamId=%s reason=%s stats=%+v\n",
+			s.ID, slotIndex, part.StreamID, reason, part.Aux.Stats())
+	} else {
+		fmt.Printf("[%s] sfu_participant_closed slot=%d streamId=%s reason=%s\n",
+			s.ID, slotIndex, part.StreamID, reason)
 	}
-	fmt.Printf("[%s] sfu_participant_closed slot=%d streamId=%s reason=%s\n",
-		s.ID, slotIndex, part.StreamID, reason)
 	return part.StreamID, part.Label, true
 }
 
@@ -229,6 +232,17 @@ func (s *Session) SFUScreenOpenedAt() time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.sfuScreenOpenedAt
+}
+
+// SetSFUScreenOpenedAt overrides when the current SFU screen-share uplink was
+// opened (used by tests to simulate late joiners arriving after the correlation window).
+func (s *Session) SetSFUScreenOpenedAt(openedAt time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.sfuScreenOpenedAt = openedAt
+	s.mu.Unlock()
 }
 
 // SetSFUParticipantSharer records which sibling gateway session is sourcing an
