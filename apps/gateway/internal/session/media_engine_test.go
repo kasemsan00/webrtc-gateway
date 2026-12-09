@@ -305,6 +305,53 @@ func TestPreferWebRTCH264PacketizationModeAnswersAudioOnlyBrowserOffer(t *testin
 	}
 }
 
+func TestPreferWebRTCH264PacketizationModeFallsBackFromMode0ToMode1(t *testing.T) {
+	// Android Hardware H.264 encoder offers only packetization-mode=1; an inbound
+	// SIP INVITE omitting packetization-mode negotiates SIP mode=0.
+	offerME := &webrtc.MediaEngine{}
+	if err := offerME.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
+		PayloadType: 102,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+	offerer, err := webrtc.NewAPI(webrtc.WithMediaEngine(offerME)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offerer.Close()
+	if _, err := offerer.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := offerer.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	answerer := newGatewayH264Answerer(t)
+	defer answerer.Close()
+	if err := answerer.SetRemoteDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	if err := PreferWebRTCH264PacketizationMode(answerer, offer.SDP, 0); err != nil {
+		t.Fatalf("mode=0 must fall back to mode=1 when offer only has mode=1: %v", err)
+	}
+	answer, err := answerer.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(answer.SDP, "m=video 0 ") {
+		t.Fatalf("expected video to be accepted via mode=1 fallback, got:\n%s", answer.SDP)
+	}
+	if !strings.Contains(answer.SDP, "packetization-mode=1") {
+		t.Fatalf("expected packetization-mode=1 in answer SDP, got:\n%s", answer.SDP)
+	}
+}
+
 // createCustomMediaEngine creates a MediaEngine with custom RTCPFeedback support.
 // TWCC feedback is included. Pair it with newGatewayWebRTCAPI so the header
 // extension and sender interceptor exist.

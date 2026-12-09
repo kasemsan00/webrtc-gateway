@@ -125,7 +125,7 @@ func (s *Session) RenegotiatePeerConnection(newOfferSDP string, turnConfig confi
 	}
 
 	videoPacketizationMode := s.GetSIPVideoPacketizationMode()
-	if err := PreferWebRTCH264PacketizationMode(newPC, newOfferSDP, videoPacketizationMode); err != nil {
+	if _, err := PreferWebRTCH264PacketizationModeForSession(s, newPC, newOfferSDP, videoPacketizationMode); err != nil {
 		newPC.Close()
 		return fmt.Errorf("failed to select H264 packetization mode: %w", err)
 	}

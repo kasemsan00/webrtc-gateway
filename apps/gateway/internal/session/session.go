@@ -412,7 +412,8 @@ type Session struct {
 	// SIP Codec Payload Types (for RTP rewriting between SIP <-> WebRTC)
 	SIPOpusPT                 uint8  `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
 	SIPVideoPT                uint8  `json:"-"` // H.264 payload type negotiated with SIP peer (e.g., 96, 99, 103)
-	SIPVideoPacketizationMode uint8  `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1)
+	SIPVideoPacketizationMode  uint8 `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1)
+	webrtcMode0FallbackToMode1 bool  `json:"-"` // True when SIP is mode=0 but WebRTC offer only has mode=1 (forward FU-A directly to avoid >MTU UDP drops)
 	AudioCodec                string `json:"-"` // Negotiated WebRTC audio codec (e.g., Opus, PCMU)
 	VideoCodec                string `json:"-"` // Negotiated WebRTC video codec (e.g., H264)
 	// Incoming call state

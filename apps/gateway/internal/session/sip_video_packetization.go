@@ -72,3 +72,25 @@ func (s *Session) GetSIPVideoPacketizationMode() uint8 {
 	defer s.mu.RUnlock()
 	return s.SIPVideoPacketizationMode
 }
+
+// SetWebRTCMode0FallbackToMode1 records when a SIP mode=0 call fell back to
+// WebRTC packetization-mode=1 (e.g. Android Hardware MediaCodec). In that case
+// WebRTC->SIP forwards MTU-safe FU-A packets instead of reassembling >MTU UDP frames.
+func (s *Session) SetWebRTCMode0FallbackToMode1(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.webrtcMode0FallbackToMode1 = enabled
+	s.mu.Unlock()
+}
+
+// WebRTCMode0FallbackToMode1 reports whether WebRTC fell back from mode=0 to mode=1.
+func (s *Session) WebRTCMode0FallbackToMode1() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.webrtcMode0FallbackToMode1
+}

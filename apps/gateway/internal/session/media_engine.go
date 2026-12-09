@@ -322,15 +322,35 @@ func h264PacketizationModeFromFMTP(fmtpLine string) uint8 {
 // bound local tracks use the offerer's exact per-section payload mapping.
 // Audio-only offers have no video m-line and must not fail H264 selection.
 func PreferWebRTCH264PacketizationMode(pc *webrtc.PeerConnection, offerSDP string, mode uint8) error {
+	_, err := PreferWebRTCH264PacketizationModeForSession(nil, pc, offerSDP, mode)
+	return err
+}
+
+func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConnection, offerSDP string, mode uint8) (uint8, error) {
 	if !AnalyzeOfferVideo(offerSDP).HasVideoMLine {
-		return nil
+		return mode, nil
 	}
 	if pc == nil {
-		return fmt.Errorf("peer connection not available")
+		return mode, fmt.Errorf("peer connection not available")
 	}
-	fallbackCodec, err := offeredH264CodecForPacketizationMode(offerSDP, mode)
+	effectiveMode := mode
+	fallbackCodec, err := offeredH264CodecForPacketizationMode(offerSDP, effectiveMode)
+	if err != nil && effectiveMode == 0 {
+		// Clients such as Android Hardware MediaCodec H.264 often advertise only
+		// packetization-mode=1. Fall back to mode=1 on the WebRTC leg and let the
+		// WebRTC->SIP path forward MTU-safe FU-A packets directly instead of
+		// reassembling oversized >MTU UDP datagrams.
+		if mode1Codec, mode1Err := offeredH264CodecForPacketizationMode(offerSDP, 1); mode1Err == nil {
+			effectiveMode = 1
+			fallbackCodec = mode1Codec
+			err = nil
+		}
+	}
 	if err != nil {
-		return err
+		return mode, err
+	}
+	if s != nil {
+		s.SetWebRTCMode0FallbackToMode1(mode == 0 && effectiveMode == 1)
 	}
 	sections := parseOfferedVideoSections(offerSDP)
 	sectionByMid := make(map[string]offeredVideoSection, len(sections))
@@ -359,7 +379,7 @@ func PreferWebRTCH264PacketizationMode(pc *webrtc.PeerConnection, offerSDP strin
 					videoIndex++
 					continue
 				}
-				if c, ok := sec.h264CodecForMode(mode, existingPTByMid[mid]); ok {
+				if c, ok := sec.h264CodecForMode(effectiveMode, existingPTByMid[mid]); ok {
 					codec = c
 					matchedSection = true
 				}
@@ -367,14 +387,14 @@ func PreferWebRTCH264PacketizationMode(pc *webrtc.PeerConnection, offerSDP strin
 		}
 		if !matchedSection && videoIndex < len(activeSections) {
 			sec := activeSections[videoIndex]
-			if c, ok := sec.h264CodecForMode(mode, existingPTByMid[sec.mid]); ok {
+			if c, ok := sec.h264CodecForMode(effectiveMode, existingPTByMid[sec.mid]); ok {
 				codec = c
 			}
 		}
 		videoIndex++
 
 		if err := transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}); err != nil {
-			return fmt.Errorf("set H264 packetization-mode=%d preference: %w", mode, err)
+			return effectiveMode, fmt.Errorf("set H264 packetization-mode=%d preference: %w", effectiveMode, err)
 		}
 		if sender := transceiver.Sender(); sender != nil {
 			if pinned, ok := sender.Track().(preferredCodecTrack); ok {
@@ -382,6 +402,6 @@ func PreferWebRTCH264PacketizationMode(pc *webrtc.PeerConnection, offerSDP strin
 			}
 		}
 	}
-	return nil
+	return effectiveMode, nil
 }
 

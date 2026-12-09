@@ -187,7 +187,7 @@ func (s *Session) AnswerClientOfferInPlace(offerSDP string) (string, error) {
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerSDP}); err != nil {
 		return "", fmt.Errorf("set remote description: %w", err)
 	}
-	if err := PreferWebRTCH264PacketizationMode(pc, offerSDP, videoMode); err != nil {
+	if _, err := PreferWebRTCH264PacketizationModeForSession(s, pc, offerSDP, videoMode); err != nil {
 		return "", fmt.Errorf("select H264 packetization mode: %w", err)
 	}
 	answer, err := pc.CreateAnswer(nil)

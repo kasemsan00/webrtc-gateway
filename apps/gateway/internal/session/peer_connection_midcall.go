@@ -88,7 +88,7 @@ func (s *Session) AnswerClientOffer(offerSDP string) (string, error) {
 	queued := s.flushPendingRemoteICE(pc)
 
 	videoPacketizationMode := s.GetSIPVideoPacketizationMode()
-	if err := PreferWebRTCH264PacketizationMode(pc, offerSDP, videoPacketizationMode); err != nil {
+	if _, err := PreferWebRTCH264PacketizationModeForSession(s, pc, offerSDP, videoPacketizationMode); err != nil {
 		return "", fmt.Errorf("select H264 packetization mode: %w", err)
 	}
 	fmt.Printf("[%s] 🎬 Switch WebRTC H264 answer restricted to packetization-mode=%d queued_ice=%d\n",
