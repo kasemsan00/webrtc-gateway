@@ -111,6 +111,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 		if err := packet.Unmarshal(buffer[:n]); err != nil {
 			continue
 		}
+		s.noteUplinkRTP(kind, n, packet.Header.Marker, packet.Header.SequenceNumber, packet.Header.Timestamp)
 
 		if kind == "video" && s.GetSIPVideoPacketizationMode() == 0 {
 			decision := mode0Reassembler.push(packet)

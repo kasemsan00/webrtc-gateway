@@ -25,7 +25,11 @@ func (s *Session) WriteVideoToWebRTC(data []byte) (int, error) {
 	if track == nil {
 		return 0, errVideoEgressStopped
 	}
-	return track.Write(data)
+	n, err := track.Write(data)
+	if err == nil && n > 0 {
+		s.noteVideoInRawRTP(data)
+	}
+	return n, err
 }
 
 func (s *Session) currentVideoTrack() VideoEgressTrack {

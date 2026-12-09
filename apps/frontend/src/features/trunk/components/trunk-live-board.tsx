@@ -27,6 +27,11 @@ import {
 import { useMemo, useState } from 'react'
 import type { ComponentType, ReactNode, Ref } from 'react'
 
+import {
+  CallLiveMetricsPanel,
+  LiveToggleButton,
+} from '@/features/trunk/components/call-live-metrics'
+
 import type { ActiveSession } from '@/features/active-sessions/types'
 import type { Trunk } from '@/features/trunk/types'
 import type { WSClient } from '@/features/ws-clients/types'
@@ -656,14 +661,27 @@ function ConnectedChip({ row }: { row: TrunkLiveRow }) {
 
 function OperatorNode({ operator }: { operator: CallOperator | null }) {
   const meta = OPERATOR_META[operator?.kind ?? 'line']
-  const Icon = meta.icon
+  const platformMeta =
+    operator?.platform && operator.kind !== 'agent'
+      ? CLIENT_PLATFORM_META[operator.platform]
+      : null
+  const Icon = platformMeta?.icon ?? meta.icon
+  const caption =
+    operator?.kind === 'app' && platformMeta ? platformMeta.label : meta.label
   return (
     <div className="flex min-w-0 items-center gap-2.5">
-      <span className="hidden size-9 shrink-0 items-center justify-center rounded-full border bg-muted/50 text-muted-foreground sm:flex">
-        <Icon className="size-4.5" aria-hidden />
+      <span
+        className="hidden size-9 shrink-0 items-center justify-center rounded-full border bg-muted/50 text-muted-foreground sm:flex"
+        data-operator-platform={operator?.platform}
+        title={platformMeta ? platformMeta.label : meta.label}
+      >
+        <Icon
+          className={cn('size-4.5', platformMeta?.iconClassName)}
+          aria-hidden
+        />
       </span>
       <div className="min-w-0">
-        <p className="text-xs text-muted-foreground">{meta.label}</p>
+        <p className="text-xs text-muted-foreground">{caption}</p>
         <p
           className="truncate text-base leading-tight font-bold sm:text-lg"
           title={operator?.label}
@@ -809,11 +827,15 @@ function CallFlow({
   call,
   now,
   fetchedAt,
+  liveOpen,
+  onToggleLive,
   ref,
 }: {
   call: LiveCall
   now: number
   fetchedAt: number
+  liveOpen: boolean
+  onToggleLive: (sessionId: string) => void
   ref?: Ref<HTMLDivElement>
 }) {
   const tone: Tone = call.phase
@@ -822,7 +844,6 @@ function CallFlow({
   const elapsed = formatCallDuration(callTimerSec(call, now, fetchedAt))
   const Arrow = inbound ? RiArrowLeftLine : RiArrowRightLine
   const MobileGlyph = ringing ? Arrow : RiArrowLeftRightLine
-  const codecLabel = formatCallCodecs(call.videoCodec, call.audioCodec)
 
   return (
     <motion.div
@@ -832,23 +853,22 @@ function CallFlow({
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 4, transition: EXIT_TRANSITION }}
       transition={LAYOUT_TRANSITION}
-      className={CALL_GRID}
-      aria-label={describeCall(call)}
+      className="flex flex-col"
     >
-      <OperatorNode operator={call.operator} />
-      <div className="order-last col-span-3 flex flex-col gap-1 md:order-none md:col-span-1">
-        <LinkCell
-          tone={tone}
-          flowing={ringing || call.phase === 'reconnecting' ? 'dashed' : 'solid'}
-          reverse={inbound}
-          className="order-none col-span-1 w-full"
-        >
-          {inbound ? <Arrow className="size-4" aria-hidden /> : null}
-          {callPhaseLabel(call)}
-          <span className="font-mono tabular-nums">{elapsed}</span>
-          {!inbound ? <Arrow className="size-4" aria-hidden /> : null}
-        </LinkCell>
-        {call.screenShare || codecLabel ? (
+      <div className={CALL_GRID} aria-label={describeCall(call)}>
+        <OperatorNode operator={call.operator} />
+        <div className="order-last col-span-3 flex flex-col gap-1 md:order-none md:col-span-1">
+          <LinkCell
+            tone={tone}
+            flowing={ringing || call.phase === 'reconnecting' ? 'dashed' : 'solid'}
+            reverse={inbound}
+            className="order-none col-span-1 w-full"
+          >
+            {inbound ? <Arrow className="size-4" aria-hidden /> : null}
+            {callPhaseLabel(call)}
+            <span className="font-mono tabular-nums">{elapsed}</span>
+            {!inbound ? <Arrow className="size-4" aria-hidden /> : null}
+          </LinkCell>
           <div className="flex flex-wrap items-center justify-center gap-1.5">
             <CodecBadge
               videoCodec={call.videoCodec}
@@ -858,20 +878,25 @@ function CallFlow({
               mode={call.screenShare}
               confirmed={call.screenShareConfirmed}
             />
+            <LiveToggleButton
+              active={liveOpen}
+              onClick={() => onToggleLive(call.sessionId)}
+            />
           </div>
-        ) : null}
+        </div>
+        <MobileGlyph
+          className={cn('size-5 md:hidden', TONE[tone].text)}
+          aria-hidden
+        />
+        <RemoteNode
+          label={call.remote.label}
+          caption={[inbound ? 'Caller' : 'Destination', call.remote.detail]
+            .filter(Boolean)
+            .join(' · ')}
+          ringing={ringing}
+        />
       </div>
-      <MobileGlyph
-        className={cn('size-5 md:hidden', TONE[tone].text)}
-        aria-hidden
-      />
-      <RemoteNode
-        label={call.remote.label}
-        caption={[inbound ? 'Caller' : 'Destination', call.remote.detail]
-          .filter(Boolean)
-          .join(' · ')}
-        ringing={ringing}
-      />
+      <CallLiveMetricsPanel sessionId={call.sessionId} enabled={liveOpen} />
     </motion.div>
   )
 }
@@ -924,12 +949,16 @@ function ActiveLane({
   row,
   now,
   fetchedAt,
+  liveSessionIds,
+  onToggleLive,
   actions,
   ref,
 }: {
   row: TrunkLiveRow
   now: number
   fetchedAt: number
+  liveSessionIds: ReadonlySet<string>
+  onToggleLive: (sessionId: string) => void
   actions?: ReactNode
   ref?: Ref<HTMLLIElement>
 }) {
@@ -979,6 +1008,8 @@ function ActiveLane({
                 call={call}
                 now={now}
                 fetchedAt={fetchedAt}
+                liveOpen={liveSessionIds.has(call.sessionId)}
+                onToggleLive={onToggleLive}
               />
             ))
           ) : (
@@ -994,11 +1025,15 @@ function DirectCallLane({
   call,
   now,
   fetchedAt,
+  liveOpen,
+  onToggleLive,
   ref,
 }: {
   call: LiveCall
   now: number
   fetchedAt: number
+  liveOpen: boolean
+  onToggleLive: (sessionId: string) => void
   ref?: Ref<HTMLLIElement>
 }) {
   return (
@@ -1022,7 +1057,13 @@ function DirectCallLane({
         </div>
       </div>
       <div className="min-w-0 md:border-l md:pl-5">
-        <CallFlow call={call} now={now} fetchedAt={fetchedAt} />
+        <CallFlow
+          call={call}
+          now={now}
+          fetchedAt={fetchedAt}
+          liveOpen={liveOpen}
+          onToggleLive={onToggleLive}
+        />
       </div>
     </motion.li>
   )
@@ -1183,6 +1224,49 @@ export function TrunkLiveBoard({
       activeRows.some((row) => row.calls.length > 0),
   )
 
+  const [liveSessionIds, setLiveSessionIds] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const visibleSessionIds = useMemo(() => {
+    const ids: Array<string> = []
+    for (const row of activeRows) {
+      for (const call of row.calls) {
+        ids.push(call.sessionId)
+      }
+    }
+    for (const call of visibleOtherCalls) {
+      ids.push(call.sessionId)
+    }
+    return ids
+  }, [activeRows, visibleOtherCalls])
+
+  const allLiveOpen =
+    visibleSessionIds.length > 0 &&
+    visibleSessionIds.every((id) => liveSessionIds.has(id))
+
+  const toggleLiveSession = (sessionId: string) => {
+    setLiveSessionIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(sessionId)) {
+        next.delete(sessionId)
+      } else {
+        next.add(sessionId)
+      }
+      return next
+    })
+  }
+
+  const toggleLiveAll = () => {
+    setLiveSessionIds((prev) => {
+      if (allLiveOpen) {
+        const next = new Set(prev)
+        for (const id of visibleSessionIds) next.delete(id)
+        return next
+      }
+      return new Set([...prev, ...visibleSessionIds])
+    })
+  }
+
   return (
     <MotionConfig reducedMotion="user">
       <LayoutGroup>
@@ -1215,10 +1299,27 @@ export function TrunkLiveBoard({
                   className="flex flex-col gap-2"
                   aria-label="Live calls"
                 >
-                  <h2 className="text-sm font-semibold text-muted-foreground">
-                    Live calls{' '}
-                    <span className="tabular-nums">({liveCount})</span>
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-muted-foreground">
+                      Live calls{' '}
+                      <span className="tabular-nums">({liveCount})</span>
+                    </h2>
+                    {visibleSessionIds.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={toggleLiveAll}
+                        aria-pressed={allLiveOpen}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors',
+                          allLiveOpen
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {allLiveOpen ? 'Stop live all' : 'Live all'}
+                      </button>
+                    ) : null}
+                  </div>
                   <div className="relative">
                     <AnimatePresence initial={false} mode="popLayout">
                       {liveCount === 0 ? (
@@ -1258,6 +1359,8 @@ export function TrunkLiveBoard({
                                 row={row}
                                 now={now}
                                 fetchedAt={sessionsFetchedAt}
+                                liveSessionIds={liveSessionIds}
+                                onToggleLive={toggleLiveSession}
                                 actions={renderActions?.(row)}
                               />
                             ))}
@@ -1267,6 +1370,8 @@ export function TrunkLiveBoard({
                                 call={call}
                                 now={now}
                                 fetchedAt={sessionsFetchedAt}
+                                liveOpen={liveSessionIds.has(call.sessionId)}
+                                onToggleLive={toggleLiveSession}
                               />
                             ))}
                           </AnimatePresence>

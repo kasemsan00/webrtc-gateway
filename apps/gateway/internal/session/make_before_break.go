@@ -109,6 +109,7 @@ func (s *Session) WriteAudioToWebRTC(data []byte) error {
 	if _, err := primary.Write(data); err != nil {
 		return err
 	}
+	s.noteAudioInRawRTP(len(data))
 	if legacy != nil && legacy != primary {
 		_, _ = legacy.Write(data)
 	}

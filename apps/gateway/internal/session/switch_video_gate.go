@@ -10,10 +10,10 @@ const switchVideoGateRejectLogInterval = time.Second
 const (
 	switchVideoGateStallThreshold = 2 * time.Second
 	switchVideoGateStallInterval  = 2 * time.Second
-	// Linphone ignores a PLI ~300ms after its post-answer flush IDR. Wait for
-	// the encoder to finish that GOP before asking again (CYeTDJRl22lP: 300ms
-	// PLI produced no IDR; the real 23-packet GOP arrived ~1.6s later).
-	undersizedIDRRetryPLIDelay = 800 * time.Millisecond
+	// Linphone ignores a PLI ~300ms after its post-answer flush IDR. Wait 500ms
+	// (safely above 300ms and aligned with sipKeyframeINFORecoveryMinInterval)
+	// before asking again so recovery completes faster without being ignored.
+	undersizedIDRRetryPLIDelay = 500 * time.Millisecond
 )
 
 // MinSwitchVideoGateIDRPackets is the default post-switch IDR packet floor.

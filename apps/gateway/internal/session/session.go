@@ -507,6 +507,7 @@ type Session struct {
 	ctx                context.Context             `json:"-"`
 	cancel             context.CancelFunc          `json:"-"`
 	videoRTPHistoryMu  sync.RWMutex
+	liveMedia          liveMediaMetrics
 	pcInitMu           sync.Mutex // lock order: pcInitMu before mu
 	mu                 sync.RWMutex
 }

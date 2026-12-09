@@ -1156,6 +1156,7 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 		case *rtcp.ReceiverReport:
 			sawSIPVideoReport = true
 			sess.NoteInboundRTCP("video", "rr")
+			sess.NoteSIPVideoReceiverReport(p)
 			if rtcpCount <= 3 {
 				fmt.Printf("[%s] Received RR from Linphone (SSRC=%d)\n", sess.ID, p.SSRC)
 			}

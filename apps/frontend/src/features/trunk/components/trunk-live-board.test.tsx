@@ -487,4 +487,59 @@ describe('TrunkLiveBoard transitions', () => {
     expect(screen.getByText('H264 + Opus')).toBeTruthy()
     expect(screen.getByText('Opus')).toBeTruthy()
   })
+
+  it('shows Android and iOS device icons on active call operator nodes', () => {
+    const trunks = [
+      makeTrunk({ id: 1, name: 'Android Device', username: '3001' }),
+      makeTrunk({
+        id: 2,
+        name: 'iOS Fallback Device',
+        username: '3002',
+        lastOnlinePlatform: 'ios',
+      }),
+    ]
+    const sessions = [
+      makeSession({ id: 's-android', trunkId: 1 }),
+      makeSession({ id: 's-ios', trunkId: 2 }),
+    ]
+    const clients = [
+      {
+        clientId: 'c-and',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 1,
+        sessionId: 's-android',
+        sipUsername: '3001',
+        devicePlatform: 'android',
+      },
+      {
+        clientId: 'c-ios',
+        connectedAt: '2026-10-27T06:00:00Z',
+        trunkResolved: true,
+        resolvedTrunkId: 2,
+        sessionId: 's-ios',
+        sipUsername: '3002',
+      },
+    ]
+
+    const { container } = render(
+      <TrunkLiveBoard
+        trunks={trunks}
+        sessions={sessions}
+        clients={clients}
+        filter="all"
+        onFilterChange={() => {}}
+        sessionsFetchedAt={Date.now()}
+      />,
+    )
+
+    expect(
+      container.querySelectorAll('[data-operator-platform="android"]'),
+    ).toHaveLength(1)
+    expect(
+      container.querySelectorAll('[data-operator-platform="ios"]'),
+    ).toHaveLength(1)
+    expect(screen.getByText('Android')).toBeTruthy()
+    expect(screen.getByText('iOS')).toBeTruthy()
+  })
 })

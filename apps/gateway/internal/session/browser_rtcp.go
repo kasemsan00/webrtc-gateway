@@ -58,6 +58,8 @@ func (s *Session) readVideoSenderRTCP(sender *webrtc.RTPSender) {
 				s.SendBrowserRecoveryToAsterisk("browser-fir")
 			case *rtcp.TransportLayerNack:
 				s.handleBrowserVideoNACK(pkt.Nacks)
+			case *rtcp.ReceiverReport:
+				s.NoteBrowserVideoReceiverReport(pkt)
 			}
 		}
 	}

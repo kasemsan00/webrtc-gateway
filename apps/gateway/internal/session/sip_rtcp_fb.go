@@ -216,9 +216,18 @@ func (s *Session) SetSIPKeyframeINFOSender(fn func(reason string)) {
 // sipOriginatedBrowserKeyframeMinInterval (2s) floor applies.
 const sipKeyframeINFORecoveryMinInterval = 500 * time.Millisecond
 
+// sipKeyframeINFOSwitchMinInterval lets an immediate @switch FIR bypass a
+// recent pre-switch recovery INFO while still coalescing the FIR+PLI pair
+// emitted inside the same @switch handler.
+const sipKeyframeINFOSwitchMinInterval = 100 * time.Millisecond
+
 // allowSIPKeyframeINFO rate-limits recovery INFO. It shares its clock with
 // AllowSwitchVideoInfoFIR so switch and recovery INFOs never stack.
 func (s *Session) allowSIPKeyframeINFO(now time.Time) (allowed, recovering bool) {
+	return s.allowSIPKeyframeINFOForTrigger(now, "")
+}
+
+func (s *Session) allowSIPKeyframeINFOForTrigger(now time.Time, trigger string) (allowed, recovering bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	last := s.switchVideoInfoFIRAt
@@ -228,6 +237,9 @@ func (s *Session) allowSIPKeyframeINFO(now time.Time) (allowed, recovering bool)
 	floor := sipOriginatedBrowserKeyframeMinInterval
 	if recovering {
 		floor = sipKeyframeINFORecoveryMinInterval
+	}
+	if trigger == "switch" && floor > sipKeyframeINFOSwitchMinInterval {
+		floor = sipKeyframeINFOSwitchMinInterval
 	}
 	if !last.IsZero() {
 		if age := now.Sub(last); age >= 0 && age < floor {
@@ -245,7 +257,7 @@ func (s *Session) requestSIPKeyframeINFO(reason string) {
 	if strings.TrimSpace(reason) == "" {
 		reason = "info"
 	}
-	allowed, recovering := s.allowSIPKeyframeINFO(time.Now())
+	allowed, recovering := s.allowSIPKeyframeINFOForTrigger(time.Now(), reason)
 	if !allowed {
 		fmt.Printf("[%s] sip_keyframe_via_info_skipped reason=rate-limit trigger=%s recovering=%v\n", s.ID, reason, recovering)
 		return

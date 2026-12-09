@@ -69,9 +69,12 @@ export interface LiveCall {
 
 export type OperatorKind = 'agent' | 'app' | 'user' | 'line'
 
+export type OperatorPlatform = 'ios' | 'android'
+
 export interface CallOperator {
   kind: OperatorKind
   label: string
+  platform?: OperatorPlatform
 }
 
 export interface TrunkLiveRow {
@@ -248,13 +251,25 @@ function clientOperatorLabel(client: WSClient): string {
   return client.sipUsername?.trim() || subject || client.clientId
 }
 
+function normalizeOperatorPlatform(
+  platform?: string,
+): OperatorPlatform | undefined {
+  const value = platform?.trim().toLowerCase()
+  if (value === 'ios') return 'ios'
+  if (value === 'android') return 'android'
+  return undefined
+}
+
 /**
  * Who is on our side of a call: the WS client bound to the session first, then
  * the trunk's `inUseBy` (preferred_username of the caller), then the trunk line.
  */
 export function resolveCallOperator(
   call: Pick<LiveCall, 'sessionId'>,
-  trunk: Pick<Trunk, 'inUseBy' | 'in_use_by' | 'username'> | null,
+  trunk: Pick<
+    Trunk,
+    'inUseBy' | 'in_use_by' | 'username' | 'lastOnlinePlatform'
+  > | null,
   clients: Array<WSClient>,
 ): CallOperator | null {
   const inUseBy = (trunk?.inUseBy ?? trunk?.in_use_by ?? '').trim()
@@ -262,12 +277,25 @@ export function resolveCallOperator(
     ? clients.find((client) => client.sessionId === call.sessionId)
     : undefined
   if (bound) {
+    const kind = clientOperatorKind(bound)
+    const platform =
+      normalizeOperatorPlatform(bound.devicePlatform) ??
+      (kind === 'app'
+        ? normalizeOperatorPlatform(trunk?.lastOnlinePlatform)
+        : undefined)
     return {
-      kind: clientOperatorKind(bound),
+      kind,
       label: inUseBy || clientOperatorLabel(bound),
+      platform,
     }
   }
-  if (inUseBy) return { kind: 'user', label: inUseBy }
+  if (inUseBy) {
+    return {
+      kind: 'user',
+      label: inUseBy,
+      platform: normalizeOperatorPlatform(trunk?.lastOnlinePlatform),
+    }
+  }
   const username = trunk?.username.trim()
   return username ? { kind: 'line', label: username } : null
 }
