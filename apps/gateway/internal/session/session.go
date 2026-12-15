@@ -56,14 +56,14 @@ func generateSSRC() uint32 {
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
 	ID             string                      `json:"id"`
-	PeerConnection *webrtc.PeerConnection      `json:"-"`
-	AudioTrack     *webrtc.TrackLocalStaticRTP `json:"-"`
-	VideoTrack     VideoEgressTrack            `json:"-"`
+	PeerConnection *webrtc.PeerConnection `json:"-"`
+	AudioTrack     AudioEgressTrack       `json:"-"`
+	VideoTrack     VideoEgressTrack       `json:"-"`
 	// Make-before-break @switch: the previous WebRTC PC stays up until the
 	// replacement ICE-connects so the client keeps last-frame video and audio.
-	legacyPeerConnection *webrtc.PeerConnection      `json:"-"`
-	legacyAudioTrack     *webrtc.TrackLocalStaticRTP `json:"-"`
-	legacyVideoTrack     VideoEgressTrack            `json:"-"`
+	legacyPeerConnection *webrtc.PeerConnection `json:"-"`
+	legacyAudioTrack     AudioEgressTrack       `json:"-"`
+	legacyVideoTrack     VideoEgressTrack       `json:"-"`
 	RTPConn              *net.UDPConn                `json:"-"`
 	VideoRTPConn         *net.UDPConn                `json:"-"`
 	AudioRTCPConn        *net.UDPConn                `json:"-"` // Dedicated RTCP port for audio (RTP+1)
@@ -864,16 +864,12 @@ func (s *Session) initPeerConnectionLocked() error {
 		return fmt.Errorf("failed to create peer connection: %w", err)
 	}
 
-	// Create audio track (Opus for passthrough)
-	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus},
+	// Create audio track (Opus passthrough with automatic RFC 2198 RED
+	// wrapping when the WebRTC peer negotiates audio/red).
+	audioTrack := newRedAudioTrack(
 		"audio",
 		fmt.Sprintf("pion-audio-%s", id),
 	)
-	if err != nil {
-		_ = peerConnection.Close()
-		return fmt.Errorf("failed to create audio track: %w", err)
-	}
 
 	// Add audio track to peer connection
 	audioSender, err := peerConnection.AddTrack(audioTrack)
@@ -1150,7 +1146,7 @@ func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.Pe
 		go s.readReceiverRTCP(receiver, kind)
 
 		// 2. Start goroutine to forward RTP packets to Asterisk
-		go s.forwardRTPToAsterisk(track, kind)
+		go s.forwardRTPToAsteriskWithReceiver(track, receiver, kind)
 	})
 }
 

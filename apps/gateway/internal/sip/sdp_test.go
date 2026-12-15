@@ -80,7 +80,7 @@ func TestCreateSDPAnswerForInvite_HonorsPacketizationMode0Default(t *testing.T) 
 	invite := []byte("v=0\r\nm=audio 4000 RTP/AVP 107\r\na=rtpmap:107 opus/48000/2\r\nm=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42801F\r\na=sendrecv\r\n")
 
 	answer := string(s.createSDPAnswerForInvite(12000, sess, invite))
-	if !strings.Contains(answer, "profile-level-id=42E01F;packetization-mode=0") {
+	if !strings.Contains(answer, "profile-level-id=42E028;packetization-mode=0") {
 		t.Fatalf("expected packetization-mode=0 in answer\nSDP:\n%s", answer)
 	}
 	if strings.Contains(answer, "packetization-mode=1") {
@@ -97,7 +97,7 @@ func TestCreateSDPAnswerForInvite_PreservesOfferedPacketizationMode1(t *testing.
 	invite := []byte("v=0\r\nm=audio 4000 RTP/AVP 107\r\na=rtpmap:107 opus/48000/2\r\nm=video 4002 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42E01F;packetization-mode=1\r\na=sendrecv\r\n")
 
 	answer := string(s.createSDPAnswerForInvite(12000, sess, invite))
-	if !strings.Contains(answer, "profile-level-id=42E01F;packetization-mode=1") {
+	if !strings.Contains(answer, "profile-level-id=42E028;packetization-mode=1") {
 		t.Fatalf("expected packetization-mode=1 in answer\nSDP:\n%s", answer)
 	}
 	if got := sess.GetSIPVideoPacketizationMode(); got != 1 {
@@ -239,7 +239,7 @@ func TestCreateSDPAnswerForInvite_MirrorsDynamicH264PayloadType(t *testing.T) {
 	for _, want := range []string{
 		"m=video 25006 RTP/AVP 99",
 		"a=rtpmap:99 H264/90000",
-		"a=fmtp:99 profile-level-id=42E01F;packetization-mode=1",
+		"a=fmtp:99 profile-level-id=42E028;packetization-mode=1",
 	} {
 		if !strings.Contains(answer, want) {
 			t.Fatalf("answer does not preserve offered H264 PT 99 (%q missing)\nSDP:\n%s", want, answer)

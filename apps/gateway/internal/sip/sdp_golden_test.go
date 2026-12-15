@@ -24,13 +24,13 @@ const (
 	goldenOfferAVP = "v=0\no=- 1 1 IN IP4 203.0.113.10\ns=Talk\nc=IN IP4 203.0.113.10\nt=0 0\n" +
 		"m=audio 12000 RTP/AVP 111 101\na=rtpmap:111 opus/48000/2\na=fmtp:111 minptime=10;useinbandfec=1\n" +
 		"a=rtpmap:101 telephone-event/8000\na=fmtp:101 0-16\na=ptime:20\na=rtcp-mux\na=sendrecv\n" +
-		"m=video 12002 RTP/AVP 96\na=rtpmap:96 H264/90000\na=fmtp:96 profile-level-id=42E01F;packetization-mode=1\n" +
+		"m=video 12002 RTP/AVP 96\na=rtpmap:96 H264/90000\na=fmtp:96 profile-level-id=42E028;packetization-mode=1\n" +
 		"a=rtcp-mux\na=sendrecv\n"
 
 	goldenOfferAVPF = "v=0\no=- 1 1 IN IP4 203.0.113.10\ns=Talk\nc=IN IP4 203.0.113.10\nt=0 0\n" +
 		"m=audio 12000 RTP/AVPF 111 101\na=rtpmap:111 opus/48000/2\na=fmtp:111 minptime=10;useinbandfec=1\n" +
 		"a=rtpmap:101 telephone-event/8000\na=fmtp:101 0-16\na=ptime:20\na=rtcp-mux\na=sendrecv\n" +
-		"m=video 12002 RTP/AVPF 96\na=rtpmap:96 H264/90000\na=fmtp:96 profile-level-id=42E01F;packetization-mode=1\n" +
+		"m=video 12002 RTP/AVPF 96\na=rtpmap:96 H264/90000\na=fmtp:96 profile-level-id=42E028;packetization-mode=1\n" +
 		"a=rtcp-mux\na=rtcp-fb:* ccm fir\na=rtcp-fb:* nack\na=rtcp-fb:* nack pli\na=sendrecv\n"
 
 	goldenOfferAudioOnly = "v=0\no=- 1 1 IN IP4 203.0.113.10\ns=Talk\nc=IN IP4 203.0.113.10\nt=0 0\n" +
@@ -40,7 +40,7 @@ const (
 	goldenAnswerAVP = "v=0\no=- 1 1 IN IP4 203.0.113.10\ns=Talk\nc=IN IP4 203.0.113.10\nt=0 0\n" +
 		"m=audio 4000 RTP/AVP 111 101\na=rtpmap:111 opus/48000/2\na=fmtp:111 minptime=10;useinbandfec=1\n" +
 		"a=rtpmap:101 telephone-event/8000\na=fmtp:101 0-16\na=ptime:20\na=sendrecv\n" +
-		"m=video 4002 RTP/AVP 99\na=rtcp:4003\na=rtpmap:99 H264/90000\na=fmtp:99 profile-level-id=42E01F;packetization-mode=1\n" +
+		"m=video 4002 RTP/AVP 99\na=rtcp:4003\na=rtpmap:99 H264/90000\na=fmtp:99 profile-level-id=42E028;packetization-mode=1\n" +
 		"a=sendrecv\n"
 
 	goldenAnswerAudioOnly = "v=0\no=- 1 1 IN IP4 203.0.113.10\ns=Talk\nc=IN IP4 203.0.113.10\nt=0 0\n" +

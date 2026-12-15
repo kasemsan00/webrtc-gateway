@@ -109,7 +109,7 @@ func TestEnsurePeerConnectionConcurrentSingleInit(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
 	pcs := make([]*webrtc.PeerConnection, workers)
-	audios := make([]*webrtc.TrackLocalStaticRTP, workers)
+	audios := make([]AudioEgressTrack, workers)
 	videos := make([]VideoEgressTrack, workers)
 
 	for i := 0; i < workers; i++ {
@@ -133,7 +133,7 @@ func TestEnsurePeerConnectionConcurrentSingleInit(t *testing.T) {
 	wg.Wait()
 
 	var firstPC *webrtc.PeerConnection
-	var firstAudio *webrtc.TrackLocalStaticRTP
+	var firstAudio AudioEgressTrack
 	var firstVideo VideoEgressTrack
 	for i := 0; i < workers; i++ {
 		if errs[i] != nil {

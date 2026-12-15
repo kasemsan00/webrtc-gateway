@@ -425,7 +425,7 @@ func TestInboundReinviteWhileSharingKeepsStreamAndFollowsPeer(t *testing.T) {
 	// payload type, which differ from the camera's here.
 	assertMediaLines(t, answer,
 		"m=audio 4000 RTP/AVP 111 101", "m=video 4002 RTP/AVP 96", fmt.Sprintf("m=video %d RTP/AVPF 100", auxPort))
-	if !strings.Contains(string(answer), "a=rtpmap:100 H264/90000\na=fmtp:100 profile-level-id=42E01F;packetization-mode=1\na=rtcp-mux\n") {
+	if !strings.Contains(string(answer), "a=rtpmap:100 H264/90000\na=fmtp:100 profile-level-id=42E028;packetization-mode=1\na=rtcp-mux\n") {
 		t.Fatalf("the screen m-line must mirror the offer's H.264 mapping\n%s", answer)
 	}
 	if !strings.HasSuffix(string(answer), "a=content:slides\na=sendonly\n") {

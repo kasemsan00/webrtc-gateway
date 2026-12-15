@@ -32,6 +32,26 @@ func (s *Session) WriteVideoToWebRTC(data []byte) (int, error) {
 	return n, err
 }
 
+// WriteVideoRetransmitToWebRTC resends a cached RTP packet in response to a
+// browser NACK. Tracks implementing VideoRetransmitTrack emit an RFC 4588 RTX
+// packet on rtxSSRC when video/rtx was negotiated; otherwise it falls back to
+// writing on the primary video SSRC.
+func (s *Session) WriteVideoRetransmitToWebRTC(data []byte) (int, error) {
+	s.videoEgressMu.Lock()
+	defer s.videoEgressMu.Unlock()
+	if s.videoEgressClosed {
+		return 0, errVideoEgressStopped
+	}
+	track := s.currentVideoTrack()
+	if track == nil {
+		return 0, errVideoEgressStopped
+	}
+	if rtxTrack, ok := track.(VideoRetransmitTrack); ok {
+		return rtxTrack.WriteRetransmit(data)
+	}
+	return track.Write(data)
+}
+
 func (s *Session) currentVideoTrack() VideoEgressTrack {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

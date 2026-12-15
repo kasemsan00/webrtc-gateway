@@ -203,7 +203,7 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 	// - Android can send very small SPS/PPS early (often inside STAP-A) that indicate a different level
 	//   than our previous hardcoded profile-level-id. Mismatch can lead to black screen.
 	includeVideo := sess.SIPOfferIncludeVideo()
-	defaultProfileLevelID := "42E01F"
+	defaultProfileLevelID := "42E028"
 	videoProfileLevelID := defaultProfileLevelID
 	videoFmtp := fmt.Sprintf("a=fmtp:%d profile-level-id=%s;packetization-mode=1", videoPT, videoProfileLevelID)
 	if includeVideo {

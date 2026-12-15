@@ -72,7 +72,7 @@ func (s *Session) RetransmitVideoNACK(nacks []rtcp.NackPair) (int, int) {
 				missing++
 				continue
 			}
-			if _, err := s.WriteVideoToWebRTC(packet); err == nil {
+			if _, err := s.WriteVideoRetransmitToWebRTC(packet); err == nil {
 				sent++
 			} else {
 				missing++

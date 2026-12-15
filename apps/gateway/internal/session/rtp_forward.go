@@ -59,10 +59,23 @@ func webRTCVideoPacketDebugLine(enabled bool, sessionID string, packetCount int,
 // forwardRTPToAsterisk forwards RTP packets from WebRTC track to Asterisk
 // This is extracted to be reusable for both initial connection and renegotiation
 func (s *Session) forwardRTPToAsterisk(track *webrtc.TrackRemote, kind string) {
-	s.forwardRTPToAsteriskFrom(trackRTPReader{track: track}, kind)
+	s.forwardRTPToAsteriskWithReceiver(track, nil, kind)
+}
+
+func (s *Session) forwardRTPToAsteriskWithReceiver(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, kind string) {
+	var redDecoder audioREDDecoder
+	if kind == "audio" {
+		redPT, opusPT := extractAudioREDConfig(track, receiver)
+		redDecoder = newAudioREDDecoder(redPT, opusPT)
+	}
+	s.forwardRTPToAsteriskFromWithAudioRED(trackRTPReader{track: track}, kind, redDecoder)
 }
 
 func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
+	s.forwardRTPToAsteriskFromWithAudioRED(track, kind, audioREDDecoder{})
+}
+
+func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind string, redDecoder audioREDDecoder) {
 	if kind == "video" {
 		defer s.flushUplinkPicture()
 	}
@@ -229,55 +242,82 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 					s.ID, packetCount, packet.Header.PayloadType, len(packet.Payload))
 			}
 
-			// S2S Translation: if translator is active, process audio through the pipeline
-			if s.TranslatorEnabled && s.Translator != nil {
-				s.mu.Unlock() // Release lock before potentially blocking translator call
-				translated, err := s.Translator.Process(packet)
-				s.mu.Lock()
+			// Unwrap RFC 2198 audio/red (if negotiated) into 1..N chronological
+			// Opus packets (recovered lost frames + primary frame).
+			audioPackets := redDecoder.Expand(s.ID, packet)
+			if len(audioPackets) == 0 {
+				s.mu.Unlock()
+				continue
+			}
 
-				if err != nil {
-					fmt.Printf("[%s] ⚠️ Translation error for packet #%d: %v (suppressing original audio)\n",
-						s.ID, packetCount, err)
-					dropPacket = true
-				} else if translated != nil {
-					// Use translated packet instead of original
-					packet = translated
-					if packetCount <= 5 {
-						fmt.Printf("[%s] 🎤 Translated audio packet #%d: %d bytes → %d bytes\n",
-							s.ID, packetCount, len(packet.Payload), len(translated.Payload))
+			var prepared []*rtp.Packet
+			for _, audioPkt := range audioPackets {
+				pkt := audioPkt
+				suppress := false
+				// S2S Translation: if translator is active, process audio through the pipeline
+				if s.TranslatorEnabled && s.Translator != nil {
+					s.mu.Unlock() // Release lock before potentially blocking translator call
+					translated, err := s.Translator.Process(pkt)
+					s.mu.Lock()
+
+					if err != nil {
+						fmt.Printf("[%s] ⚠️ Translation error for packet #%d: %v (suppressing original audio)\n",
+							s.ID, packetCount, err)
+						suppress = true
+					} else if translated != nil {
+						pkt = translated
+						if packetCount <= 5 {
+							fmt.Printf("[%s] 🎤 Translated audio packet #%d: %d bytes → %d bytes\n",
+								s.ID, packetCount, len(audioPkt.Payload), len(translated.Payload))
+						}
+					} else {
+						if packetCount <= 5 || packetCount%1000 == 0 {
+							fmt.Printf("[%s] 🎤 Translation pending for packet #%d (suppressing original audio)\n",
+								s.ID, packetCount)
+						}
+						suppress = true
 					}
-				} else {
-					if packetCount <= 5 || packetCount%1000 == 0 {
-						fmt.Printf("[%s] 🎤 Translation pending for packet #%d (suppressing original audio)\n",
-							s.ID, packetCount)
-					}
-					dropPacket = true
 				}
+				if suppress {
+					continue
+				}
+
+				// Rewrite Header (passthrough mode - no transcoding)
+				s.AudioSeq++
+				pkt.Header.SSRC = s.AudioSSRC
+				pkt.Header.SequenceNumber = s.AudioSeq
+
+				// CRITICAL: Rewrite PayloadType to match SIP side negotiation
+				// WebRTC sends Opus as PT=111 (or unwrapped from RED), SIP may expect PT=107
+				if s.SIPOpusPT > 0 && s.SIPOpusPT != 111 && pkt.Header.PayloadType == 111 {
+					pkt.Header.PayloadType = s.SIPOpusPT
+					if packetCount <= 3 {
+						fmt.Printf("[%s] 🔄 Rewrite audio PT: 111 → %d (packet #%d)\n", s.ID, s.SIPOpusPT, packetCount)
+					}
+				}
+
+				pkt.Header.Extension = false
+				pkt.Header.Extensions = nil
+				pkt.Header.CSRC = nil
+				pkt.Header.Padding = false
+				prepared = append(prepared, pkt)
+			}
+
+			if len(prepared) == 0 {
+				dropPacket = true
+			} else {
+				for _, recovered := range prepared[:len(prepared)-1] {
+					if raw, marshalErr := recovered.Marshal(); marshalErr == nil {
+						pendingWrites = append(pendingWrites, raw)
+					}
+				}
+				packet = prepared[len(prepared)-1]
 			}
 
 			if dropPacket {
 				s.mu.Unlock()
 				continue
 			}
-
-			// Rewrite Header (passthrough mode - no transcoding)
-			s.AudioSeq++
-			packet.Header.SSRC = s.AudioSSRC
-			packet.Header.SequenceNumber = s.AudioSeq
-
-			// CRITICAL: Rewrite PayloadType to match SIP side negotiation
-			// WebRTC sends Opus as PT=111, but SIP side may expect PT=107 (or other)
-			if s.SIPOpusPT > 0 && s.SIPOpusPT != 111 && packet.Header.PayloadType == 111 {
-				packet.Header.PayloadType = s.SIPOpusPT
-				if packetCount <= 3 {
-					fmt.Printf("[%s] 🔄 Rewrite audio PT: 111 → %d (packet #%d)\n", s.ID, s.SIPOpusPT, packetCount)
-				}
-			}
-
-			packet.Header.Extension = false
-			packet.Header.Extensions = nil
-			packet.Header.CSRC = nil
-			packet.Header.Padding = false
 		} else {
 			uplinkAU.beginLocked(s, packet)
 			if s.rejectUplinkPictureSizeChangeLocked(packet.Payload) {
@@ -583,7 +623,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 			for _, w := range pendingWrites {
 				s.sendUplinkVideo(conn, destAddr, w, false, packet.Header.Timestamp, packetCount)
 			}
-		} else {
+		} else if destAddr != nil && conn != nil {
 			for _, w := range pendingWrites {
 				conn.WriteToUDP(w, destAddr)
 			}

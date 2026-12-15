@@ -79,15 +79,10 @@ func (s *Session) createReplacementPeerConnection(
 		return nil, fmt.Errorf("failed to create new PeerConnection: %w", err)
 	}
 
-	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus},
+	audioTrack := newRedAudioTrack(
 		"audio",
 		fmt.Sprintf("pion-audio-%s-renegotiate", s.ID),
 	)
-	if err != nil {
-		newPC.Close()
-		return nil, fmt.Errorf("failed to create audio track: %w", err)
-	}
 	audioSender, err := newPC.AddTrack(audioTrack)
 	if err != nil {
 		newPC.Close()
@@ -263,7 +258,7 @@ func (s *Session) createReplacementPeerConnection(
 			s.signalProactivePLIWake()
 		}
 		go s.readReceiverRTCP(receiver, kind)
-		go s.forwardRTPToAsterisk(track, kind)
+		go s.forwardRTPToAsteriskWithReceiver(track, receiver, kind)
 	})
 
 	if videoDiag.ExpectVideoUplink {

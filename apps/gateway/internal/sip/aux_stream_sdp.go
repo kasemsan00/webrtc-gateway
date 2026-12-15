@@ -158,7 +158,7 @@ func buildAuxSDPAnswerSectionWithContent(offer sdpMediaDescription, rtpPort, rtc
 	section := []string{
 		fmt.Sprintf("m=video %d %s %s", rtpPort, transport, pt),
 		"a=rtpmap:" + pt + " H264/90000",
-		fmt.Sprintf("a=fmtp:%s profile-level-id=42E01F;packetization-mode=%d", pt, offer.packetizationMode),
+		fmt.Sprintf("a=fmtp:%s profile-level-id=42E028;packetization-mode=%d", pt, offer.packetizationMode),
 	}
 	if offer.rtcpMux {
 		section = append(section, "a=rtcp-mux")

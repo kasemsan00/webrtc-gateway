@@ -1,10 +1,12 @@
 package session
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -18,11 +20,21 @@ type VideoEgressTrack interface {
 	Write(b []byte) (int, error)
 }
 
+// VideoRetransmitTrack is optionally implemented by a VideoEgressTrack that
+// can emit RFC 4588 RTX packets on the track's dedicated retransmission SSRC
+// when video/rtx was negotiated with the WebRTC peer.
+type VideoRetransmitTrack interface {
+	WriteRetransmit(b []byte) (int, error)
+}
+
 type pinnedVideoBinding struct {
-	id          string
-	ssrc        webrtc.SSRC
-	payloadType webrtc.PayloadType
-	writeStream webrtc.TrackLocalWriter
+	id             string
+	ssrc           webrtc.SSRC
+	rtxSSRC        webrtc.SSRC
+	payloadType    webrtc.PayloadType
+	rtxPayloadType webrtc.PayloadType
+	rtxSeq         *atomic.Uint32
+	writeStream    webrtc.TrackLocalWriter
 }
 
 var pinnedVideoPacketPool = sync.Pool{
@@ -42,12 +54,14 @@ var pinnedVideoPacketPool = sync.Pool{
 // SetPreferredCodec here so live bindings immediately stamp the new PT instead
 // of continuing to emit the retired PT (which Chromium silently drops).
 type PinnedVideoTrack struct {
-	mu             sync.RWMutex
-	id             string
-	streamID       string
-	codec          webrtc.RTPCodecCapability
-	preferredCodec *webrtc.RTPCodecParameters
-	bindings       []pinnedVideoBinding
+	mu              sync.RWMutex
+	id              string
+	streamID        string
+	codec           webrtc.RTPCodecCapability
+	preferredCodec  *webrtc.RTPCodecParameters
+	preferredRTXPT  webrtc.PayloadType
+	hasPreferredRTX bool
+	bindings        []pinnedVideoBinding
 }
 
 func newPinnedVideoTrack(codec webrtc.RTPCodecCapability, id, streamID string) *PinnedVideoTrack {
@@ -76,6 +90,35 @@ func (t *PinnedVideoTrack) SetPreferredCodec(codec webrtc.RTPCodecParameters) {
 	if changed {
 		fmt.Printf("[%s] primary_video_pt_updated old_pt=%d new_pt=%d\n", streamID, changedOld, c.PayloadType)
 	}
+}
+
+func (t *PinnedVideoTrack) SetPreferredRTXPayloadType(rtxPT webrtc.PayloadType) {
+	t.mu.Lock()
+	t.preferredRTXPT = rtxPT
+	t.hasPreferredRTX = true
+	for i := range t.bindings {
+		if t.bindings[i].rtxSSRC != 0 {
+			t.bindings[i].rtxPayloadType = rtxPT
+		} else {
+			t.bindings[i].rtxPayloadType = 0
+		}
+	}
+	t.mu.Unlock()
+}
+
+func findRTXPayloadTypeForPrimary(primaryPT webrtc.PayloadType, codecs []webrtc.RTPCodecParameters) webrtc.PayloadType {
+	if primaryPT == 0 {
+		return 0
+	}
+	for _, c := range codecs {
+		if !strings.EqualFold(c.MimeType, webrtc.MimeTypeRTX) {
+			continue
+		}
+		if aptPT, ok := rtxAssociatedPayloadTypeFromFMTP(c.SDPFmtpLine); ok && aptPT == primaryPT {
+			return c.PayloadType
+		}
+	}
+	return 0
 }
 
 func (t *PinnedVideoTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
@@ -113,11 +156,26 @@ func (t *PinnedVideoTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecPa
 		return webrtc.RTPCodecParameters{}, webrtc.ErrUnsupportedCodec
 	}
 
+	rtxSSRC := ctx.SSRCRetransmission()
+	var rtxPT webrtc.PayloadType
+	if rtxSSRC != 0 {
+		if t.hasPreferredRTX {
+			rtxPT = t.preferredRTXPT
+		} else {
+			rtxPT = findRTXPayloadTypeForPrimary(chosen.PayloadType, ctx.CodecParameters())
+		}
+	}
+	rtxSeq := &atomic.Uint32{}
+	rtxSeq.Store(generateSSRC() & 0xFFFF)
+
 	t.bindings = append(t.bindings, pinnedVideoBinding{
-		id:          ctx.ID(),
-		ssrc:        ctx.SSRC(),
-		payloadType: chosen.PayloadType,
-		writeStream: ctx.WriteStream(),
+		id:             ctx.ID(),
+		ssrc:           ctx.SSRC(),
+		rtxSSRC:        rtxSSRC,
+		payloadType:    chosen.PayloadType,
+		rtxPayloadType: rtxPT,
+		rtxSeq:         rtxSeq,
+		writeStream:    ctx.WriteStream(),
 	})
 	return chosen, nil
 }
@@ -166,12 +224,71 @@ func (t *PinnedVideoTrack) Write(b []byte) (int, error) {
 	return len(b), t.writeRTP(packet)
 }
 
-func (t *PinnedVideoTrack) writeRTP(packet *rtp.Packet) error {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+// WriteRetransmit sends a cached video RTP packet in response to a NACK.
+// When RFC 4588 video/rtx was negotiated on a binding, the packet is wrapped
+// with a 2-byte Original Sequence Number (OSN) header and sent on rtxSSRC /
+// rtxPayloadType. Otherwise it falls back to resending on the primary SSRC.
+func (t *PinnedVideoTrack) WriteRetransmit(b []byte) (int, error) {
+	packet := pinnedVideoPacketPool.Get().(*rtp.Packet)
+	defer func() {
+		*packet = rtp.Packet{}
+		pinnedVideoPacketPool.Put(packet)
+	}()
+	if err := packet.Unmarshal(b); err != nil {
+		return 0, err
+	}
+	return len(b), t.writeRetransmitRTP(packet)
+}
 
+func (t *PinnedVideoTrack) snapshotBindings() []pinnedVideoBinding {
+	t.mu.RLock()
+	if len(t.bindings) == 0 {
+		t.mu.RUnlock()
+		return nil
+	}
+	bindings := append([]pinnedVideoBinding(nil), t.bindings...)
+	t.mu.RUnlock()
+	return bindings
+}
+
+func (t *PinnedVideoTrack) writeRTP(packet *rtp.Packet) error {
+	bindings := t.snapshotBindings()
 	var writeErrs []error
-	for _, binding := range t.bindings {
+	for _, binding := range bindings {
+		header := packet.Header
+		header.SSRC = uint32(binding.ssrc)
+		header.PayloadType = uint8(binding.payloadType)
+		if packet.PaddingSize != 0 && header.PaddingSize == 0 {
+			header.PaddingSize = packet.PaddingSize
+		}
+		if _, err := binding.writeStream.WriteRTP(&header, packet.Payload); err != nil {
+			writeErrs = append(writeErrs, err)
+		}
+	}
+	return errors.Join(writeErrs...)
+}
+
+func (t *PinnedVideoTrack) writeRetransmitRTP(packet *rtp.Packet) error {
+	bindings := t.snapshotBindings()
+	var writeErrs []error
+	for _, binding := range bindings {
+		if binding.rtxSSRC != 0 && binding.rtxPayloadType != 0 && binding.rtxSeq != nil {
+			rtxHeader := packet.Header
+			rtxHeader.SSRC = uint32(binding.rtxSSRC)
+			rtxHeader.PayloadType = uint8(binding.rtxPayloadType)
+			rtxHeader.SequenceNumber = uint16(binding.rtxSeq.Add(1))
+			rtxHeader.Padding = false
+			rtxHeader.PaddingSize = 0
+
+			rtxPayload := make([]byte, 2+len(packet.Payload))
+			binary.BigEndian.PutUint16(rtxPayload[:2], packet.Header.SequenceNumber)
+			copy(rtxPayload[2:], packet.Payload)
+
+			if _, err := binding.writeStream.WriteRTP(&rtxHeader, rtxPayload); err != nil {
+				writeErrs = append(writeErrs, err)
+			}
+			continue
+		}
 		header := packet.Header
 		header.SSRC = uint32(binding.ssrc)
 		header.PayloadType = uint8(binding.payloadType)
