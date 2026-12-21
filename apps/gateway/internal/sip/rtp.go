@@ -613,7 +613,8 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		if !sess.HasVideoTrack() {
 			return
 		}
-		if auNormalizer != nil {
+		nonH264 := sess.IsNonH264Video()
+		if auNormalizer != nil && !nonH264 {
 			packet := &rtp.Packet{}
 			if err := packet.Unmarshal(data); err != nil {
 				fmt.Printf("[%s] h264_au_drop reason=rtp-unmarshal error=%v\n", sess.ID, err)
@@ -622,11 +623,22 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			auNormalizer.Push(packet)
 			return
 		}
-		// Explicit rollback path: preserve the legacy raw reordered stream.
+		// VP8/VP9 passthrough or explicit H.264 rollback path.
 		packet := &rtp.Packet{}
 		if err := packet.Unmarshal(data); err == nil {
 			sess.CacheVideoRTPPacket(packet.SequenceNumber, data)
-			_, _ = sess.WriteVideoToWebRTC(data)
+			if _, err := sess.WriteVideoToWebRTC(data); err == nil && isKeyframe && nonH264 {
+				now := time.Now()
+				isPLIResponse, responseTime, pliSent, pliResponse := sess.RecordKeyframe()
+				sess.MarkSwitchVideoKeyframe(now)
+				sess.MarkSwitchVideoProgress(now, true)
+				fmt.Printf("[%s] sip_video_keyframe codec=%s direction=sip-to-browser seq=%d ts=%d pli_response=%v response_time=%v pli_sent=%d pli_responses=%d\n",
+					sess.ID, sess.GetSIPVideoCodec(), packet.SequenceNumber, packet.Timestamp,
+					isPLIResponse, responseTime, pliSent, pliResponse)
+				if sess.TryMarkRemoteVideoReady(true) {
+					s.notifyRemoteMediaReady(sess, "video")
+				}
+			}
 		}
 	})
 	if sess.VideoReorderPacing > 0 {
@@ -994,45 +1006,51 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 			}
 
-			// With normalization enabled, cache the rewritten outbound packet in the
-			// normalizer callback so browser NACK sequence numbers remain aligned.
+			// With normalization enabled (H.264) or VP8/VP9 reorder-pass, cache the
+			// outbound packet in the callback so browser NACK sequence numbers align.
 			egressData := buffer[:n]
-			if auNormalizer == nil {
+			nonH264 := sess.IsNonH264Video()
+			useAUNormalizer := auNormalizer != nil && !nonH264
+			if !useAUNormalizer && !nonH264 {
 				sess.CacheVideoRTPPacket(packet.SequenceNumber, egressData)
 			}
 
 			if len(packet.Payload) > 0 {
-				nalType := packet.Payload[0] & 0x1F
-				switch nalType {
-				case 5:
-					// Preliminary IDR detection is only for transition hold. Successful
-					// keyframe accounting happens after a complete normalized AU flush.
-					isKeyframe = true
-				case 7:
-					// SPS (Sequence Parameter Set) - cache for SIP→WebRTC injection and log
-					sess.CacheSIPSPS(packet.Payload)
-					if packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20) || packetCount%1000 == 0 {
-						fmt.Printf("[%s] 📦 SPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
-					}
-				case 8:
-					// PPS (Picture Parameter Set) - cache for SIP→WebRTC injection and log
-					sess.CacheSIPPPS(packet.Payload)
-					if packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20) || packetCount%1000 == 0 {
-						fmt.Printf("[%s] 📦 PPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
-					}
-				case 28:
-					if len(packet.Payload) > 1 {
-						fuHeader := packet.Payload[1]
-						startBit := (fuHeader >> 7) & 0x01
-						fuNalType := fuHeader & 0x1F
-						if fuNalType == 5 && startBit == 1 {
-							// Preliminary FU-A start detection is only for transition hold.
-							isKeyframe = true
+				if nonH264 {
+					isKeyframe = session.IsVideoKeyframe(sess.GetSIPVideoCodec(), packet.Payload)
+				} else {
+					nalType := packet.Payload[0] & 0x1F
+					switch nalType {
+					case 5:
+						// Preliminary IDR detection is only for transition hold. Successful
+						// keyframe accounting happens after a complete normalized AU flush.
+						isKeyframe = true
+					case 7:
+						// SPS (Sequence Parameter Set) - cache for SIP→WebRTC injection and log
+						sess.CacheSIPSPS(packet.Payload)
+						if packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20) || packetCount%1000 == 0 {
+							fmt.Printf("[%s] 📦 SPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
+						}
+					case 8:
+						// PPS (Picture Parameter Set) - cache for SIP→WebRTC injection and log
+						sess.CacheSIPPPS(packet.Payload)
+						if packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20) || packetCount%1000 == 0 {
+							fmt.Printf("[%s] 📦 PPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
+						}
+					case 28:
+						if len(packet.Payload) > 1 {
+							fuHeader := packet.Payload[1]
+							startBit := (fuHeader >> 7) & 0x01
+							fuNalType := fuHeader & 0x1F
+							if fuNalType == 5 && startBit == 1 {
+								// Preliminary FU-A start detection is only for transition hold.
+								isKeyframe = true
+							}
 						}
 					}
 				}
 			}
-			if isKeyframe && auNormalizer == nil {
+			if isKeyframe && !useAUNormalizer && !nonH264 {
 				isPLIResponse, responseTime, pliSent, pliResponse := sess.RecordKeyframe()
 				sess.MarkSwitchVideoKeyframe(time.Now())
 				fmt.Printf("[%s] h264_au_normalized direction=sip-to-browser status=legacy-keyframe-start packet=%d pli_response=%v response_time=%v pli_sent=%d pli_responses=%d\n",
@@ -1043,7 +1061,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 			}
 
-			if auNormalizer == nil && sess.ShouldHoldSwitchVideoPacket(time.Now(), isKeyframe) {
+			if !useAUNormalizer && sess.ShouldHoldSwitchVideoPacket(time.Now(), isKeyframe) {
 				continue
 			}
 			lastKeyframe, _ := sess.GetKeyframeTimes()
@@ -1052,9 +1070,10 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				keyframeAgeDuration = time.Since(lastKeyframe)
 			}
 			updateSwitchSummary(keyframeAgeDuration)
-			// Do not let a bare IDR/FU-A start satisfy switch recovery. The
-			// normalizer callback marks the keyframe only after the AU is complete.
-			sess.MarkSwitchVideoProgress(time.Now(), auNormalizer == nil && isKeyframe)
+			// Do not let a bare H.264 IDR/FU-A start satisfy switch recovery when
+			// AU normalization is active. For VP8/VP9, the reorder callback also
+			// marks the keyframe once written.
+			sess.MarkSwitchVideoProgress(time.Now(), !useAUNormalizer && isKeyframe)
 
 			// Push into sequence reorder; complete-AU validation follows at flush.
 			if sess.HasVideoTrack() {

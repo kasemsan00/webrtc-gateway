@@ -37,12 +37,16 @@ func normalizeCodecName(mimeType string) string {
 	return trimmed
 }
 
-func resolveMediaCodecs(audioCodec string, sipOpusPT uint8, videoCodec string, sipVideoPT uint8) (string, string) {
+func resolveMediaCodecs(audioCodec string, sipOpusPT uint8, videoCodec, sipVideoCodec string, sipVideoPT uint8) (string, string) {
 	if audioCodec == "" && sipOpusPT > 0 {
 		audioCodec = "Opus"
 	}
-	if videoCodec == "" && sipVideoPT > 0 {
-		videoCodec = "H264"
+	if videoCodec == "" {
+		if canonical := NormalizeVideoCodecName(sipVideoCodec); canonical != "" {
+			videoCodec = canonical
+		} else if sipVideoPT > 0 {
+			videoCodec = "H264"
+		}
 	}
 	return audioCodec, videoCodec
 }
@@ -68,5 +72,5 @@ func (s *Session) SetMediaCodec(kind, mimeType string) {
 func (s *Session) GetMediaCodecs() (audioCodec, videoCodec string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return resolveMediaCodecs(s.AudioCodec, s.SIPOpusPT, s.VideoCodec, s.SIPVideoPT)
+	return resolveMediaCodecs(s.AudioCodec, s.SIPOpusPT, s.VideoCodec, s.SIPVideoCodec, s.SIPVideoPT)
 }

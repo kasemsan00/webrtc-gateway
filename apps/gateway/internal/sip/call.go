@@ -439,11 +439,16 @@ func (s *Server) applyEarlyMediaSDP(sdpBody []byte, sess *session.Session) {
 		fmt.Printf("[%s] 🎵 Updated Opus PT from 183 early media: %d → %d\n", sess.ID, sess.GetSIPOpusPT(), opusPT)
 		sess.SetSIPOpusPT(opusPT)
 	}
-	if videoPT, ok := parseH264PayloadType(sdpBody); ok {
+	preferredVideoCodec := ""
+	if sess.HasExplicitSIPVideoCodec() {
+		preferredVideoCodec = sess.GetSIPVideoCodec()
+	}
+	if codec, videoPT, ok := parseSIPVideoCodecAndPT(sdpBody, preferredVideoCodec); ok {
 		previousVideoPT := sess.GetSIPVideoPayloadType()
+		sess.SetSIPVideoCodec(codec)
 		sess.SetSIPVideoPayloadType(videoPT)
 		if previousVideoPT != videoPT {
-			fmt.Printf("[%s] 🎬 Updated H264 PT from 183 early media: %d → %d\n", sess.ID, previousVideoPT, videoPT)
+			fmt.Printf("[%s] 🎬 Updated %s PT from 183 early media: %d → %d\n", sess.ID, codec, previousVideoPT, videoPT)
 		}
 	}
 	seedSIPVideoSPSPPSFromSDP(sdpBody, sess, "sip-183")
@@ -1729,11 +1734,16 @@ func (s *Server) completeOutboundInvite200(
 			sess.SetSIPOpusPT(opusPT)
 			opusUpdated = true
 		}
-		if videoPT, ok := parseH264PayloadType(res.Body()); ok {
+		preferredVideoCodec := ""
+		if sess.HasExplicitSIPVideoCodec() {
+			preferredVideoCodec = sess.GetSIPVideoCodec()
+		}
+		if codec, videoPT, ok := parseSIPVideoCodecAndPT(res.Body(), preferredVideoCodec); ok {
 			previousVideoPT := sess.GetSIPVideoPayloadType()
+			sess.SetSIPVideoCodec(codec)
 			sess.SetSIPVideoPayloadType(videoPT)
 			if previousVideoPT != videoPT {
-				fmt.Printf("[%s] 🎬 Updated H264 PT from answer: %d → %d\n", sess.ID, previousVideoPT, videoPT)
+				fmt.Printf("[%s] 🎬 Updated %s PT from answer: %d → %d\n", sess.ID, codec, previousVideoPT, videoPT)
 			}
 		}
 		s.parseAsteriskSDPAndSetEndpoints(res.Body(), sess)

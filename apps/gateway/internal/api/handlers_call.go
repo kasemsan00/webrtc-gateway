@@ -102,10 +102,12 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 	videoPacketizationMode := sess.GetSIPVideoPacketizationMode()
 	effectiveVideoMode, err := session.PreferWebRTCH264PacketizationModeForSession(sess, sess.PeerConnection, req.SDP, videoPacketizationMode)
 	if err != nil {
-		s.respondError(w, http.StatusBadRequest, fmt.Sprintf("Failed to select H264 packetization mode: %v", err))
+		s.respondError(w, http.StatusBadRequest, fmt.Sprintf("Failed to select WebRTC video codec: %v", err))
 		return
 	}
-	if effectiveVideoMode != videoPacketizationMode {
+	if sess.IsNonH264Video() {
+		fmt.Printf("[%s] 🎬 WebRTC video answer selected codec=%s\n", sess.ID, sess.GetSIPVideoCodec())
+	} else if effectiveVideoMode != videoPacketizationMode {
 		fmt.Printf("[%s] 🎬 WebRTC H264 answer fell back from mode=%d to packetization-mode=%d (forwarding FU-A directly)\n", sess.ID, videoPacketizationMode, effectiveVideoMode)
 	} else {
 		fmt.Printf("[%s] 🎬 WebRTC H264 answer restricted to packetization-mode=%d (SIP leg)\n", sess.ID, effectiveVideoMode)

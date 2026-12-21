@@ -221,9 +221,13 @@ func (s *Session) sendUplinkVideo(conn *net.UDPConn, addr *net.UDPAddr, data []b
 // deliverUplinkVideo writes a released packet straight to the SIP socket.
 func (s *Session) deliverUplinkVideo(pkt heldUplinkVideo) {
 	payload := rtpPayload(pkt.data)
-	keyframe := uplinkHeldKeyframe(payload, pkt.keyframe)
-	if keyframe {
-		s.maybeLogFIRIDRSlice(payload, pkt.rtpTS, pkt.marker)
+	nonH264 := s.IsNonH264Video()
+	keyframe := pkt.keyframe
+	if !nonH264 {
+		keyframe = uplinkHeldKeyframe(payload, pkt.keyframe)
+		if keyframe {
+			s.maybeLogFIRIDRSlice(payload, pkt.rtpTS, pkt.marker)
+		}
 	}
 	if pkt.conn == nil {
 		return
@@ -234,7 +238,9 @@ func (s *Session) deliverUplinkVideo(pkt heldUplinkVideo) {
 		}
 		return
 	}
-	s.observeUplinkParameterSets(pkt.data, payload, pkt.rtpTS, pkt.marker, keyframe, time.Now())
+	if !nonH264 {
+		s.observeUplinkParameterSets(pkt.data, payload, pkt.rtpTS, pkt.marker, keyframe, time.Now())
+	}
 	if keyframe {
 		s.RecordUplinkKeyframe()
 		if pkt.marker {

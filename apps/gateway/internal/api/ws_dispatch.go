@@ -139,7 +139,9 @@ func (s *Server) allowAgentWSMessage(client *WSClient, msg WSMessage) (bool, str
 		return s.agentClientCanAccessSession(client, msg)
 	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
 		return s.agentClientCanAccessSession(client, msg)
-	case "trunk_push_token", "trunk_resolve", "resume":
+	case "resume":
+		return s.desktopCanResume(client, msg)
+	case "trunk_push_token", "trunk_resolve":
 		return false, fmt.Sprintf("Message type %q is not allowed on agent WebSocket", msg.Type)
 	default:
 		return false, fmt.Sprintf("Message type %q is not allowed on agent WebSocket", msg.Type)

@@ -442,6 +442,29 @@ func (a *AuxVideo) processUplinkLocked(packet *rtp.Packet) (writes [][]byte, req
 		return nil, canWrite && u.waitIDR
 	}
 
+	codec := NormalizeVideoCodecName(a.codec)
+	if codec == VideoCodecVP8 || codec == VideoCodecVP9 {
+		if !canWrite {
+			a.stats.UplinkHeld++
+			return nil, false
+		}
+		isKF := IsVideoKeyframe(codec, packet.Payload)
+		if u.waitIDR {
+			if !isKF {
+				a.stats.UplinkHeld++
+				return nil, true
+			}
+			u.waitIDR = false
+		}
+		if isKF {
+			a.stats.UplinkKeyframes++
+		}
+		if out := a.marshalUplinkLocked(packet.Payload, packet.Timestamp, packet.Marker); out != nil {
+			writes = append(writes, out)
+		}
+		return writes, false
+	}
+
 	if a.packetizationMode == 0 {
 		decision := u.mode0.push(packet)
 		switch decision.result {

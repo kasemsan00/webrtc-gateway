@@ -33,6 +33,29 @@ func h264CodecParameters(payloadType webrtc.PayloadType, profile string, packeti
 	}
 }
 
+func vp8CodecParameters(payloadType webrtc.PayloadType, feedback []webrtc.RTCPFeedback) webrtc.RTPCodecParameters {
+	return webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:     webrtc.MimeTypeVP8,
+			ClockRate:    90000,
+			RTCPFeedback: feedback,
+		},
+		PayloadType: payloadType,
+	}
+}
+
+func vp9CodecParameters(payloadType webrtc.PayloadType, profileID string, feedback []webrtc.RTCPFeedback) webrtc.RTPCodecParameters {
+	return webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:     webrtc.MimeTypeVP9,
+			ClockRate:    90000,
+			SDPFmtpLine:  fmt.Sprintf("profile-id=%s", profileID),
+			RTCPFeedback: feedback,
+		},
+		PayloadType: payloadType,
+	}
+}
+
 func videoRTXCodecParameters(payloadType, associatedPayloadType webrtc.PayloadType) webrtc.RTPCodecParameters {
 	return webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
@@ -64,11 +87,13 @@ func createCustomMediaEngineWithTWCC(twccEnabled bool) (*webrtc.MediaEngine, err
 
 	feedback := videoRTCPFeedback(twccEnabled)
 
-	// Register mode 1 first to preserve the outbound-call default. Incoming SIP
-	// calls override the transceiver preference before CreateAnswer based on the
-	// mode negotiated with the SIP peer. Each H.264 payload type is paired with
-	// an RFC 4588 video/rtx codec so WebRTC NACK retransmissions use a dedicated
-	// RTX SSRC instead of resending on the primary media SSRC.
+	// Register H.264 mode 1 first to preserve the outbound-call default, followed
+	// by VP8 and VP9 (profile-id=0) for Asterisk 15–23 / WebRTC interoperability.
+	// Incoming SIP calls override transceiver preference before CreateAnswer based
+	// on the codec and H.264 mode negotiated with the SIP peer. Each primary video
+	// payload type is paired with an RFC 4588 video/rtx codec so WebRTC NACK
+	// retransmissions use a dedicated RTX SSRC instead of resending on the primary
+	// media SSRC.
 	videoCodecs := []webrtc.RTPCodecParameters{
 		h264CodecParameters(96, h264ConstrainedBaselineProfile, 1, feedback),
 		videoRTXCodecParameters(100, 96),
@@ -78,6 +103,10 @@ func createCustomMediaEngineWithTWCC(twccEnabled bool) (*webrtc.MediaEngine, err
 		videoRTXCodecParameters(102, 98),
 		h264CodecParameters(99, h264BaselineProfile, 0, feedback),
 		videoRTXCodecParameters(103, 99),
+		vp8CodecParameters(104, feedback),
+		videoRTXCodecParameters(105, 104),
+		vp9CodecParameters(106, "0", feedback),
+		videoRTXCodecParameters(107, 106),
 	}
 	for _, codec := range videoCodecs {
 		if err := m.RegisterCodec(codec, webrtc.RTPCodecTypeVideo); err != nil {
@@ -273,6 +302,123 @@ func (s offeredVideoSection) h264CodecForMode(mode uint8, preferredPT webrtc.Pay
 	return first, foundFirst
 }
 
+func (s offeredVideoSection) vp8Codec(preferredPT webrtc.PayloadType) (webrtc.RTPCodecParameters, bool) {
+	feedback := videoRTCPFeedback(true)
+	var first webrtc.RTPCodecParameters
+	foundFirst := false
+	for _, payloadType := range s.payloads {
+		rtpMap := strings.Fields(s.rtpMaps[payloadType])
+		if len(rtpMap) == 0 || !strings.EqualFold(rtpMap[0], "VP8/90000") {
+			continue
+		}
+		codec := webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeVP8,
+				ClockRate:    90000,
+				SDPFmtpLine:  s.fmtpLines[payloadType],
+				RTCPFeedback: feedback,
+			},
+			PayloadType: payloadType,
+		}
+		if preferredPT != 0 && payloadType == preferredPT {
+			return codec, true
+		}
+		if !foundFirst {
+			first = codec
+			foundFirst = true
+		}
+	}
+	return first, foundFirst
+}
+
+func vp9ProfileIDFromFMTP(fmtpLine string) string {
+	for _, parameter := range strings.Split(fmtpLine, ";") {
+		parts := strings.SplitN(parameter, "=", 2)
+		if len(parts) == 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "profile-id") {
+			return strings.TrimSpace(parts[1])
+		}
+	}
+	return "0"
+}
+
+func (s offeredVideoSection) vp9Codec(preferredPT webrtc.PayloadType) (webrtc.RTPCodecParameters, bool) {
+	feedback := videoRTCPFeedback(true)
+	var firstProfile0 webrtc.RTPCodecParameters
+	foundProfile0 := false
+	var firstAny webrtc.RTPCodecParameters
+	foundAny := false
+	for _, payloadType := range s.payloads {
+		rtpMap := strings.Fields(s.rtpMaps[payloadType])
+		if len(rtpMap) == 0 || !strings.EqualFold(rtpMap[0], "VP9/90000") {
+			continue
+		}
+		fmtpLine := s.fmtpLines[payloadType]
+		profileID := vp9ProfileIDFromFMTP(fmtpLine)
+		codec := webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeVP9,
+				ClockRate:    90000,
+				SDPFmtpLine:  fmtpLine,
+				RTCPFeedback: feedback,
+			},
+			PayloadType: payloadType,
+		}
+		if preferredPT != 0 && payloadType == preferredPT && profileID == "0" {
+			return codec, true
+		}
+		if profileID == "0" && !foundProfile0 {
+			firstProfile0 = codec
+			foundProfile0 = true
+		}
+		if !foundAny {
+			firstAny = codec
+			foundAny = true
+		}
+	}
+	if foundProfile0 {
+		return firstProfile0, true
+	}
+	return firstAny, foundAny
+}
+
+func (s offeredVideoSection) codecForName(codecName string, h264Mode uint8, preferredPT webrtc.PayloadType) (webrtc.RTPCodecParameters, bool) {
+	switch NormalizeVideoCodecName(codecName) {
+	case VideoCodecVP8:
+		return s.vp8Codec(preferredPT)
+	case VideoCodecVP9:
+		return s.vp9Codec(preferredPT)
+	case VideoCodecH264:
+		return s.h264CodecForMode(h264Mode, preferredPT)
+	default:
+		return webrtc.RTPCodecParameters{}, false
+	}
+}
+
+func (s offeredVideoSection) orderedSupportedCodecNames() []string {
+	seen := make(map[string]bool, 3)
+	var ordered []string
+	for _, payloadType := range s.payloads {
+		rtpMap := strings.Fields(s.rtpMaps[payloadType])
+		if len(rtpMap) == 0 {
+			continue
+		}
+		var name string
+		switch {
+		case strings.EqualFold(rtpMap[0], "H264/90000"):
+			name = VideoCodecH264
+		case strings.EqualFold(rtpMap[0], "VP8/90000"):
+			name = VideoCodecVP8
+		case strings.EqualFold(rtpMap[0], "VP9/90000"):
+			name = VideoCodecVP9
+		}
+		if name != "" && !seen[name] {
+			seen[name] = true
+			ordered = append(ordered, name)
+		}
+	}
+	return ordered
+}
+
 func (s offeredVideoSection) rtxCodecForPrimary(primaryPT webrtc.PayloadType) (webrtc.RTPCodecParameters, bool) {
 	if primaryPT == 0 {
 		return webrtc.RTPCodecParameters{}, false
@@ -353,7 +499,9 @@ func localVideoPayloadByMid(pc *webrtc.PeerConnection) map[string]webrtc.Payload
 		}
 		for _, pt := range sec.payloads {
 			rtpMap := strings.Fields(sec.rtpMaps[pt])
-			if len(rtpMap) > 0 && strings.EqualFold(rtpMap[0], "H264/90000") {
+			if len(rtpMap) > 0 && (strings.EqualFold(rtpMap[0], "H264/90000") ||
+				strings.EqualFold(rtpMap[0], "VP8/90000") ||
+				strings.EqualFold(rtpMap[0], "VP9/90000")) {
 				byMid[sec.mid] = pt
 				break
 			}
@@ -402,6 +550,108 @@ func PreferWebRTCH264PacketizationMode(pc *webrtc.PeerConnection, offerSDP strin
 	return err
 }
 
+func offeredVideoCodecForAllActiveSections(sections []offeredVideoSection, codecName string, h264Mode uint8) (webrtc.RTPCodecParameters, bool) {
+	var first webrtc.RTPCodecParameters
+	foundAny := false
+	for _, sec := range sections {
+		if sec.rejected {
+			continue
+		}
+		codec, ok := sec.codecForName(codecName, h264Mode, 0)
+		if !ok {
+			return webrtc.RTPCodecParameters{}, false
+		}
+		if !foundAny {
+			first = codec
+			foundAny = true
+		}
+	}
+	return first, foundAny
+}
+
+func selectWebRTCVideoCodec(s *Session, sections []offeredVideoSection, mode uint8) (selectedCodec string, effectiveMode uint8, fallbackCodec webrtc.RTPCodecParameters, err error) {
+	effectiveMode = mode
+	if effectiveMode != 0 {
+		effectiveMode = 1
+	}
+
+	tryCodec := func(codecName string) (webrtc.RTPCodecParameters, uint8, bool) {
+		canonical := NormalizeVideoCodecName(codecName)
+		if canonical == "" {
+			return webrtc.RTPCodecParameters{}, effectiveMode, false
+		}
+		if canonical == VideoCodecH264 {
+			if c, ok := offeredVideoCodecForAllActiveSections(sections, VideoCodecH264, effectiveMode); ok {
+				return c, effectiveMode, true
+			}
+			if effectiveMode == 0 {
+				// Clients such as Android Hardware MediaCodec H.264 often advertise only
+				// packetization-mode=1. Fall back to mode=1 on the WebRTC leg and let the
+				// WebRTC->SIP path forward MTU-safe FU-A packets directly instead of
+				// reassembling oversized >MTU UDP datagrams.
+				if c, ok := offeredVideoCodecForAllActiveSections(sections, VideoCodecH264, 1); ok {
+					return c, 1, true
+				}
+			}
+			return webrtc.RTPCodecParameters{}, effectiveMode, false
+		}
+		if c, ok := offeredVideoCodecForAllActiveSections(sections, canonical, 1); ok {
+			return c, effectiveMode, true
+		}
+		return webrtc.RTPCodecParameters{}, effectiveMode, false
+	}
+
+	// 1. If the session already locked a video codec (mid-call renegotiation,
+	// resume, or inbound call after codec lock), keep that codec.
+	if s != nil && s.HasExplicitSIPVideoCodec() {
+		locked := s.GetSIPVideoCodec()
+		if c, resolvedMode, ok := tryCodec(locked); ok {
+			return locked, resolvedMode, c, nil
+		}
+		return "", effectiveMode, webrtc.RTPCodecParameters{}, fmt.Errorf("WebRTC offer has no %s video codec", locked)
+	}
+
+	// Collect client-offered supported codecs in m=video preference order from
+	// the first active video section.
+	var clientOrder []string
+	for _, sec := range sections {
+		if !sec.rejected {
+			clientOrder = sec.orderedSupportedCodecNames()
+			break
+		}
+	}
+
+	// 2. If an inbound SIP INVITE already listed its offered codecs, pick the
+	// first client-preferred codec that the SIP peer also offered.
+	if s != nil {
+		if sipOffered := s.GetSIPOfferedVideoCodecs(); len(sipOffered) > 0 {
+			allowed := make(map[string]bool, len(sipOffered))
+			for _, name := range sipOffered {
+				allowed[name] = true
+			}
+			for _, candidate := range clientOrder {
+				if !allowed[candidate] {
+					continue
+				}
+				if c, resolvedMode, ok := tryCodec(candidate); ok {
+					return candidate, resolvedMode, c, nil
+				}
+			}
+			return "", effectiveMode, webrtc.RTPCodecParameters{}, fmt.Errorf("WebRTC offer has no video codec matching SIP offer (%s)", strings.Join(sipOffered, ","))
+		}
+	}
+
+	// 3. Outbound call (or session-less helper): honor the client's first
+	// supported video codec in SDP order (H264, VP8, or VP9).
+	for _, candidate := range clientOrder {
+		if c, resolvedMode, ok := tryCodec(candidate); ok {
+			return candidate, resolvedMode, c, nil
+		}
+	}
+
+	return "", effectiveMode, webrtc.RTPCodecParameters{}, fmt.Errorf("WebRTC offer has no supported video codec (H264/VP8/VP9) for mode=%d", effectiveMode)
+}
+
 func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConnection, offerSDP string, mode uint8) (uint8, error) {
 	if pc != nil {
 		preferWebRTCAudioCodecs(pc, offerSDP)
@@ -412,26 +662,16 @@ func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConn
 	if pc == nil {
 		return mode, fmt.Errorf("peer connection not available")
 	}
-	effectiveMode := mode
-	fallbackCodec, err := offeredH264CodecForPacketizationMode(offerSDP, effectiveMode)
-	if err != nil && effectiveMode == 0 {
-		// Clients such as Android Hardware MediaCodec H.264 often advertise only
-		// packetization-mode=1. Fall back to mode=1 on the WebRTC leg and let the
-		// WebRTC->SIP path forward MTU-safe FU-A packets directly instead of
-		// reassembling oversized >MTU UDP datagrams.
-		if mode1Codec, mode1Err := offeredH264CodecForPacketizationMode(offerSDP, 1); mode1Err == nil {
-			effectiveMode = 1
-			fallbackCodec = mode1Codec
-			err = nil
-		}
-	}
+	sections := parseOfferedVideoSections(offerSDP)
+	selectedCodec, effectiveMode, fallbackCodec, err := selectWebRTCVideoCodec(s, sections, mode)
 	if err != nil {
 		return mode, err
 	}
 	if s != nil {
-		s.SetWebRTCMode0FallbackToMode1(mode == 0 && effectiveMode == 1)
+		s.SetSIPVideoCodec(selectedCodec)
+		s.SetMediaCodec("video", fallbackCodec.MimeType)
+		s.SetWebRTCMode0FallbackToMode1(selectedCodec == VideoCodecH264 && mode == 0 && effectiveMode == 1)
 	}
-	sections := parseOfferedVideoSections(offerSDP)
 	sectionByMid := make(map[string]offeredVideoSection, len(sections))
 	var activeSections []offeredVideoSection
 	for _, sec := range sections {
@@ -460,7 +700,7 @@ func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConn
 					videoIndex++
 					continue
 				}
-				if c, ok := sec.h264CodecForMode(effectiveMode, existingPTByMid[mid]); ok {
+				if c, ok := sec.codecForName(selectedCodec, effectiveMode, existingPTByMid[mid]); ok {
 					codec = c
 					rtxCodec, hasRTX = sec.rtxCodecForPrimary(c.PayloadType)
 					matchedSection = true
@@ -469,7 +709,7 @@ func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConn
 		}
 		if !matchedSection && videoIndex < len(activeSections) {
 			sec := activeSections[videoIndex]
-			if c, ok := sec.h264CodecForMode(effectiveMode, existingPTByMid[sec.mid]); ok {
+			if c, ok := sec.codecForName(selectedCodec, effectiveMode, existingPTByMid[sec.mid]); ok {
 				codec = c
 				rtxCodec, hasRTX = sec.rtxCodecForPrimary(c.PayloadType)
 			}
@@ -481,7 +721,7 @@ func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConn
 			prefs = append(prefs, rtxCodec)
 		}
 		if err := transceiver.SetCodecPreferences(prefs); err != nil {
-			return effectiveMode, fmt.Errorf("set H264 packetization-mode=%d preference: %w", effectiveMode, err)
+			return effectiveMode, fmt.Errorf("set %s video codec preference: %w", selectedCodec, err)
 		}
 		if sender := transceiver.Sender(); sender != nil {
 			if pinned, ok := sender.Track().(preferredCodecTrack); ok {

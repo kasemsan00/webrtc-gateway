@@ -390,6 +390,7 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 		// Store SIP transaction, request, and INVITE body for later response
 		sess.SetIncomingInvite(tx, req, req.Body(), fromURI, toURI)
 		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+		sess.SetSIPOfferedVideoCodecs(parseSIPVideoCodecNames(req.Body()))
 		sess.SetSIPVideoPacketizationMode(sipVideoPacketizationMode(req.Body()))
 		if len(req.Body()) > 0 {
 			seedSIPVideoSPSPPSFromSDP(req.Body(), sess, "sip-invite")

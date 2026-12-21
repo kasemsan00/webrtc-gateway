@@ -25,19 +25,21 @@ import (
 
 // Server represents the HTTP/WebSocket API server
 type Server struct {
-	sessionMgr         *session.Manager
-	sipMaker           SIPCallMaker
-	tokenVerifier      TokenVerifier
-	adminPassword      string
-	publicRegistry     PublicAccountRegistry
-	trunkManager       TrunkManager
-	logStore           logstore.LogStore
-	pushService        *push.Service
-	incomingPushes     sync.Map // ringing calls a phone was pushed about: sessionID -> incomingPushRecord
-	mobileProvisioner  MobileSIPProvisioner
-	config             config.APIConfig
-	turnConfig         config.TURNConfig
-	gatewayConfig      config.GatewayConfig
+	desktopLeases map[string]*desktopLease // protected by mu
+
+	sessionMgr            *session.Manager
+	sipMaker              SIPCallMaker
+	tokenVerifier         TokenVerifier
+	adminPassword         string
+	publicRegistry        PublicAccountRegistry
+	trunkManager          TrunkManager
+	logStore              logstore.LogStore
+	pushService           *push.Service
+	incomingPushes        sync.Map // ringing calls a phone was pushed about: sessionID -> incomingPushRecord
+	mobileProvisioner     MobileSIPProvisioner
+	config                config.APIConfig
+	turnConfig            config.TURNConfig
+	gatewayConfig         config.GatewayConfig
 	translatorCfg         config.TranslatorConfig
 	translatorClient      *translator.Client
 	runtimeConfig         *config.Config
@@ -45,24 +47,24 @@ type Server struct {
 	offerICEHasNAT1To1    bool
 	offerICENAT1To1Set    bool
 	upgrader              websocket.Upgrader
-	wsClients          map[string]*WSClient
-	wsConnections      map[*WSClient]struct{}
-	agentTrunkBindings map[int64]map[*WSClient]struct{} // agent WS refcount per trunk
-	agentTrunkOpLocks  sync.Map                         // trunk ID -> *sync.Mutex; never held with mu during network I/O
-	trunkStreams       map[int]chan []byte
-	trunkStreamSeq     int
-	sessionStreams     map[int]chan []byte
-	sessionStreamSeq   int
-	wsClientStreams    map[int]chan []byte
-	wsClientStreamSeq  int
-	diagnosticLimits   map[string]*diagnosticRateState
-	chatImageStore     *chatimage.Store
-	chatImageLimits    map[string]*chatImageRateState
-	bridgedChatEcho    bridgedChatEchoGuard // drops the PBX copy of a body just relayed to a bridged session
-	healthProviders    map[string]OperationalHealthProvider
-	startTime          time.Time
-	mu                 sync.RWMutex
-	mobileOps          map[string]bool // reservations; mu is released before provisioning/SIP I/O
+	wsClients             map[string]*WSClient
+	wsConnections         map[*WSClient]struct{}
+	agentTrunkBindings    map[int64]map[*WSClient]struct{} // agent WS refcount per trunk
+	agentTrunkOpLocks     sync.Map                         // trunk ID -> *sync.Mutex; never held with mu during network I/O
+	trunkStreams          map[int]chan []byte
+	trunkStreamSeq        int
+	sessionStreams        map[int]chan []byte
+	sessionStreamSeq      int
+	wsClientStreams       map[int]chan []byte
+	wsClientStreamSeq     int
+	diagnosticLimits      map[string]*diagnosticRateState
+	chatImageStore        *chatimage.Store
+	chatImageLimits       map[string]*chatImageRateState
+	bridgedChatEcho       bridgedChatEchoGuard // drops the PBX copy of a body just relayed to a bridged session
+	healthProviders       map[string]OperationalHealthProvider
+	startTime             time.Time
+	mu                    sync.RWMutex
+	mobileOps             map[string]bool // reservations; mu is released before provisioning/SIP I/O
 }
 
 // TokenVerifier verifies bearer JWT tokens.
@@ -122,6 +124,9 @@ type SIPCallMaker interface {
 
 // WSClient represents a WebSocket client connection
 type WSClient struct {
+	fastDialV1 bool // protected by Server.mu
+	desktopKey [32]byte
+
 	conn            *websocket.Conn
 	clientID        string // UUID assigned at connect, stable across session assignment
 	sessionID       string // legacy/current session; ownedSessionIDs is authoritative for multi-call agents
@@ -151,6 +156,11 @@ func (c *WSClient) isAgentPresence() bool {
 
 // WSMessage represents a WebSocket message
 type WSMessage struct {
+	FastDialV1    bool                 `json:"fastDialV1,omitempty"`
+	DesktopResume bool                 `json:"desktopResume,omitempty"`
+	ResumeToken   string               `json:"resumeToken,omitempty"`
+	Capabilities  *desktopCapabilities `json:"capabilities,omitempty"`
+
 	RequestID    string          `json:"requestId,omitempty"`
 	Type         string          `json:"type"`
 	SessionID    string          `json:"sessionId,omitempty"`
@@ -171,18 +181,18 @@ type WSMessage struct {
 	// Stream messages (stream_update, stream_update_result, stream_state).
 	// Role is "screen" or "participant"; Action is "add" or "remove"; Active is
 	// the stream's state in stream_state.
-	Role     string `json:"role,omitempty"`
-	StreamID string `json:"streamId,omitempty"`
-	Label    string `json:"label,omitempty"`
-	Action   string `json:"action,omitempty"`
-	Active   *bool  `json:"active,omitempty"`
-	ActiveCalls  int             `json:"activeCalls,omitempty"`
-	Held         *bool           `json:"held,omitempty"`
-	EndReason    string          `json:"endReason,omitempty"`
-	Reason       string          `json:"reason,omitempty"`
-	ReasonSource string          `json:"reasonSource,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	Operation    string          `json:"operation,omitempty"`
+	Role         string `json:"role,omitempty"`
+	StreamID     string `json:"streamId,omitempty"`
+	Label        string `json:"label,omitempty"`
+	Action       string `json:"action,omitempty"`
+	Active       *bool  `json:"active,omitempty"`
+	ActiveCalls  int    `json:"activeCalls,omitempty"`
+	Held         *bool  `json:"held,omitempty"`
+	EndReason    string `json:"endReason,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	ReasonSource string `json:"reasonSource,omitempty"`
+	Error        string `json:"error,omitempty"`
+	Operation    string `json:"operation,omitempty"`
 	// OperationSessionID correlates recoverable operation errors without using
 	// SessionID, which legacy SDKs interpret as a terminal call failure.
 	OperationSessionID string `json:"operationSessionId,omitempty"`

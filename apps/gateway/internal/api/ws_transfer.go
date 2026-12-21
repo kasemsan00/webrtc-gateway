@@ -30,7 +30,7 @@ const (
 //     client, typically B answered while A is on hold).
 //
 // The REFER goes out asynchronously; the client hears back through
-// transfer_progress messages. On success the PBX ends the call with BYE.
+// transfer_progress messages. Some PBXs leave the transferor dialog open after a successful NOTIFY.
 func (s *Server) handleWSTransfer(client *WSClient, msg WSMessage) {
 	sessionID := strings.TrimSpace(msg.SessionID)
 	targetID := strings.TrimSpace(msg.TargetSessionID)
@@ -70,12 +70,18 @@ func (s *Server) handleWSTransfer(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	seq := sess.BeginRefer(targetID)
+	if seq == 0 {
+		s.sendTransferProgress(client, sessionID, transferStateFailed, 0, "call no longer transferable")
+		return
+	}
 	go func() {
 		err := controller.TransferCall(sess, destination, target)
 		if err == nil {
 			s.sendTransferProgress(client, sessionID, transferStateAccepted, 202, "")
 			return
 		}
+		sess.RejectRefer(seq)
 		code := 0
 		var rejected *sip.TransferRejectedError
 		if errors.As(err, &rejected) {
@@ -99,6 +105,16 @@ func (s *Server) NotifyTransferProgress(sessionID string, statusCode int, reason
 		// The subscription ended on a provisional status: the PBX gives no
 		// outcome. Report it as accepted rather than guess.
 		state = transferStateAccepted
+	}
+	// Detach before notifying the client: it may hang up immediately.
+	if final && statusCode >= 200 && statusCode <= 699 && s.sessionMgr != nil {
+		if origin, ok := s.sessionMgr.GetSession(sessionID); ok && origin != nil {
+			if targetID := origin.FinishRefer(state == transferStateCompleted); targetID != "" {
+				if target, ok := s.sessionMgr.GetSession(targetID); ok && target != nil {
+					target.MarkReplacedByRefer()
+				}
+			}
+		}
 	}
 	targets, _, _ := s.selectSIPMessageTargets(sessionID)
 	for _, client := range targets {

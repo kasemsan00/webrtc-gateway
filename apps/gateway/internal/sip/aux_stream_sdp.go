@@ -20,6 +20,8 @@ type sdpMediaDescription struct {
 	rtcpMux           bool
 	rtcpPort          int
 	h264PT            uint8
+	vp8PT             uint8
+	vp9PT             uint8
 	packetizationMode uint8
 	direction         string
 }
@@ -85,9 +87,16 @@ func describeSDPMediaSections(body []byte) []sdpMediaDescription {
 			}
 		case strings.HasPrefix(lower, "a=rtpmap:"):
 			fields := strings.Fields(line)
-			if len(fields) >= 2 && strings.EqualFold(fields[1], "H264/90000") && current.h264PT == 0 {
+			if len(fields) >= 2 {
 				if pt, err := strconv.ParseUint(fields[0][len("a=rtpmap:"):], 10, 8); err == nil {
-					current.h264PT = uint8(pt)
+					switch {
+					case strings.EqualFold(fields[1], "H264/90000") && current.h264PT == 0:
+						current.h264PT = uint8(pt)
+					case strings.EqualFold(fields[1], "VP8/90000") && current.vp8PT == 0:
+						current.vp8PT = uint8(pt)
+					case strings.EqualFold(fields[1], "VP9/90000") && current.vp9PT == 0:
+						current.vp9PT = uint8(pt)
+					}
 				}
 			}
 		case sdpFmtpHasParameter(line, "packetization-mode", "1"):
@@ -147,18 +156,35 @@ func buildAuxSDPAnswerSection(offer sdpMediaDescription, rtpPort, rtcpPort int, 
 }
 
 func buildAuxSDPAnswerSectionWithContent(offer sdpMediaDescription, rtpPort, rtcpPort int, direction string, includeContentSlides bool) []string {
-	if offer.h264PT == 0 || offer.kind != "video" {
+	if offer.kind != "video" || (offer.h264PT == 0 && offer.vp8PT == 0 && offer.vp9PT == 0) {
 		return nil
 	}
 	transport := offer.transport
 	if transport == "" {
 		transport = "RTP/AVP"
 	}
-	pt := strconv.Itoa(int(offer.h264PT))
-	section := []string{
-		fmt.Sprintf("m=video %d %s %s", rtpPort, transport, pt),
-		"a=rtpmap:" + pt + " H264/90000",
-		fmt.Sprintf("a=fmtp:%s profile-level-id=42E028;packetization-mode=%d", pt, offer.packetizationMode),
+	var section []string
+	switch {
+	case offer.h264PT != 0:
+		pt := strconv.Itoa(int(offer.h264PT))
+		section = []string{
+			fmt.Sprintf("m=video %d %s %s", rtpPort, transport, pt),
+			"a=rtpmap:" + pt + " H264/90000",
+			fmt.Sprintf("a=fmtp:%s profile-level-id=42E028;packetization-mode=%d", pt, offer.packetizationMode),
+		}
+	case offer.vp8PT != 0:
+		pt := strconv.Itoa(int(offer.vp8PT))
+		section = []string{
+			fmt.Sprintf("m=video %d %s %s", rtpPort, transport, pt),
+			"a=rtpmap:" + pt + " VP8/90000",
+		}
+	case offer.vp9PT != 0:
+		pt := strconv.Itoa(int(offer.vp9PT))
+		section = []string{
+			fmt.Sprintf("m=video %d %s %s", rtpPort, transport, pt),
+			"a=rtpmap:" + pt + " VP9/90000",
+			"a=fmtp:" + pt + " profile-id=0",
+		}
 	}
 	if offer.rtcpMux {
 		section = append(section, "a=rtcp-mux")

@@ -27,8 +27,22 @@ func hasActiveVideoMedia(sdp string) bool {
 // This allows a client to resume an existing call session after a WebSocket disconnection
 // If SDP is provided, it renegotiates the PeerConnection to establish a fresh WebRTC connection
 func (s *Server) handleWSResume(client *WSClient, msg WSMessage) {
+	if client.agentOnly && !s.claimDesktop(client, msg) {
+		s.sendWSMessage(client, WSMessage{Type: "resume_failed", SessionID: msg.SessionID, Reason: "Resume unavailable"})
+		return
+	}
 	resumeStartedAt := time.Now()
 	telemetryOutcome, telemetryReason := "failure", "internal_error"
+	defer func() {
+		// The token is single use. A failed handover must not leave an
+		// unserviceable SIP dialog attached or start another grace period.
+		if client.agentOnly && telemetryOutcome != "success" && s.clientOwnsSession(client, msg.SessionID) {
+			s.unbindClientSession(client, msg.SessionID)
+			if sess, ok := s.sessionMgr.GetSession(msg.SessionID); ok {
+				s.forceEndSession(sess, "desktop_resume_failed")
+			}
+		}
+	}()
 	defer func() {
 		elapsed := time.Since(resumeStartedAt)
 		_ = telemetry.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "call", Name: "call.resume.completed", Outcome: telemetryOutcome, Reason: telemetryReason, Correlation: telemetry.Correlation{SessionID: msg.SessionID}, Measurements: []telemetry.Measurement{telemetry.DurationMilliseconds("duration_ms", elapsed)}})

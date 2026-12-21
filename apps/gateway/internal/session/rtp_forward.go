@@ -64,18 +64,26 @@ func (s *Session) forwardRTPToAsterisk(track *webrtc.TrackRemote, kind string) {
 
 func (s *Session) forwardRTPToAsteriskWithReceiver(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, kind string) {
 	var redDecoder audioREDDecoder
+	trackMime := ""
+	if track != nil {
+		trackMime = track.Codec().MimeType
+	}
 	if kind == "audio" {
 		redPT, opusPT := extractAudioREDConfig(track, receiver)
 		redDecoder = newAudioREDDecoder(redPT, opusPT)
 	}
-	s.forwardRTPToAsteriskFromWithAudioRED(trackRTPReader{track: track}, kind, redDecoder)
+	s.forwardRTPToAsteriskFromWithOptions(trackRTPReader{track: track}, kind, redDecoder, trackMime)
 }
 
 func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
-	s.forwardRTPToAsteriskFromWithAudioRED(track, kind, audioREDDecoder{})
+	s.forwardRTPToAsteriskFromWithOptions(track, kind, audioREDDecoder{}, "")
 }
 
 func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind string, redDecoder audioREDDecoder) {
+	s.forwardRTPToAsteriskFromWithOptions(track, kind, redDecoder, "")
+}
+
+func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind string, redDecoder audioREDDecoder, trackMime string) {
 	if kind == "video" {
 		defer s.flushUplinkPicture()
 	}
@@ -126,7 +134,17 @@ func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind
 		}
 		s.noteUplinkRTP(kind, n, packet.Header.Marker, packet.Header.SequenceNumber, packet.Header.Timestamp)
 
-		if kind == "video" && s.GetSIPVideoPacketizationMode() == 0 && !s.WebRTCMode0FallbackToMode1() {
+		videoCodec := VideoCodecH264
+		if kind == "video" {
+			if c := NormalizeVideoCodecName(trackMime); c != "" {
+				videoCodec = c
+			} else {
+				videoCodec = s.GetSIPVideoCodec()
+			}
+		}
+		isH264Video := kind == "video" && videoCodec == VideoCodecH264
+
+		if isH264Video && s.GetSIPVideoPacketizationMode() == 0 && !s.WebRTCMode0FallbackToMode1() {
 			decision := mode0Reassembler.push(packet)
 			packet = decision.packet
 			switch decision.result {
@@ -152,7 +170,7 @@ func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind
 			mode0Reassembler.reset()
 		}
 
-		// Check for SPS/PPS (must cache) or Keyframe (IDR) to inject SPS/PPS
+		// Check for SPS/PPS (H.264) or Keyframe (H.264 / VP8 / VP9)
 		isKeyframe := false
 		isSPS := false
 		isPPS := false
@@ -160,7 +178,7 @@ func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind
 		var nalType uint8
 		var fuStartBit uint8
 		var fuInnerNalType uint8
-		if kind == "video" && len(packet.Payload) > 0 {
+		if isH264Video && len(packet.Payload) > 0 {
 			nalType = packet.Payload[0] & 0x1F
 			// NAL types: 5 = IDR (keyframe), 7 = SPS, 8 = PPS, 24 = STAP-A, 28 = FU-A
 			if nalType == 7 {
@@ -209,6 +227,8 @@ func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind
 					isKeyframe = true
 				}
 			}
+		} else if kind == "video" && !isH264Video && len(packet.Payload) > 0 {
+			isKeyframe = IsVideoKeyframe(videoCodec, packet.Payload)
 		}
 
 		// Forward to Asterisk
@@ -318,6 +338,73 @@ func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind
 				s.mu.Unlock()
 				continue
 			}
+		} else if !isH264Video {
+			// VP8 / VP9 passthrough uplink: keyframes are self-contained (no
+			// SPS/PPS, STAP-A, or mode-0 reassembly). Keep media-ready deferral,
+			// startup keyframe gate, timestamp rebasing, and SSRC/PT rewrite.
+			destAddr = s.AsteriskVideoAddr
+			conn = s.VideoRTPConn
+			videoPT := s.sipVideoPayloadTypeLocked()
+
+			if !s.mediaForwardReady {
+				s.mu.Unlock()
+				if packetCount == 1 || packetCount == 10 || packetCount%200 == 0 {
+					fmt.Printf("[%s] deferring WebRTC→SIP %s video until media forward ready (packet #%d)\n", s.ID, videoCodec, packetCount)
+				}
+				continue
+			}
+
+			if s.VideoSSRC == 0 {
+				s.VideoSSRC = generateSSRC()
+				s.VideoSeq = uint16(generateSSRC())
+				go func() {
+					fmt.Printf("[%s] 🚀 Starting %s video forwarding to Asterisk (SSRC=%d) - requesting keyframes from browser\n", s.ID, videoCodec, s.VideoSSRC)
+					for i := 0; i < 4; i++ {
+						if s.GetState() == StateEnded {
+							return
+						}
+						if s.ShouldStopStartupBrowserPLI() {
+							fmt.Printf("[%s] Stopping first-packet PLI burst - uplink keyframe ready\n", s.ID)
+							return
+						}
+						if skip, _ := s.SkipUplinkKeyframeRequest("startup", time.Now()); skip {
+							return
+						}
+						s.SendPLItoWebRTC()
+						select {
+						case <-time.After(400 * time.Millisecond):
+						case <-s.ctx.Done():
+							return
+						}
+					}
+				}()
+			}
+
+			uplinkOpen := s.uplinkVideoOpenLocked()
+			if holdUplinkVideoUntilIDR(uplinkOpen, isKeyframe) {
+				s.mu.Unlock()
+				heldUntilIDR++
+				if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
+					fmt.Printf("[%s] holding WebRTC→SIP %s video until uplink keyframe (held=%d)\n", s.ID, videoCodec, heldUntilIDR)
+				}
+				continue
+			}
+
+			canWrite := destAddr != nil && conn != nil
+			if isKeyframe && canWrite {
+				s.noteUplinkIDRAcceptedLocked()
+			}
+			outTS := s.uplinkVideoOutboundTSLocked(packet.Header.Timestamp, packet.Header.SSRC, time.Now())
+
+			s.VideoSeq++
+			packet.Header.SSRC = s.VideoSSRC
+			packet.Header.SequenceNumber = s.VideoSeq
+			packet.Header.Timestamp = outTS
+			packet.Header.PayloadType = videoPT
+			packet.Header.Extension = false
+			packet.Header.Extensions = nil
+			packet.Header.CSRC = nil
+			packet.Header.Padding = false
 		} else {
 			uplinkAU.beginLocked(s, packet)
 			if s.rejectUplinkPictureSizeChangeLocked(packet.Payload) {

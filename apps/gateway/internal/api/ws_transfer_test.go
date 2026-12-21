@@ -138,3 +138,18 @@ func TestNotifyTransferProgress_MapsSipfragStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestAttendedTransferDetachesBothDialogs(t *testing.T) {
+	stub := &transferSIPStub{calls: make(chan [2]string, 1)}
+	srv, client, a, b := transferTestServer(t, stub)
+	srv.bindClientSession(client, b.ID)
+	srv.handleWSTransfer(client, WSMessage{Type: "transfer", SessionID: a.ID, TargetSessionID: b.ID})
+	if msg := awaitTransferProgress(t, client); msg.State != transferStateAccepted || a.Transferred() || b.Transferred() {
+		t.Fatal("detached before NOTIFY")
+	}
+	srv.NotifyTransferProgress(a.ID, 200, "OK", true)
+	srv.NotifyTransferProgress(a.ID, 486, "Busy", true)
+	if !a.Transferred() || !b.Transferred() {
+		t.Fatal("success must detach both dialogs")
+	}
+}

@@ -263,6 +263,7 @@ func (s *Server) detachWSClient(client *WSClient) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.parkDesktopLocked(client)
 	delete(s.wsConnections, client)
 	for sessionID := range client.ownedSessionIDs {
 		if s.wsClients[sessionID] == client {

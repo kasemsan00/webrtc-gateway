@@ -55,19 +55,22 @@ func generateSSRC() uint32 {
 
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
-	ID             string                      `json:"id"`
-	PeerConnection *webrtc.PeerConnection `json:"-"`
-	AudioTrack     AudioEgressTrack       `json:"-"`
-	VideoTrack     VideoEgressTrack       `json:"-"`
+	fastDialDestination string
+	fastDialCommitted   bool
+	initialTrickle      chan webrtc.ICECandidateInit
+	ID                  string                 `json:"id"`
+	PeerConnection      *webrtc.PeerConnection `json:"-"`
+	AudioTrack          AudioEgressTrack       `json:"-"`
+	VideoTrack          VideoEgressTrack       `json:"-"`
 	// Make-before-break @switch: the previous WebRTC PC stays up until the
 	// replacement ICE-connects so the client keeps last-frame video and audio.
 	legacyPeerConnection *webrtc.PeerConnection `json:"-"`
 	legacyAudioTrack     AudioEgressTrack       `json:"-"`
 	legacyVideoTrack     VideoEgressTrack       `json:"-"`
-	RTPConn              *net.UDPConn                `json:"-"`
-	VideoRTPConn         *net.UDPConn                `json:"-"`
-	AudioRTCPConn        *net.UDPConn                `json:"-"` // Dedicated RTCP port for audio (RTP+1)
-	VideoRTCPConn        *net.UDPConn                `json:"-"` // Dedicated RTCP port for video (RTP+1)
+	RTPConn              *net.UDPConn           `json:"-"`
+	VideoRTPConn         *net.UDPConn           `json:"-"`
+	AudioRTCPConn        *net.UDPConn           `json:"-"` // Dedicated RTCP port for audio (RTP+1)
+	VideoRTCPConn        *net.UDPConn           `json:"-"` // Dedicated RTCP port for video (RTP+1)
 	// mediaForwardReady is set after ResetMediaState and RTP listeners are bound.
 	// OnTrack can fire before MakeCall/AcceptCall finishes that setup.
 	mediaForwardReady bool         `json:"-"`
@@ -117,20 +120,20 @@ type Session struct {
 	ICEUfrag string `json:"-"`
 	ICEPwd   string `json:"-"`
 	// Asterisk RTP endpoints for forwarding WebRTC → Asterisk
-	AsteriskAudioAddr      *net.UDPAddr `json:"-"`
-	AsteriskVideoAddr      *net.UDPAddr `json:"-"`
-	AsteriskVideoRTCPAddr  *net.UDPAddr `json:"-"`
-	VideoRTCPLearnedAt     time.Time    `json:"-"`
-	VideoRTCPSource        string       `json:"-"`
-	VideoFeedbackTransport string       `json:"-"`
-	VideoRTCPFallbackUntil time.Time    `json:"-"`
-	SymmetricRTPTrustUntil time.Time    `json:"-"`
-	LastSipPLISent         time.Time    `json:"-"`
-	LastSipFIRSent         time.Time    `json:"-"`
+	AsteriskAudioAddr      *net.UDPAddr              `json:"-"`
+	AsteriskVideoAddr      *net.UDPAddr              `json:"-"`
+	AsteriskVideoRTCPAddr  *net.UDPAddr              `json:"-"`
+	VideoRTCPLearnedAt     time.Time                 `json:"-"`
+	VideoRTCPSource        string                    `json:"-"`
+	VideoFeedbackTransport string                    `json:"-"`
+	VideoRTCPFallbackUntil time.Time                 `json:"-"`
+	SymmetricRTPTrustUntil time.Time                 `json:"-"`
+	LastSipPLISent         time.Time                 `json:"-"`
+	LastSipFIRSent         time.Time                 `json:"-"`
 	LastWebRTCPLISent      time.Time                 `json:"-"`
 	LastWebRTCFIRSent      time.Time                 `json:"-"`
 	writeWebRTCRTCP        func([]rtcp.Packet) error `json:"-"` // nil in production; test hook for WriteRTCP errors
-	LastUplinkKeyframe     time.Time    `json:"-"`
+	LastUplinkKeyframe     time.Time                 `json:"-"`
 	// uplinkIDRAccepted is set when an IDR is handed to the picture hold,
 	// before that packet is written. The hold delays RecordUplinkKeyframe,
 	// and FU-A continuations plus the following P-frames are not keyframes;
@@ -282,8 +285,8 @@ type Session struct {
 	PendingBrowserKeyframeRequestAt    time.Time `json:"-"`
 	PendingBrowserKeyframeRequestEpoch uint64    `json:"-"`
 	// Cached SPS/PPS for video injection (WebRTC→SIP direction, from browser's encoder)
-	CachedSPS               []byte    `json:"-"`
-	CachedPPS               []byte    `json:"-"`
+	CachedSPS []byte `json:"-"`
+	CachedPPS []byte `json:"-"`
 	// Chrome packetization-mode 0 sends every IDR slice as its own NAL type 5.
 	// Inject parameter sets once per access unit, and skip that injection when
 	// this access unit already forwarded SPS and PPS. A second in-band copy
@@ -317,56 +320,56 @@ type Session struct {
 	// switchEpochAt is the start of the current source-switch epoch.
 	// Only an IDR whose first slice is forwarded at or after this time
 	// satisfies the switch. Leftover slices of a pre-switch picture do not.
-	switchEpochAt              time.Time         `json:"-"`
-	proactivePLIWake           chan struct{}     `json:"-"`
-	proactiveBrowserPLIInitial time.Duration     `json:"-"`
-	proactiveBrowserPLISafety  time.Duration     `json:"-"`
-	sipInfoFIRAt               time.Time         `json:"-"`
-	sipAnswerSDP               []byte            `json:"-"`
+	switchEpochAt              time.Time     `json:"-"`
+	proactivePLIWake           chan struct{} `json:"-"`
+	proactiveBrowserPLIInitial time.Duration `json:"-"`
+	proactiveBrowserPLISafety  time.Duration `json:"-"`
+	sipInfoFIRAt               time.Time     `json:"-"`
+	sipAnswerSDP               []byte        `json:"-"`
 	// sipMediaLayout is the m-line order of the peer's latest SIP offer
 	// (sip_media_layout.go). Under s.mu.
-	sipMediaLayout             []SIPMediaSlot    `json:"-"`
-	sdpSessionID               int64             `json:"-"`
-	sdpSessionVersion          int64             `json:"-"`
-	lastWireSIPAnswer          []byte            `json:"-"`
-	sipMediaNegotiated         bool              `json:"-"`
-	sipNegotiatedMedia         SIPNegotiatedMedia `json:"-"`
+	sipMediaLayout     []SIPMediaSlot     `json:"-"`
+	sdpSessionID       int64              `json:"-"`
+	sdpSessionVersion  int64              `json:"-"`
+	lastWireSIPAnswer  []byte             `json:"-"`
+	sipMediaNegotiated bool               `json:"-"`
+	sipNegotiatedMedia SIPNegotiatedMedia `json:"-"`
 	// auxVideo is the open auxiliary (screen) video stream, or nil
 	// (aux_video.go). auxUplinkMid is the WebRTC mid whose incoming track
 	// belongs to it. Both under s.mu.
-	auxVideo                   *AuxVideo                 `json:"-"`
-	auxUplinkMid               string                    `json:"-"`
-	auxUplinkPC                *webrtc.PeerConnection    `json:"-"`
-	auxUplinkSSRC              uint32                    `json:"-"`
-	auxUplinkWriteRTCP         func([]rtcp.Packet) error `json:"-"`
-	auxUplinkIDRCache          *auxUplinkIDRCache        `json:"-"`
+	auxVideo           *AuxVideo                 `json:"-"`
+	auxUplinkMid       string                    `json:"-"`
+	auxUplinkPC        *webrtc.PeerConnection    `json:"-"`
+	auxUplinkSSRC      uint32                    `json:"-"`
+	auxUplinkWriteRTCP func([]rtcp.Packet) error `json:"-"`
+	auxUplinkIDRCache  *auxUplinkIDRCache        `json:"-"`
 	// auxDownlink is the send-only transceiver that carries a received
 	// auxiliary stream to the client; auxResume is what the last resume did
 	// with the stream (aux_video_downlink_track.go). Both under s.mu.
-	auxDownlink                *auxDownlinkTrack             `json:"-"`
-	sfuPrimarySink             *primaryVideoAuxSink          `json:"-"`
-	sfuMode                    bool                          `json:"-"`
-	sfuParticipants            map[int]*SFUParticipantStream `json:"-"`
-	sfuDownlinks               map[string]*sfuParticipantTrack `json:"-"`
-	sfuScreenUplink            *AuxVideo                     `json:"-"`
-	sfuScreenOpenedAt          time.Time                     `json:"-"`
-	sfuScreenSlotIndex         int                           `json:"-"`
-	sfuScreenSlotSet           bool                          `json:"-"`
-	auxResume                  AuxResumeOutcome              `json:"-"`
-	lastBrowserPLIReason       string            `json:"-"`
-	mode0NeedsIDR              bool              `json:"-"`
-	mode0PLIAt                 time.Time         `json:"-"`
-	uplinkStallSince           time.Time         `json:"-"`
-	uplinkStallReason          string            `json:"-"`
-	uplinkStallLogAt           time.Time         `json:"-"`
-	lastBrowserIDRRequest      time.Time         `json:"-"`
-	sipInfoFIRRetryGen         uint64            `json:"-"`
-	sipInfoFIRRetryActive      bool              `json:"-"`
-	firIDRSliceLog             bool              `json:"-"`
-	firIDRSliceTS              uint32            `json:"-"`
-	firIDRSliceTSSet           bool              `json:"-"`
-	uplinkPictureMu            sync.Mutex        `json:"-"`
-	uplinkPicture              uplinkPictureHold `json:"-"`
+	auxDownlink           *auxDownlinkTrack               `json:"-"`
+	sfuPrimarySink        *primaryVideoAuxSink            `json:"-"`
+	sfuMode               bool                            `json:"-"`
+	sfuParticipants       map[int]*SFUParticipantStream   `json:"-"`
+	sfuDownlinks          map[string]*sfuParticipantTrack `json:"-"`
+	sfuScreenUplink       *AuxVideo                       `json:"-"`
+	sfuScreenOpenedAt     time.Time                       `json:"-"`
+	sfuScreenSlotIndex    int                             `json:"-"`
+	sfuScreenSlotSet      bool                            `json:"-"`
+	auxResume             AuxResumeOutcome                `json:"-"`
+	lastBrowserPLIReason  string                          `json:"-"`
+	mode0NeedsIDR         bool                            `json:"-"`
+	mode0PLIAt            time.Time                       `json:"-"`
+	uplinkStallSince      time.Time                       `json:"-"`
+	uplinkStallReason     string                          `json:"-"`
+	uplinkStallLogAt      time.Time                       `json:"-"`
+	lastBrowserIDRRequest time.Time                       `json:"-"`
+	sipInfoFIRRetryGen    uint64                          `json:"-"`
+	sipInfoFIRRetryActive bool                            `json:"-"`
+	firIDRSliceLog        bool                            `json:"-"`
+	firIDRSliceTS         uint32                          `json:"-"`
+	firIDRSliceTSSet      bool                            `json:"-"`
+	uplinkPictureMu       sync.Mutex                      `json:"-"`
+	uplinkPicture         uplinkPictureHold               `json:"-"`
 	// SIP-side cached SPS/PPS (SIP→WebRTC direction, from SIP endpoint's encoder)
 	// Used to inject parameter sets before keyframes forwarded to browser for decoder recovery.
 	SIPCachedSPS             []byte                `json:"-"`
@@ -376,9 +379,9 @@ type Session struct {
 	// Last complete SIP→WebRTC IDR. Queue/wait video is often a still with one
 	// IDR; if that frame is missed because DTLS/ICE is not writable yet, PLI to
 	// Asterisk does not produce another one. Replay this AU onto the WebRTC track.
-	sipVideoIDR               *sipVideoIDRCache
-	sipVideoIDRReplayPending  bool
-	sipVideoIDRReplayNotify   chan struct{}
+	sipVideoIDR              *sipVideoIDRCache
+	sipVideoIDRReplayPending bool
+	sipVideoIDRReplayNotify  chan struct{}
 	// iceGraceEpisode counts ICE disconnect episodes so a grace timer only
 	// ends the call for the episode that armed it (ice_grace.go).
 	iceGraceEpisode uint64
@@ -387,16 +390,16 @@ type Session struct {
 	// switchRTPMinPacketDeltaSoftened lowers the stable-window packet count
 	// for the current switch recovery only (applyPostGateRecoverySofteningLocked).
 	switchRTPMinPacketDeltaSoftened bool
-	sipVideoIDRReplayRewriter func([]*rtp.Packet) []*rtp.Packet
-	sipVideoAUNumberer        func(*NormalizedH264AccessUnit)
-	videoEgressMu             sync.Mutex
+	sipVideoIDRReplayRewriter       func([]*rtp.Packet) []*rtp.Packet
+	sipVideoAUNumberer              func(*NormalizedH264AccessUnit)
+	videoEgressMu                   sync.Mutex
 	// audioEgressMu fences WebRTC audio writes the way videoEgressMu fences
 	// video: hold it while detaching audio tracks before a PeerConnection
 	// closes. Lock order: videoEgressMu, audioEgressMu, mu.
-	audioEgressMu sync.Mutex
-	videoEgressClosed         bool
+	audioEgressMu     sync.Mutex
+	videoEgressClosed bool
 	// @switch controlled SPS/PPS injection (inject 3 copies before each of first 3 IDRs after @switch)
-	SwitchSPSPPSInjectRemaining int       `json:"-"` // Number of IDR frames left to inject SPS/PPS (0 = disabled, 3 = inject next 3 IDRs)
+	SwitchSPSPPSInjectRemaining int `json:"-"` // Number of IDR frames left to inject SPS/PPS (0 = disabled, 3 = inject next 3 IDRs)
 	// SIP Dialog state for BYE requests
 	SIPFromTag       string   `json:"-"` // Our local tag
 	SIPToTag         string   `json:"-"` // Remote tag from 200 OK
@@ -410,12 +413,14 @@ type Session struct {
 	RemoteHeld       bool     `json:"remoteHeld,omitempty"`
 	EndReason        string   `json:"endReason,omitempty"`
 	// SIP Codec Payload Types (for RTP rewriting between SIP <-> WebRTC)
-	SIPOpusPT                 uint8  `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
-	SIPVideoPT                uint8  `json:"-"` // H.264 payload type negotiated with SIP peer (e.g., 96, 99, 103)
-	SIPVideoPacketizationMode  uint8 `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1)
-	webrtcMode0FallbackToMode1 bool  `json:"-"` // True when SIP is mode=0 but WebRTC offer only has mode=1 (forward FU-A directly to avoid >MTU UDP drops)
-	AudioCodec                string `json:"-"` // Negotiated WebRTC audio codec (e.g., Opus, PCMU)
-	VideoCodec                string `json:"-"` // Negotiated WebRTC video codec (e.g., H264)
+	SIPOpusPT                  uint8    `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
+	SIPVideoPT                 uint8    `json:"-"` // Video payload type negotiated with SIP peer (e.g., 96, 99, 100, 108)
+	SIPVideoCodec              string   `json:"-"` // Canonical SIP/WebRTC video codec ("H264", "VP8", "VP9"); empty defaults to H264
+	sipOfferedVideoCodecs      []string `json:"-"` // Ordered supported video codecs from an inbound SIP INVITE
+	SIPVideoPacketizationMode  uint8    `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1, H.264 only)
+	webrtcMode0FallbackToMode1 bool     `json:"-"` // True when SIP is mode=0 but WebRTC offer only has mode=1 (forward FU-A directly to avoid >MTU UDP drops)
+	AudioCodec                 string   `json:"-"` // Negotiated WebRTC audio codec (e.g., Opus, PCMU)
+	VideoCodec                 string   `json:"-"` // Negotiated WebRTC video codec (e.g., H264)
 	// Incoming call state
 	IncomingSIPTx   interface{} `json:"-"` // Store SIP ServerTransaction for delayed response
 	IncomingSIPReq  interface{} `json:"-"` // Store original SIP INVITE Request for 200 OK
@@ -437,6 +442,11 @@ type Session struct {
 	// Incoming call claim (first-accept-wins)
 	IncomingClaimed   bool   `json:"-"` // True if this incoming call has been claimed
 	IncomingClaimedBy string `json:"-"` // WS client ID that claimed this call
+	// REFER state is local to this dialog and protected by mu.
+	referSequence  uint64
+	referPending   bool
+	referTarget    string
+	referCompleted bool
 	// Terminal signaling action guard for accept/reject/cancel/timeout/bye races.
 	TerminalAction              string                     `json:"-"`
 	TerminalActionAt            time.Time                  `json:"-"`
@@ -573,7 +583,7 @@ func (s *Session) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	audioCodec, videoCodec := resolveMediaCodecs(s.AudioCodec, s.SIPOpusPT, s.VideoCodec, s.SIPVideoPT)
+	audioCodec, videoCodec := resolveMediaCodecs(s.AudioCodec, s.SIPOpusPT, s.VideoCodec, s.SIPVideoCodec, s.SIPVideoPT)
 
 	return Snapshot{
 		ID:                        s.ID,
@@ -937,6 +947,7 @@ func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.Pe
 	candidateLog := newLocalCandidateLog(id, "initial")
 	peerConnection.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		candidateLog.Observe(candidate)
+		s.forwardInitialICE(peerConnection, candidate)
 		if candidate == nil {
 			if debugTURN {
 				fmt.Printf("[%s] 🧊 ICE Candidate gathering complete\n", id)
@@ -1633,6 +1644,15 @@ func (s *Session) PrimeWebRTCVideoForSIPOffer(ctx context.Context, timeout time.
 	if s.HasCachedSPSPPS() {
 		fmt.Printf("[%s] 📈 video_prime_spspps_ready source=cache phase=immediate\n", s.ID)
 		return true
+	}
+	// fastDialV1 senders publish camera frames only after the SIP leg
+	// becomes active. Waiting here cannot produce an earlier SPS/PPS.
+	s.mu.RLock()
+	deferredVideo := s.fastDialCommitted
+	s.mu.RUnlock()
+	if deferredVideo {
+		fmt.Printf("[%s] 📈 video_prime_skip reason=fast-dial-deferred-video\n", s.ID)
+		return false
 	}
 	if timeout <= 0 {
 		fmt.Printf("[%s] 📈 video_prime_skip reason=timeout-disabled\n", s.ID)

@@ -85,6 +85,7 @@ func (t *auxDownlinkLocalTrack) SetPreferredCodec(codec webrtc.RTPCodecParameter
 	t.mu.Lock()
 	c := codec
 	t.preferredCodec = &c
+	t.codec = c.RTPCodecCapability
 	for i := range t.bindings {
 		t.bindings[i].payloadType = c.PayloadType
 	}

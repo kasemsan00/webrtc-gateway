@@ -26,7 +26,7 @@ func (s *Session) GetSIPVideoPayloadType() uint8 {
 // for callers that use GetSIPVideoPayloadType.
 func (s *Session) sipVideoPayloadTypeLocked() uint8 {
 	if s.SIPVideoPT == 0 {
-		return defaultSIPVideoPayloadType
+		return DefaultSIPVideoPayloadType(s.sipVideoCodecLocked())
 	}
 	return s.SIPVideoPT
 }

@@ -85,7 +85,12 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 	}
 
 	s.notifyWSClientChanged("updated", client)
+	token, caps := s.issueDesktopKey(client, msg.DesktopResume)
+	s.mu.Lock()
+	client.fastDialV1 = msg.FastDialV1
+	s.mu.Unlock()
 	s.sendWSMessage(client, WSMessage{
+		ResumeToken: token, Capabilities: caps, FastDialV1: msg.FastDialV1,
 		Type:          "trunk_resolved",
 		TrunkID:       trunk.ID,
 		TrunkPublicID: trunk.PublicID,
@@ -210,9 +215,9 @@ func (s *Server) cleanupAgentPresence(client *WSClient) {
 	// presence; the last agent is handled below after call cleanup.
 	trunkID, remaining, wasBound := s.unbindAgentClient(client, true)
 
-	// Hang up every call owned by the disconnecting connection.
+	// A detached desktop lease owns its call until resume or expiry.
 	for _, sessionID := range sessionIDs {
-		if s.sessionMgr != nil {
+		if s.sessionMgr != nil && !s.desktopProtected(sessionID, client) {
 			if sess, ok := s.sessionMgr.GetSession(sessionID); ok && sess != nil {
 				s.forceEndSession(sess, "agent_disconnect")
 			}
@@ -245,6 +250,9 @@ func (s *Server) cleanupUnusedAgentTrunk(trunkID int64, reason string) {
 
 	// Snapshot before network I/O. Sessions created by a replacement agent
 	// after this point must never be swept into cleanup from the old socket.
+	if s.desktopWaiting(trunkID) {
+		return
+	}
 	sessionIDs := s.sessionIDsForTrunk(trunkID)
 	if remaining := s.agentTrunkRefCount(trunkID); remaining > 0 {
 		log.Printf("Agent stale cleanup skipped after session snapshot: trunkID=%d reason=%s remaining=%d", trunkID, reason, remaining)

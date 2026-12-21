@@ -109,10 +109,12 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 	videoPacketizationMode := sess.GetSIPVideoPacketizationMode()
 	effectiveVideoMode, err := session.PreferWebRTCH264PacketizationModeForSession(sess, sess.PeerConnection, msg.SDP, videoPacketizationMode)
 	if err != nil {
-		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to select H264 packetization mode: %v", err))
+		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to select WebRTC video codec: %v", err))
 		return
 	}
-	if effectiveVideoMode != videoPacketizationMode {
+	if sess.IsNonH264Video() {
+		fmt.Printf("[%s] 🎬 WebRTC video answer selected codec=%s\n", sess.ID, sess.GetSIPVideoCodec())
+	} else if effectiveVideoMode != videoPacketizationMode {
 		fmt.Printf("[%s] 🎬 WebRTC H264 answer fell back from mode=%d to packetization-mode=%d (forwarding FU-A directly)\n", sess.ID, videoPacketizationMode, effectiveVideoMode)
 	} else {
 		fmt.Printf("[%s] 🎬 WebRTC H264 answer restricted to packetization-mode=%d (SIP leg)\n", sess.ID, effectiveVideoMode)
@@ -125,6 +127,12 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	fast := s.fastOffer(client, msg)
+	var candidates <-chan webrtc.ICECandidateInit
+	if fast {
+		candidates = sess.PrepareFastDial(msg.Destination)
+	}
+
 	// Set local description
 	if err := sess.PeerConnection.SetLocalDescription(answer); err != nil {
 		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to set local description: %v", err))
@@ -132,18 +140,28 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 	}
 
 	// Wait for ICE gathering with deployment-aware early return and bounded timeout.
-	gatherTimeout := s.effectiveOfferICEGatherTimeout()
-	if !session.WaitForOfferICEGatheringComplete(ctx, sess.PeerConnection, s.effectiveOfferICEHasNAT1To1(), s.effectiveOfferICEHasTURN(), gatherTimeout) {
-		log.Printf("[%s] ⏱️ [WS Offer] ICE gathering wait reached %s; sending answer with candidates gathered so far", sess.ID, gatherTimeout)
+	if !fast {
+		gatherTimeout := s.effectiveOfferICEGatherTimeout()
+		if !session.WaitForOfferICEGatheringComplete(ctx, sess.PeerConnection, s.effectiveOfferICEHasNAT1To1(), s.effectiveOfferICEHasTURN(), gatherTimeout) {
+			log.Printf("[%s] ⏱️ [WS Offer] ICE gathering wait reached %s; sending answer with candidates gathered so far", sess.ID, gatherTimeout)
+		}
 	}
-
+	// Use the pre-gather SDP when trickling, to avoid duplicating candidates.
+	answerSDP := answer.SDP
+	if !fast {
+		answerSDP = sess.PeerConnection.LocalDescription().SDP
+	}
 	// Send answer with video configuration
 	response := WSMessage{
-		Type:      "answer",
-		SessionID: sess.ID,
-		SDP:       sess.PeerConnection.LocalDescription().SDP,
+		Type:       "answer",
+		SessionID:  sess.ID,
+		SDP:        answerSDP,
+		FastDialV1: fast,
 	}
 	s.sendWSMessage(client, response)
+	if fast {
+		go s.sendInitialICE(client, sess, candidates)
+	}
 
 	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
@@ -321,6 +339,10 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	if !sess.ConfirmDial(msg.Destination) {
+		s.sendWSError(client, msg.SessionID, "Unexpected or duplicate dial confirmation")
+		return
+	}
 	ctx := context.Background()
 
 	// Determine SIP auth mode: public vs trunk
@@ -747,7 +769,9 @@ func (s *Server) handleWSHangup(client *WSClient, msg WSMessage) {
 // call. Agent hangup only BYEs the inbound dialog; Asterisk may not forward
 // that onto the public VRI session, so VRI would otherwise stay in-call.
 func (s *Server) hangupBridgedPeerSession(origin *session.Session, reason string) {
-	if origin == nil || s.sessionMgr == nil {
+	// A completed REFER leaves the original caller connected to a new
+	// destination. Its caller ID can still match the old queue bridge.
+	if origin == nil || s.sessionMgr == nil || origin.Transferred() {
 		return
 	}
 	dir, _, _, _ := origin.GetCallInfo()
@@ -757,7 +781,7 @@ func (s *Server) hangupBridgedPeerSession(origin *session.Session, reason string
 	} else {
 		peer = s.findBridgedAgentSession(origin)
 	}
-	if peer == nil || peer.ID == origin.ID || peer.GetState() == session.StateEnded {
+	if peer == nil || peer.ID == origin.ID || peer.Transferred() || peer.GetState() == session.StateEnded {
 		return
 	}
 	if !peer.TryBeginTerminalAction("bye") {

@@ -37,7 +37,8 @@ type AuxVideo struct {
 	remoteRTP  *net.UDPAddr
 	remoteRTCP *net.UDPAddr
 	rtcpMux    bool
-	// SIP payload type and RFC 6184 packetization mode of the auxiliary m-line.
+	// SIP codec, payload type, and RFC 6184 packetization mode of the auxiliary m-line.
+	codec             string
 	payloadType       uint8
 	packetizationMode uint8
 	sipDirection      string
@@ -122,7 +123,8 @@ func (s *Session) OpenAuxVideo(rtpConn, rtcpConn *net.UDPConn, rtpPort, rtcpPort
 		rtcpConn:          rtcpConn,
 		rtpPort:           rtpPort,
 		rtcpPort:          rtcpPort,
-		payloadType:       auxDefaultPayloadType,
+		codec:             s.GetSIPVideoCodec(),
+		payloadType:       DefaultSIPVideoPayloadType(s.GetSIPVideoCodec()),
 		packetizationMode: 1,
 	}
 	aux.uplink.waitIDR = true

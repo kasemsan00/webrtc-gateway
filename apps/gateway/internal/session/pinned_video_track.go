@@ -76,6 +76,7 @@ func (t *PinnedVideoTrack) SetPreferredCodec(codec webrtc.RTPCodecParameters) {
 	t.mu.Lock()
 	c := codec
 	t.preferredCodec = &c
+	t.codec = c.RTPCodecCapability
 	var changedOld webrtc.PayloadType
 	changed := false
 	for i := range t.bindings {

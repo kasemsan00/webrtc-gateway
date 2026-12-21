@@ -1,4 +1,4 @@
-$branch = $env:BRANCH ?? "multi-stream"
+$branch = $env:BRANCH ?? "latest"
 $registry = $env:REGISTRY ?? "registry.kasemsan.com"
 # $platforms = $env:PLATFORMS ?? "linux/amd64,linux/arm64"
 $platforms = $env:PLATFORMS ?? "linux/amd64"

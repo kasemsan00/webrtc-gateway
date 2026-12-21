@@ -831,7 +831,8 @@ func TestHandleWSAcceptKicksBridgedCallerUplinkKeyframe(t *testing.T) {
 	}
 }
 
-func TestHandleWSHangup_AgentAlsoEndsBridgedPublicSession(t *testing.T) {
+func newQueueHangupFixture(t *testing.T) (*Server, *session.Manager, *incomingTestSIPCallMaker, *WSClient, *WSClient, *session.Session, *session.Session) {
+	t.Helper()
 	mgr := newTestSessionManager()
 	publicSess, err := mgr.CreateSession(config.TURNConfig{})
 	if err != nil {
@@ -862,6 +863,45 @@ func TestHandleWSHangup_AgentAlsoEndsBridgedPublicSession(t *testing.T) {
 	srv.wsConnections[agentClient] = struct{}{}
 	srv.mu.Unlock()
 
+	return srv, mgr, sipMaker, agentClient, publicClient, agentSess, publicSess
+}
+
+func TestHandleWSHangup_TransferredQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested bool
+		code      int
+		preserve  bool
+	}{
+		{"accepted", true, 0, false}, {"trying", true, 180, false}, {"failed", true, 486, false}, {"unsolicited", false, 200, false}, {"success", true, 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, mgr, maker, agent, public, origin, peer := newQueueHangupFixture(t)
+			if tc.requested {
+				origin.BeginRefer("")
+			}
+			if tc.code != 0 {
+				srv.NotifyTransferProgress(origin.ID, tc.code, "", tc.code >= 200)
+			}
+			srv.handleWSHangup(agent, WSMessage{Type: "hangup", SessionID: origin.ID})
+			if _, ok := mgr.GetSession(origin.ID); ok {
+				t.Fatal("origin still bound")
+			}
+			if _, ok := mgr.GetSession(peer.ID); ok != tc.preserve {
+				t.Fatalf("peer live=%v", ok)
+			}
+			if tc.preserve && (maker.hangupCount != 1 || peer.GetState() != session.StateActive || len(public.send) > 0) {
+				t.Fatal("transferred caller was interrupted")
+			}
+			if !tc.preserve && maker.hangupCount != 2 {
+				t.Fatal("ordinary bridge was not cleaned up")
+			}
+		})
+	}
+}
+
+func TestHandleWSHangup_AgentAlsoEndsBridgedPublicSession(t *testing.T) {
+	srv, mgr, sipMaker, agentClient, publicClient, agentSess, publicSess := newQueueHangupFixture(t)
 	srv.handleWSHangup(agentClient, WSMessage{Type: "hangup", SessionID: agentSess.ID})
 
 	if sipMaker.hangupCount != 2 {

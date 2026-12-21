@@ -203,10 +203,11 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 	// - Android can send very small SPS/PPS early (often inside STAP-A) that indicate a different level
 	//   than our previous hardcoded profile-level-id. Mismatch can lead to black screen.
 	includeVideo := sess.SIPOfferIncludeVideo()
+	videoCodec := sess.GetSIPVideoCodec()
 	defaultProfileLevelID := "42E028"
 	videoProfileLevelID := defaultProfileLevelID
 	videoFmtp := fmt.Sprintf("a=fmtp:%d profile-level-id=%s;packetization-mode=1", videoPT, videoProfileLevelID)
-	if includeVideo {
+	if includeVideo && videoCodec == session.VideoCodecH264 {
 		if sps, pps, ok := sess.GetCachedSPSPPS(); ok {
 			// Derive profile-level-id from SPS if possible.
 			// SPS layout: [NAL header][profile_idc][constraints][level_idc]...
@@ -260,12 +261,28 @@ a=sendrecv
 		opusPT, opusPT, opusPT)
 
 	if includeVideo {
-		sdp += fmt.Sprintf(`m=video %d %s %d
+		switch videoCodec {
+		case session.VideoCodecVP8:
+			sdp += fmt.Sprintf(`m=video %d %s %d
+a=rtpmap:%d VP8/90000
+a=rtcp-mux
+%sa=sendrecv
+`, videoPort, videoProfile, videoPT, videoPT, rtcpFbLines)
+		case session.VideoCodecVP9:
+			sdp += fmt.Sprintf(`m=video %d %s %d
+a=rtpmap:%d VP9/90000
+a=fmtp:%d profile-id=0
+a=rtcp-mux
+%sa=sendrecv
+`, videoPort, videoProfile, videoPT, videoPT, videoPT, rtcpFbLines)
+		default:
+			sdp += fmt.Sprintf(`m=video %d %s %d
 a=rtpmap:%d H264/90000
 %s
 a=rtcp-mux
 %sa=sendrecv
 `, videoPort, videoProfile, videoPT, videoPT, videoFmtp, rtcpFbLines)
+		}
 	}
 
 	profileNote := "AVP"
@@ -299,7 +316,12 @@ func (s *Server) createSDPAnswerForInvite(rtpPort int, sess *session.Session, in
 	videoRtcpMux := false
 	videoPacketizationMode := sipVideoPacketizationMode(inviteSDP) == 1
 	sess.SetSIPOfferIncludeVideo(session.AnalyzeOfferVideo(string(inviteSDP)).HasVideoMLine)
-	if videoPT, ok := parseH264PayloadType(inviteSDP); ok {
+	preferredVideoCodec := ""
+	if sess.HasExplicitSIPVideoCodec() {
+		preferredVideoCodec = sess.GetSIPVideoCodec()
+	}
+	if codec, videoPT, ok := parseSIPVideoCodecAndPT(inviteSDP, preferredVideoCodec); ok {
+		sess.SetSIPVideoCodec(codec)
 		sess.SetSIPVideoPayloadType(videoPT)
 	} else {
 		sess.SetSIPVideoPayloadType(0)
@@ -643,14 +665,15 @@ func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.S
 
 		// Check if video was rejected (port=0)
 		if videoPort == 0 {
-			fmt.Printf("[%s] ❌ CRITICAL: Asterisk rejected video (port=0) - Video stream will not work!\n", sess.ID)
+			codecHint := strings.ToLower(sess.GetSIPVideoCodec())
+			fmt.Printf("[%s] ❌ CRITICAL: Asterisk rejected video (port=0, codec=%s) - Video stream will not work!\n", sess.ID, sess.GetSIPVideoCodec())
 			if s.config.VideoUseAVPF {
 				fmt.Printf("[%s] ⚠️ AVPF was offered but Asterisk rejected video\n", sess.ID)
 				fmt.Printf("[%s] 📋 Full SDP Answer from Asterisk (for debugging):\n%s\n", sess.ID, fullSDP)
 				fmt.Printf("[%s] 💡 TROUBLESHOOTING: Check Asterisk configuration:\n", sess.ID)
 				fmt.Printf("[%s]    - For res_pjsip: Set 'use_avpf=yes' in endpoint config\n", sess.ID)
 				fmt.Printf("[%s]    - For chan_sip: Set 'videosupport=yes' in peer config\n", sess.ID)
-				fmt.Printf("[%s]    - Ensure H.264 codec is enabled: 'allow=h264' or 'allow=!all,allow=h264'\n", sess.ID)
+				fmt.Printf("[%s]    - Ensure %s codec is enabled: 'allow=%s' or 'allow=!all,allow=%s'\n", sess.ID, sess.GetSIPVideoCodec(), codecHint, codecHint)
 				fmt.Printf("[%s]    - Verify Asterisk version supports AVPF (Asterisk 13+ recommended)\n", sess.ID)
 				fmt.Printf("[%s]    - Check Asterisk logs: 'asterisk -rvvv' or 'core show settings'\n", sess.ID)
 			} else {
@@ -658,7 +681,7 @@ func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.S
 				fmt.Printf("[%s] 💡 TROUBLESHOOTING: Check Asterisk configuration:\n", sess.ID)
 				fmt.Printf("[%s]    - For res_pjsip: Set 'videosupport=yes' in endpoint config\n", sess.ID)
 				fmt.Printf("[%s]    - For chan_sip: Set 'videosupport=yes' in peer config\n", sess.ID)
-				fmt.Printf("[%s]    - Ensure H.264 codec is enabled: 'allow=h264' or 'allow=!all,allow=h264'\n", sess.ID)
+				fmt.Printf("[%s]    - Ensure %s codec is enabled: 'allow=%s' or 'allow=!all,allow=%s'\n", sess.ID, sess.GetSIPVideoCodec(), codecHint, codecHint)
 			}
 		}
 
@@ -711,6 +734,149 @@ func parseOpusPayloadType(sdpBody []byte) uint8 {
 		}
 	}
 	return 0 // Not found
+}
+
+type sipOfferedVideoCodec struct {
+	codec string
+	pt    uint8
+}
+
+// parseSIPVideoCodecs returns the supported video codecs (H264, VP8, VP9) in
+// the primary m=video section in SDP payload order. For VP9, profile-id=0 (or
+// omitted profile-id) is preferred over non-zero profiles.
+func parseSIPVideoCodecs(sdpBody []byte) []sipOfferedVideoCodec {
+	var tracker primarySDPSectionTracker
+	var payloadOrder []uint8
+	rtpmap := make(map[uint8]string)
+	fmtp := make(map[uint8]string)
+
+	for _, rawLine := range strings.Split(string(sdpBody), "\n") {
+		line := strings.TrimSpace(rawLine)
+		currentMedia, isMLine := tracker.observe(line)
+		if isMLine {
+			if currentMedia == "video" {
+				fields := strings.Fields(line)
+				for _, f := range fields[3:] {
+					if pt, err := strconv.ParseUint(f, 10, 8); err == nil {
+						payloadOrder = append(payloadOrder, uint8(pt))
+					}
+				}
+			}
+			continue
+		}
+		if currentMedia != "video" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		switch {
+		case strings.HasPrefix(lower, "a=rtpmap:"):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				ptText := strings.TrimPrefix(strings.ToLower(fields[0]), "a=rtpmap:")
+				if pt, err := strconv.ParseUint(ptText, 10, 8); err == nil {
+					rtpmap[uint8(pt)] = fields[1]
+				}
+			}
+		case strings.HasPrefix(lower, "a=fmtp:"):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				ptText := strings.TrimPrefix(strings.ToLower(fields[0]), "a=fmtp:")
+				if pt, err := strconv.ParseUint(ptText, 10, 8); err == nil {
+					fmtp[uint8(pt)] = strings.Join(fields[1:], " ")
+				}
+			}
+		}
+	}
+
+	if len(payloadOrder) == 0 {
+		for pt := range rtpmap {
+			payloadOrder = append(payloadOrder, pt)
+		}
+	}
+
+	// Find preferred VP9 PT (profile-id=0 or omitted).
+	var preferredVP9PT uint8
+	for _, pt := range payloadOrder {
+		if !strings.EqualFold(rtpmap[pt], "VP9/90000") {
+			continue
+		}
+		if sipVP9ProfileID(fmtp[pt]) == "0" {
+			preferredVP9PT = pt
+			break
+		}
+		if preferredVP9PT == 0 {
+			preferredVP9PT = pt
+		}
+	}
+
+	seen := make(map[string]bool, 3)
+	var out []sipOfferedVideoCodec
+	for _, pt := range payloadOrder {
+		enc := rtpmap[pt]
+		var codec string
+		switch {
+		case strings.EqualFold(enc, "H264/90000"):
+			codec = session.VideoCodecH264
+		case strings.EqualFold(enc, "VP8/90000"):
+			codec = session.VideoCodecVP8
+		case strings.EqualFold(enc, "VP9/90000"):
+			codec = session.VideoCodecVP9
+			if preferredVP9PT != 0 {
+				pt = preferredVP9PT
+			}
+		}
+		if codec != "" && !seen[codec] {
+			seen[codec] = true
+			out = append(out, sipOfferedVideoCodec{codec: codec, pt: pt})
+		}
+	}
+	return out
+}
+
+func sipVP9ProfileID(fmtpLine string) string {
+	for _, parameter := range strings.Split(fmtpLine, ";") {
+		parts := strings.SplitN(strings.TrimSpace(parameter), "=", 2)
+		if len(parts) == 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "profile-id") {
+			return strings.TrimSpace(parts[1])
+		}
+	}
+	return "0"
+}
+
+func parseSIPVideoCodecNames(sdpBody []byte) []string {
+	codecs := parseSIPVideoCodecs(sdpBody)
+	if len(codecs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(codecs))
+	for _, c := range codecs {
+		names = append(names, c.codec)
+	}
+	return names
+}
+
+// parseSIPVideoCodecAndPT extracts the negotiated video codec and payload type
+// from the primary m=video section. When preferredCodec is non-empty, that
+// codec is matched first; otherwise H.264 is preferred for backward
+// compatibility, falling back to the first offered VP8/VP9 codec.
+func parseSIPVideoCodecAndPT(sdpBody []byte, preferredCodec string) (string, uint8, bool) {
+	codecs := parseSIPVideoCodecs(sdpBody)
+	if len(codecs) == 0 {
+		return "", 0, false
+	}
+	if canonical := session.NormalizeVideoCodecName(preferredCodec); canonical != "" {
+		for _, c := range codecs {
+			if c.codec == canonical {
+				return c.codec, c.pt, true
+			}
+		}
+	}
+	for _, c := range codecs {
+		if c.codec == session.VideoCodecH264 {
+			return c.codec, c.pt, true
+		}
+	}
+	return codecs[0].codec, codecs[0].pt, true
 }
 
 // parseH264PayloadType returns the RTP payload type mapped to H.264 in the

@@ -65,10 +65,11 @@ Auth behavior:
 - Client MUST send `agent_register` with `sipDomain` (host or IP), `sipUsername`, `sipPassword`, optional `sipPort` before placing/receiving calls. Browser/KMP clients that support multiple simultaneous call legs also send `multiCall: true`.
 - Gateway upserts a deterministic agent trunk (`sipclient-agent-<username>@<domain>:<port>`) distinct from mobile trunks, SIP REGISTERs when the first agent WebSocket binds that trunk, and replies with `trunk_resolved`.
 - Multiple `/ws-agent` clients may share the same SIP identity (refcount). REGISTER stays while refcount ≥ 1.
-- When the last bound agent WebSocket disconnects: hang up any remaining call sessions for that trunk, then SIP UNREGISTER immediately (no grace period).
+- When the last bound agent WebSocket disconnects: hang up any remaining call sessions for that trunk, then SIP UNREGISTER immediately unless a desktop lease is pending.
 - No FCM/APNs push for agent offline incoming; zero bound clients → offline reject.
 - Allowed messages: `agent_register`, `offer`, `ice`, `call`, `hangup`, `accept`, `reject`, `dtmf`, `send_message`, `hold`, `unhold`, `ping`, `request_keyframe`, `request-keyframe`, `renegotiate_answer`, `client_state`, `stream_update`. Every session-scoped type must carry an explicit `sessionId` the connection owns (or, for `offer`/`accept`/`reject`, an incoming call presented to it); the connection's legacy active session is not used as a fallback.
-- Rejected on `/ws-agent`: `trunk_push_token`, `trunk_resolve`, `resume`, `translate`, `translate_stop`, `unregister`, `device_register`, `device_push_token`, and other non-allowlisted types.
+- Desktop recovery is opt-in. Send `desktopResume: true` in `agent_register`. On success `trunk_resolved` includes `capabilities.resume: true` and a private `resumeToken`. Keep the token only in memory. On loss of a single active/reconnecting trunk call, register on the same gateway instance and trunk within 30 seconds. Send `resume` with the old token, sessionId and fresh ICE restart SDP. Save the new registration token for the next interruption. A valid claim replaces a half-open socket and consumes the detached lease. Unclaimed calls expire. Never log tokens or redial on rejection. Legacy clients retain immediate disconnect cleanup.
+- Rejected on `/ws-agent`: `trunk_push_token`, `trunk_resolve`, `translate`, `translate_stop`, `unregister`, `device_register`, `device_push_token`, and other non-allowlisted types.
 
 #### `/ws-agent` multi-call negotiation
 
@@ -304,3 +305,14 @@ If you add/change a message type, update all of:
    and the `WSMessage` payload in `internal/api/server.go`
 2. TTRS VRI client handlers/types in `lib/gateway/`
 3. this document
+
+## Optional fastDialV1 on /ws-agent
+
+A client that supports remote trickle ICE and defers outgoing camera frames until the SIP leg is active may send `fastDialV1: true` on `agent_register`. Only use it when `trunk_resolved` echoes true on that connection. Recheck on reconnect. All fields are optional and false is omitted from gateway responses.
+
+1. For an initial outbound offer only, send `fastDialV1: true`, the intended `destination`, and the SDP. Omit `sessionId`. An offer alone never sends a SIP INVITE.
+2. The gateway stages that destination and returns an immediate `answer` with the new session ID and `fastDialV1: true`. Subsequent `ice` messages use that session ID and an RTCIceCandidateInit object. The gateway queues the answer before candidates. Incoming, resume, and legacy offers retain the usual SDP gathering behavior.
+3. Apply the answer and send the existing `call` message once with the same destination. The gateway validates ownership and the trunk as usual. A different destination or second confirmation is rejected. On cancellation or SDP failure send `hangup` for the allocated session and never redial automatically.
+4. For a confirmed fast dial the SIP offer still includes video when negotiated. The gateway skips the pre-INVITE wait for camera SPS/PPS because this client publishes only once active. Existing in-band keyframe recovery and SIP 200 OK recovery remain enabled.
+
+When either side omits the flag use the existing offer, answer and call flow. The Rust desktop also takes that path when ICE prewarming is disabled.
