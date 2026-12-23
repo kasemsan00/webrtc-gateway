@@ -503,7 +503,7 @@ func isLikelyRTPPacket(data []byte) bool {
 	if (data[0]>>6)&0x03 != 2 {
 		return false
 	}
-	return !isRTCPPacketCheck(data)
+	return data[1] < 192 || data[1] > 223
 }
 
 // handleVideoRTPPacketsForSession reads video RTP packets and writes them to a session's video track
@@ -571,6 +571,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	var auNormalizer *session.H264AccessUnitNormalizer
 	if sess.VideoAUNormalizeEnabled {
 		auNormalizer = session.NewH264AccessUnitNormalizer(session.H264AccessUnitNormalizerConfig{
+			MobileRecovery:           sess.MobileScreenRecovery.Load,
 			ReuseSameSourceTimestamp: sess.VideoSameTSReuse,
 		}, func(au session.NormalizedH264AccessUnit) {
 			if !sess.HasVideoTrack() {
@@ -740,7 +741,10 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		packetCount++
 
 		// Check if this is an RTCP packet
-		if n >= 8 && isRTCPPacketCheck(buffer[:n]) {
+		if n >= 2 && buffer[1] >= 192 && buffer[1] <= 223 {
+			if !sess.CheckVideoRTCP(buffer[:n]) {
+				continue
+			}
 			rtcpCount++
 			if rtcpCount <= 10 || rtcpCount%100 == 0 {
 				fmt.Printf("[%s] 📨 Video RTCP packet #%d received: %d bytes from %s\n", sess.ID, rtcpCount, n, remoteAddr.String())
@@ -754,22 +758,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			continue
 		}
 
-		// Skip non-RTP packets (Asterisk keep-alives, STUN, etc.)
-		// Minimum RTP header is 12 bytes
-		if n < 12 {
-			// Likely a keep-alive or STUN packet - ignore
-			if packetCount <= 10 || packetCount%1000 == 0 {
-				fmt.Printf("[%s] ⏭️ Skipping non-RTP packet #%d (%d bytes) - too small for RTP header\n", sess.ID, packetCount, n)
-			}
-			continue
-		}
-
-		// Check RTP version (must be 2)
-		version := (buffer[0] >> 6) & 0x03
-		if version != 2 {
-			if packetCount <= 10 || packetCount%1000 == 0 {
-				fmt.Printf("[%s] ⏭️ Skipping non-RTP packet #%d (%d bytes) - version=%d (expected 2)\n", sess.ID, packetCount, n, version)
-			}
+		if !sess.CheckVideoRTP(buffer[:n]) {
 			continue
 		}
 		if sess.SuppressEarlyVideo() {
@@ -824,8 +813,8 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 					haveLastVideoTS = false
 					if auNormalizer != nil {
 						auNormalizer.ResetForStreamSwitch(currentGeneration, "ssrc")
-						if !sess.IsSwitchVideoGateActive() {
-							sess.StartSwitchVideoGate(currentGeneration, time.Now(), "ssrc")
+						if !sess.IsSwitchVideoGateActive() && sess.StartSwitchVideoGate(currentGeneration, time.Now(), "ssrc") && s.sessionMgr != nil {
+							sess.RequestK2CameraRefresh(s.sessionMgr.ListSessions)
 						}
 					}
 					sess.TryKickUplinkKeyframeForSwitch("implicit-switch", time.Now())
@@ -1600,7 +1589,7 @@ func (s *Server) handleVideoRTCPPacketsForSession(conn *net.UDPConn, sess *sessi
 			continue
 		}
 
-		if n < 8 || !isRTCPPacketCheck(buffer[:n]) {
+		if !sess.CheckVideoRTCP(buffer[:n]) {
 			continue
 		}
 

@@ -2,6 +2,29 @@
 
 From `internal/config/config.go` (plus the keys read directly elsewhere, listed below).
 
+### K2 media profiles and fallback (G37–G44)
+
+The SIP server policy is keyed by domain, port and transport. Select the server in the admin UI. Match the RTP profile to the **PBX peer facing Kamailio**. The other call leg may use a different profile. A SIP driver name does not determine the profile.
+
+| Setting | REGISTER and initial INVITE | Media decision |
+| --- | --- | --- |
+| Standard SIP | No K2 headers | Existing SIP routing |
+| Direct Asterisk | No K2 headers | Explicit direct PBX configuration |
+| K2 inherit / relay / auto | Route, policy version and effective profile | Kamailio enforces its own local policy and SDP checks |
+
+For K2, `X-K2-RTP-Profile` is `AVP`, `AVPF` or `mixed`. It follows the same normalization and overrides as SDP generation, including `SIP_FORCE_AVP`. The effective INVITE profile is pinned on the session. Mixed profiles require relay. An older K2 peer with route and version headers and no profile may still use the original, validated AVPF path. An AVP site requires an explicit matching profile. A request from an ordinary SIP client cannot opt in using a header alone.
+
+The Kamailio package `k2-direct-g44` keeps the original route, version and coarse reason headers. A validated `X-K2-Route-Detail` refines `Reason` in the existing call profile. There is no database or WebSocket schema change. The live table and session history show policy, actual route and reason. Hover over the route for the negotiated audio and video profiles. When an old server does not report a path, the UI keeps it unknown.
+
+- `profile_mismatch`, `profile_missing` and `profile_changed` indicate disagreement with the PBX, missing information or a registration out of date. Check the server policy and wait for the corresponding REGISTER before retrying.
+- `media_ip_mismatch`, `media_port_out_of_range`, `rtcp_mux_missing`, `codec_incompatible`, `unsupported_media` and `rewrite_failed` retain the RTPengine path at initial selection.
+- `loopback_rewritten` identifies a trusted direct PBX leg where Kamailio replaced a loopback media address with the configured media IP. It preserves the offered ports.
+- The route is chosen for the initial INVITE. Screen re-INVITEs keep the original leg profile. A failed direct call is not automatically redialed.
+
+Video readers on reported K2 and explicitly configured direct PBX legs filter repeated original RTP identities before assigning SIP sequence numbers. The bounded history is per reader, leaves missing or reordered originals available and stores no frame data. Standard SIP, unreported calls, rejected video and audio retain the previous behavior. This prevents browser RTX probes from appearing as a new camera source when an auxiliary stream is negotiated.
+
+When the camera SSRC changes while the client receives a screen, the gateway requests a new camera keyframe from the other browser. This requires an active IDR gate, two active eligible legs, an unambiguous local peer and matching screen directions. It skips SFU streams and retains the normal WebRTC PLI throttle. Kamailio also keeps the relay when the PBX routes explicitly request Opus/PCMU translation via `qvideo` or `qagent`. See the [dev-text test report](g37-g44-dev-text.md) for the observed routes and limitations.
+
 ### Variables read outside `config.go` (not shown in `GET /api/config`)
 
 - `SIP_VIDEO_REORDER_TIMEOUT_MS` — read in a package-level initializer in `internal/session/reorder_buffer.go` **before** `main()` calls `godotenv.Load()`. It **must** be exported in the OS process environment; setting it in `.env` has no effect.
@@ -93,7 +116,7 @@ When `FRONTEND_PASSWORD` is set and `AUTH_ENABLE=false`, protected `/api/*` rout
 - `SIP_AUDIO_INBOUND_GAIN` (default `1.0`; linear multiplier, clamped to max)
 - `SIP_AUDIO_INBOUND_GAIN_MAX` (default `3.0`)
 - `SIP_VIDEO_USE_AVPF` (default `true`)
-- `SIP_VIDEO_FEEDBACK_TRANSPORT` (default `dual`; `auto|rtp|rtcp|dual`). `dual` always sends PLI/FIR/NACK to both the SIP video RTP port and RTCP (RTP first), which Asterisk `chan_sip` needs. `auto` now keeps the RTP target for the whole call instead of dropping it after the 4s fallback window. AVPF offers advertise `ccm fir`, `nack`, and `nack pli`; chan_sip peers that answer `RTP/AVP` ignore the extra `a=rtcp-fb` lines.
+- `SIP_VIDEO_FEEDBACK_TRANSPORT` (default `dual`, options `auto|rtp|rtcp|dual`). Normally `dual` sends feedback to the RTP and RTCP targets. For a confirmed K2 Direct RTP session with RTP/AVP video and primary `a=rtcp-mux`, `auto` and `dual` use the negotiated RTP port only. Explicit `rtp` and `rtcp` selections remain in effect. AVPF offers advertise `ccm fir`, `nack` and `nack pli`.
 - `SIP_VIDEO_AU_NORMALIZE_ENABLE` (default `true`; validates complete timestamp-grouped H.264 access units, rewrites outbound RTP continuity, injects fresh SPS/PPS before IDR when absent, and keeps a real `@switch` gated until a decoder-safe IDR is written; set `false` only as a bounded rollback to the legacy raw reordered/packet-level transition path)
 - `SIP_SWITCH_VIDEO_GATE_MIN_IDR_PACKETS` (default `1`; clamped `1..64`; smallest complete post-switch IDR the gate will release before the 2s stall timeout. Completeness is SPS/PPS + IDR with a closed FU-A/marker. Raise toward `24` only if a specific encoder's tiny flush IDRs still poison the decoder.)
 - `SIP_SWITCH_VIDEO_GATE_FAIL_OPEN_MS` (default `3000`; release a stalled gate when RTP is still healthy and the SSRC and source match the stream the gate already opened)

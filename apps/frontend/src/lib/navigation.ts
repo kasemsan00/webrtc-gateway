@@ -32,6 +32,7 @@ export type NavPath =
   | '/session-directory'
   | '/public-accounts'
   | '/settings'
+  | '/sip-servers'
 
 export interface NavItem {
   to: NavPath
@@ -146,8 +147,15 @@ export const NAV_GROUPS: Array<NavGroup> = [
   },
   {
     label: 'Config',
-    hint: 'Read-only',
+    hint: 'Gateway',
     items: [
+      {
+        to: '/sip-servers',
+        label: 'SIP Servers',
+        icon: RiServerLine,
+        description:
+          'Set the RTP profile for new SIP trunk calls by server, port and transport.',
+      },
       {
         to: '/settings',
         label: 'Configuration',

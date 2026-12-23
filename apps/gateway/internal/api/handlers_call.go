@@ -380,6 +380,11 @@ func sessionScreenShareSummary(sess *session.Session) (active bool, direction st
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	sessions := s.sessionMgr.ListSessions()
 
+	ids := make([]string, len(sessions))
+	for i, sess := range sessions {
+		ids[i] = sess.ID
+	}
+	profiles := s.sessionProfiles(r, ids)
 	response := make([]SessionResponse, len(sessions))
 	for i, sess := range sessions {
 		direction, from, to, sipCallID := sess.GetCallInfo()
@@ -396,6 +401,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 
 		response[i] = SessionResponse{
+			Media:                profiles[sess.ID],
 			ID:                   sess.ID,
 			State:                string(sess.GetState()),
 			Direction:            direction,

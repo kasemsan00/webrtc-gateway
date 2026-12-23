@@ -1,0 +1,16 @@
+test,service,seconds,cpu,MiB,udpMbps
+direct-obs,Gateway stack,60,10.117,111.176,6.163
+direct-obs,Asterisk,60,3.068,67.881,3.021
+direct-obs,RTPengine,60,0.028,19.8,0.0
+direct-preset,Gateway stack,62,9.939,113.276,6.899
+direct-preset,Asterisk,62,3.039,67.904,3.39
+direct-preset,RTPengine,62,0.026,19.8,0.0
+direct-share,Gateway stack,43,14.247,121.885,6.159
+direct-share,Asterisk,43,4.993,66.933,2.95
+direct-share,RTPengine,43,0.023,19.8,0.0
+relay-preset,Gateway stack,62,10.302,114.207,6.652
+relay-preset,Asterisk,62,2.905,67.755,3.24
+relay-preset,RTPengine,62,3.023,20.031,6.48
+relay-share,Gateway stack,43,14.367,121.854,6.115
+relay-share,Asterisk,43,5.473,68.085,2.927
+relay-share,RTPengine,43,2.855,20.059,2.927

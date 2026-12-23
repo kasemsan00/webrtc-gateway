@@ -15,7 +15,7 @@ func (s *Server) fastOffer(c *WSClient, msg WSMessage) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return c.agentOnly && c.trunkResolved && c.resolvedTrunkID > 0 && c.fastDialV1
+	return (c.agentOnly || c.agentDeviceOnly) && c.trunkResolved && c.resolvedTrunkID > 0 && c.fastDialV1
 }
 
 // The answer has already been enqueued. Never route late candidates to a

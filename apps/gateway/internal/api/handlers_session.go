@@ -13,20 +13,21 @@ import (
 
 // SessionHistoryResponse represents a call session entry for REST responses
 type SessionHistoryResponse struct {
-	SessionID   string `json:"sessionId"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
-	EndedAt     string `json:"endedAt,omitempty"`
-	Direction   string `json:"direction"`
-	FromURI     string `json:"fromUri"`
-	ToURI       string `json:"toUri"`
-	SIPCallID   string `json:"sipCallId"`
-	FinalState  string `json:"finalState"`
-	EndReason   string `json:"endReason"`
-	AuthMode    string `json:"authMode,omitempty"`
-	TrunkID     *int64 `json:"trunkId,omitempty"`
-	TrunkName   string `json:"trunkName,omitempty"`
-	SIPUsername string `json:"sipUsername,omitempty"`
+	Media       *sessionMedia `json:"media,omitempty"`
+	SessionID   string        `json:"sessionId"`
+	CreatedAt   string        `json:"createdAt"`
+	UpdatedAt   string        `json:"updatedAt"`
+	EndedAt     string        `json:"endedAt,omitempty"`
+	Direction   string        `json:"direction"`
+	FromURI     string        `json:"fromUri"`
+	ToURI       string        `json:"toUri"`
+	SIPCallID   string        `json:"sipCallId"`
+	FinalState  string        `json:"finalState"`
+	EndReason   string        `json:"endReason"`
+	AuthMode    string        `json:"authMode,omitempty"`
+	TrunkID     *int64        `json:"trunkId,omitempty"`
+	TrunkName   string        `json:"trunkName,omitempty"`
+	SIPUsername string        `json:"sipUsername,omitempty"`
 }
 
 // SessionHistoryListResponse represents a paginated list of call sessions
@@ -69,7 +70,19 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	route := r.URL.Query().Get("mediaRoute")
+	if route != "" && !s.routeAdmin(r) {
+		s.respondError(w, 403, "Admin access required")
+		return
+	}
+	switch route {
+	case "", "direct", "relay", "pbx", "unknown":
+	default:
+		s.respondError(w, 400, "Invalid media route")
+		return
+	}
 	params := logstore.SessionListParams{
+		MediaRoute:    route,
 		Page:          page,
 		PageSize:      pageSize,
 		SessionID:     sessionID,
@@ -87,9 +100,15 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	ids := make([]string, len(result.Items))
+	for i, sess := range result.Items {
+		ids[i] = sess.SessionID
+	}
+	profiles := s.sessionProfiles(r, ids)
 	items := make([]SessionHistoryResponse, 0, len(result.Items))
 	for _, sess := range result.Items {
 		items = append(items, SessionHistoryResponse{
+			Media:       profiles[sess.SessionID],
 			SessionID:   sess.SessionID,
 			CreatedAt:   sess.CreatedAt.Format(time.RFC3339),
 			UpdatedAt:   sess.UpdatedAt.Format(time.RFC3339),

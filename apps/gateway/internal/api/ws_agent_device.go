@@ -33,6 +33,8 @@ func (s *Server) handleWSDeviceRegister(client *WSClient, msg WSMessage) {
 	}
 
 	s.mu.Lock()
+	client.fastDialV1 = false
+	client.screenRecoveryV1 = false
 	client.multiCall = msg.MultiCall
 	client.multiVideo = msg.MultiVideo
 	client.sfuVideo = msg.SFUVideo && msg.MultiVideo
@@ -97,11 +99,17 @@ func (s *Server) handleWSDeviceRegister(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	s.mu.Lock()
+	client.fastDialV1 = msg.FastDialV1
+	client.screenRecoveryV1 = msg.ScreenRecoveryV1 && msg.MultiVideo
+	s.mu.Unlock()
 	s.notifyWSClientChanged("updated", client)
 	s.sendWSMessage(client, WSMessage{
-		Type:          "trunk_resolved",
-		TrunkID:       trunk.ID,
-		TrunkPublicID: trunk.PublicID,
+		Type:             "trunk_resolved",
+		ScreenRecoveryV1: msg.ScreenRecoveryV1 && msg.MultiVideo,
+		FastDialV1:       msg.FastDialV1,
+		TrunkID:          trunk.ID,
+		TrunkPublicID:    trunk.PublicID,
 	})
 	s.notifyPendingIncomingForClient(client, trunk.ID)
 	log.Printf("Agent-device register succeeded: clientID=%s trunkID=%d needRegister=%v", client.clientID, trunk.ID, needRegister)

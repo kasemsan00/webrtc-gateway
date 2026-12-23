@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"time"
+	"webrtc-sip-gateway/internal/policy"
 
 	"github.com/emiago/sipgo"
 	sipgoSip "github.com/emiago/sipgo/sip"
@@ -82,19 +83,20 @@ const DefaultOfferVideoPrimeTimeout = 300 * time.Millisecond
 
 // Server represents a SIP server
 type Server struct {
-	sipServer                  *sipgo.Server
-	sipClient                  *sipgo.Client
-	sipUserAgent               *sipgo.UserAgent
-	config                     config.SIPConfig
-	rtpConfig                  config.RTPConfig
-	turnConfig                 config.TURNConfig // For creating sessions for incoming calls
-	unicastAddress             string
-	publicAddress              string // Public IP address for NAT traversal
-	sipPort                    int
-	sessionMgr                 SessionManager // For finding sessions by Call-ID
-	sessionCreator             SessionCreator // For creating sessions for incoming calls
-	stateNotifier              StateNotifier  // For notifying WebSocket clients
-	midCallNotifier            MidCallRenegotiationNotifier
+	MediaPolicies   *policy.Cache
+	sipServer       *sipgo.Server
+	sipClient       *sipgo.Client
+	sipUserAgent    *sipgo.UserAgent
+	config          config.SIPConfig
+	rtpConfig       config.RTPConfig
+	turnConfig      config.TURNConfig // For creating sessions for incoming calls
+	unicastAddress  string
+	publicAddress   string // Public IP address for NAT traversal
+	sipPort         int
+	sessionMgr      SessionManager // For finding sessions by Call-ID
+	sessionCreator  SessionCreator // For creating sessions for incoming calls
+	stateNotifier   StateNotifier  // For notifying WebSocket clients
+	midCallNotifier MidCallRenegotiationNotifier
 	// Auxiliary (screen) video negotiation (aux_stream.go). inDialogInvite
 	// and glareBackoff are nil in production; tests set them to stand in for
 	// the SIP peer and to skip the RFC 3261 glare wait.
@@ -106,13 +108,13 @@ type Server struct {
 	screenConfirmTimeout time.Duration
 	// screenKeyframeFollowupDelay overrides the post-confirm PLI follow-up delay; zero means 500ms.
 	screenKeyframeFollowupDelay time.Duration
-	remoteMediaNotifier        RemoteMediaNotifier
-	switchRenegotiationStarter SwitchVideoRenegotiationStarter
-	incomingNotifier           IncomingCallNotifier // For notifying incoming calls
-	messageNotifier            MessageNotifier      // For notifying incoming SIP messages
-	dtmfNotifier               DTMFNotifier         // For notifying received DTMF
-	logStore                   logstore.LogStore
-	logFullSIP                 bool
+	remoteMediaNotifier         RemoteMediaNotifier
+	switchRenegotiationStarter  SwitchVideoRenegotiationStarter
+	incomingNotifier            IncomingCallNotifier // For notifying incoming calls
+	messageNotifier             MessageNotifier      // For notifying incoming SIP messages
+	dtmfNotifier                DTMFNotifier         // For notifying received DTMF
+	logStore                    logstore.LogStore
+	logFullSIP                  bool
 	// SIP Public & Trunk management
 	publicRegistry *PublicAccountRegistry
 	trunkManager   *TrunkManager

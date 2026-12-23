@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"webrtc-sip-gateway/internal/policy"
 
 	"webrtc-sip-gateway/internal/config"
 
@@ -157,14 +158,15 @@ const (
 
 // TrunkManager manages SIP trunk registrations with DB-based lease
 type TrunkManager struct {
-	db         trunkDB
-	cfg        *config.Config
-	userAgent  *sipgo.UserAgent
-	sipClient  *sipgo.Client
-	instanceID  string
-	publicIP    string
-	autoLocalIP bool
-	localPort   int
+	MediaPolicies *policy.Cache
+	db            trunkDB
+	cfg           *config.Config
+	userAgent     *sipgo.UserAgent
+	sipClient     *sipgo.Client
+	instanceID    string
+	publicIP      string
+	autoLocalIP   bool
+	localPort     int
 
 	mu                sync.RWMutex
 	singleInstance    bool
@@ -1622,6 +1624,8 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) (err error) {
 
 	// User-Agent
 	req.AppendHeader(sip.NewHeader("User-Agent", "WebRTC-SIP-Gateway-Trunk/1.0"))
+	rule := tm.MediaPolicies.View().Rule(policy.Endpoint(trunk.Domain, trunk.Port, trunk.Transport))
+	addRouting(req, rule, effectiveProfile(tm.cfg.SIP, rule.Profile))
 
 	tm.logTrunkInfoOrDebug(!previouslyAnnounced, "📞 [TrunkManager] Trunk %d REGISTER target=%s transport=%s contact=sip:%s@%s:%d\n",
 		trunkID,

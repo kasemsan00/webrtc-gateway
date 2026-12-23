@@ -9,6 +9,7 @@ import {
 } from '@remixicon/react'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { VideoHistoryPanel } from './video-history-panel'
 import type { ColumnDef } from '@tanstack/react-table'
 
 import type {
@@ -21,6 +22,8 @@ import type {
 import type { CallTarget } from '@/features/active-sessions/components/call-control-dialogs'
 import type { Insight } from '@/features/session-detail/insights'
 import type { SessionDetailTab } from '@/lib/search-params'
+import { CallProfile } from '@/components/CallProfile'
+import { MediaRouteHelp } from '@/components/MediaRoute'
 
 import Header from '@/components/Header'
 import { Badge } from '@/components/ui/badge'
@@ -275,6 +278,8 @@ export function SessionDetailPage() {
       <Header
         titleSuffix={
           <span className="hidden min-w-0 items-center sm:inline-flex">
+            <CallProfile id={sessionId} />
+            <MediaRouteHelp />
             <IdCell
               value={sessionId}
               label="Session ID"
@@ -283,6 +288,9 @@ export function SessionDetailPage() {
           </span>
         }
       >
+        <span className="sm:hidden">
+          <MediaRouteHelp />
+        </span>
         {isLive ? (
           <>
             <Button
@@ -1485,6 +1493,7 @@ function StatsTab({ sessionId }: { sessionId: string }) {
       />
       {list.error ? <ErrorBanner error={list.error} /> : null}
       <InsightList insights={insights} />
+      <VideoHistoryPanel samples={list.items} />
       <DataTable
         columns={columns}
         data={list.items}

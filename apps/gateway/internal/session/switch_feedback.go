@@ -122,7 +122,7 @@ func (s *Session) prepareSIPFeedbackLocked(kind string, force bool, trigger stri
 	learnedAddr := cloneUDPAddr(s.AsteriskVideoRTCPAddr)
 	useFallback := now.Before(s.VideoRTCPFallbackUntil)
 	snapshot.learnedSource = s.VideoRTCPSource
-	snapshot.targets = buildVideoFeedbackTargets(normalizedVideoFeedbackTransport(s.VideoFeedbackTransport), destAddr, learnedAddr, useFallback)
+	snapshot.targets = buildVideoFeedbackTargets(s.feedbackModeLocked(), destAddr, learnedAddr, useFallback)
 	if len(snapshot.targets) == 0 {
 		return snapshot
 	}

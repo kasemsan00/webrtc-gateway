@@ -988,7 +988,7 @@ function ActiveLane({
             className="truncate pl-4.5 font-mono text-xs text-muted-foreground"
             title={`${row.trunk.username}@${row.trunk.domain}:${row.trunk.port}`}
           >
-            {row.trunk.username}@{row.trunk.domain}
+            {row.trunk.username}@{row.trunk.domain} {row.trunk.rtpProfile}
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 md:justify-between md:pl-4.5">
@@ -1135,7 +1135,7 @@ function CompactTrunkCard({
         className="truncate pl-4.5 font-mono text-xs text-muted-foreground"
         title={`${trunk.username}@${trunk.domain}:${trunk.port}`}
       >
-        {trunk.username}@{trunk.domain}
+        {trunk.username}@{trunk.domain} {trunk.rtpProfile}
       </p>
       <div className="flex flex-wrap items-center gap-1.5 pl-4.5">
         <span className={cn('text-xs font-semibold', tone.text)}>

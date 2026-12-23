@@ -269,6 +269,19 @@ func (s *Server) handleWSRequestKeyframe(client *WSClient, msg WSMessage) {
 		log.Printf("📸 Keyframe request received: session=%s", sessionID)
 	}
 
+	if msg.Role == "screen" && client != nil {
+		s.mu.RLock()
+		enabled := client.screenRecoveryLocked()
+		s.mu.RUnlock()
+		// The dispatcher's session ownership check also applies to this request.
+		if enabled {
+			if aux := sess.AuxVideo(); aux != nil && aux.HasDownlink() {
+				sent := aux.RequestKeyframeFromSIP("client-screen-stall")
+				log.Printf("screen_recovery session=%s sent=%v", sessionID, sent)
+			}
+			return
+		}
+	}
 	action := sess.SendBrowserRecoveryToAsterisk("ws-request_keyframe")
 	log.Printf("📈 request_keyframe_handled session=%s action=%s", sessionID, action)
 }
@@ -291,4 +304,10 @@ func (s *Server) handleWSSwitchKeyframeRequest(client *WSClient, msg WSMessage) 
 		return
 	}
 	sess.HandleSwitchKeyframeRequest(time.Now())
+}
+
+// Caller holds Server.mu. A capability on a previous registration is not sufficient.
+func (c *WSClient) screenRecoveryLocked() bool {
+	return c != nil && (c.agentOnly || c.agentDeviceOnly) && !c.publicOnly &&
+		c.trunkResolved && c.resolvedTrunkID > 0 && c.multiVideo && c.screenRecoveryV1
 }

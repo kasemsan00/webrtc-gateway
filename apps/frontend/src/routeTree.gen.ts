@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as WsClientsRouteImport } from './routes/ws-clients'
 import { Route as TrunksRouteImport } from './routes/trunks'
+import { Route as SipServersRouteImport } from './routes/sip-servers'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SessionsRouteImport } from './routes/sessions'
 import { Route as SessionDirectoryRouteImport } from './routes/session-directory'
@@ -33,6 +34,11 @@ const WsClientsRoute = WsClientsRouteImport.update({
 const TrunksRoute = TrunksRouteImport.update({
   id: '/trunks',
   path: '/trunks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SipServersRoute = SipServersRouteImport.update({
+  id: '/sip-servers',
+  path: '/sip-servers',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -113,6 +119,7 @@ export interface FileRoutesByFullPath {
   '/session-directory': typeof SessionDirectoryRoute
   '/sessions': typeof SessionsRouteWithChildren
   '/settings': typeof SettingsRoute
+  '/sip-servers': typeof SipServersRoute
   '/trunks': typeof TrunksRoute
   '/ws-clients': typeof WsClientsRoute
   '/sessions/$sessionId': typeof SessionsSessionIdRoute
@@ -129,6 +136,7 @@ export interface FileRoutesByTo {
   '/public-accounts': typeof PublicAccountsRoute
   '/session-directory': typeof SessionDirectoryRoute
   '/settings': typeof SettingsRoute
+  '/sip-servers': typeof SipServersRoute
   '/trunks': typeof TrunksRoute
   '/ws-clients': typeof WsClientsRoute
   '/sessions/$sessionId': typeof SessionsSessionIdRoute
@@ -147,6 +155,7 @@ export interface FileRoutesById {
   '/session-directory': typeof SessionDirectoryRoute
   '/sessions': typeof SessionsRouteWithChildren
   '/settings': typeof SettingsRoute
+  '/sip-servers': typeof SipServersRoute
   '/trunks': typeof TrunksRoute
   '/ws-clients': typeof WsClientsRoute
   '/sessions/$sessionId': typeof SessionsSessionIdRoute
@@ -166,6 +175,7 @@ export interface FileRouteTypes {
     | '/session-directory'
     | '/sessions'
     | '/settings'
+    | '/sip-servers'
     | '/trunks'
     | '/ws-clients'
     | '/sessions/$sessionId'
@@ -182,6 +192,7 @@ export interface FileRouteTypes {
     | '/public-accounts'
     | '/session-directory'
     | '/settings'
+    | '/sip-servers'
     | '/trunks'
     | '/ws-clients'
     | '/sessions/$sessionId'
@@ -199,6 +210,7 @@ export interface FileRouteTypes {
     | '/session-directory'
     | '/sessions'
     | '/settings'
+    | '/sip-servers'
     | '/trunks'
     | '/ws-clients'
     | '/sessions/$sessionId'
@@ -217,6 +229,7 @@ export interface RootRouteChildren {
   SessionDirectoryRoute: typeof SessionDirectoryRoute
   SessionsRoute: typeof SessionsRouteWithChildren
   SettingsRoute: typeof SettingsRoute
+  SipServersRoute: typeof SipServersRoute
   TrunksRoute: typeof TrunksRoute
   WsClientsRoute: typeof WsClientsRoute
 }
@@ -235,6 +248,13 @@ declare module '@tanstack/react-router' {
       path: '/trunks'
       fullPath: '/trunks'
       preLoaderRoute: typeof TrunksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sip-servers': {
+      id: '/sip-servers'
+      path: '/sip-servers'
+      fullPath: '/sip-servers'
+      preLoaderRoute: typeof SipServersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -357,6 +377,7 @@ const rootRouteChildren: RootRouteChildren = {
   SessionDirectoryRoute: SessionDirectoryRoute,
   SessionsRoute: SessionsRouteWithChildren,
   SettingsRoute: SettingsRoute,
+  SipServersRoute: SipServersRoute,
   TrunksRoute: TrunksRoute,
   WsClientsRoute: WsClientsRoute,
 }

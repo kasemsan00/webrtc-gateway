@@ -298,6 +298,7 @@ func (s *Session) forwardAuxUplinkOnPC(pc *webrtc.PeerConnection, reader rtpByte
 	buf := make([]byte, auxBufferSize(s.RTPBufferSize))
 	cache := s.ensureAuxUplinkIDRCache()
 	var bound *AuxVideo
+	var recent k2VideoHistory
 	for {
 		n, err := reader.Read(buf)
 		if err != nil {
@@ -319,6 +320,9 @@ func (s *Session) forwardAuxUplinkOnPC(pc *webrtc.PeerConnection, reader rtpByte
 			continue
 		}
 
+		if recent.duplicate(s, packet, "screen") {
+			continue
+		}
 		aux := s.AuxUplinkVideo()
 		if aux == nil {
 			bound = nil

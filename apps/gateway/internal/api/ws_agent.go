@@ -36,6 +36,8 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 	// Capability negotiation is explicit so older ws-agent clients retain the
 	// original one-call admission behavior.
 	s.mu.Lock()
+	client.screenRecoveryV1 = false
+	client.fastDialV1 = false
 	client.multiCall = msg.MultiCall
 	client.multiVideo = msg.MultiVideo
 	client.sfuVideo = msg.SFUVideo && msg.MultiVideo
@@ -88,12 +90,15 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 	token, caps := s.issueDesktopKey(client, msg.DesktopResume)
 	s.mu.Lock()
 	client.fastDialV1 = msg.FastDialV1
+	client.screenRecoveryV1 = msg.ScreenRecoveryV1 && msg.MultiVideo
+	recovery := client.screenRecoveryV1
 	s.mu.Unlock()
 	s.sendWSMessage(client, WSMessage{
 		ResumeToken: token, Capabilities: caps, FastDialV1: msg.FastDialV1,
-		Type:          "trunk_resolved",
-		TrunkID:       trunk.ID,
-		TrunkPublicID: trunk.PublicID,
+		ScreenRecoveryV1: recovery,
+		Type:             "trunk_resolved",
+		TrunkID:          trunk.ID,
+		TrunkPublicID:    trunk.PublicID,
 	})
 	log.Printf("Agent register succeeded: clientID=%s trunkID=%d needRegister=%v", client.clientID, trunk.ID, needRegister)
 }
@@ -163,6 +168,8 @@ func (s *Server) unbindAgentClient(client *WSClient, _ bool) (trunkID int64, rem
 		}
 	}
 	client.trunkResolved = false
+	client.screenRecoveryV1 = false
+	client.fastDialV1 = false
 	client.resolvedTrunkID = 0
 	return trunkID, remaining, wasBound
 }

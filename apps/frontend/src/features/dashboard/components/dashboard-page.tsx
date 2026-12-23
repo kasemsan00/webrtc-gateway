@@ -1,3 +1,4 @@
+import { LiveRoutes } from '@/components/MediaRoute'
 import { Link, useNavigate } from '@tanstack/react-router'
 import {
   RiArrowDownLine,
@@ -1274,6 +1275,7 @@ export function DashboardPage() {
                   icon={<RiBarChartGroupedLine className="size-4" />}
                   title="Overview"
                 />
+                <LiveRoutes />
 
                 {showSkeletons ? (
                   <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">

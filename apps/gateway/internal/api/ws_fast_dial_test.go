@@ -40,11 +40,83 @@ func TestFastDialNegotiation(t *testing.T) {
 	}
 }
 
+func TestDeviceScreenRecoveryNegotiation(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		for _, enabled := range []bool{false, true} {
+			srv := newAgentDeviceTestServer(t, &agentTrunkManagerStub{})
+			c := newAgentDeviceWSClient()
+			srv.handleWSDeviceRegister(c, WSMessage{Type: "device_register", SIPDomain: "sip.example.com", SIPUsername: "101", SIPPassword: "fixture", MultiVideo: multi, ScreenRecoveryV1: enabled})
+			msgs := readAgentWSMessages(t, c)
+			want := enabled && multi
+			if len(msgs) != 1 || msgs[0].ScreenRecoveryV1 != want || c.screenRecoveryV1 != want {
+				t.Fatal("screen capability mismatch")
+			}
+			raw, _ := json.Marshal(msgs[0])
+			if !want && strings.Contains(string(raw), "screenRecoveryV1") {
+				t.Fatal("legacy reply changed")
+			}
+			if ok, _ := srv.allowAgentDeviceWSMessage(c, WSMessage{Type: "request_keyframe", SessionID: "other", Role: "screen"}); ok {
+				t.Fatal("cross-session recovery")
+			}
+		}
+	}
+}
+
+func TestDeviceFastDialNegotiation(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		srv := newAgentDeviceTestServer(t, &agentTrunkManagerStub{})
+		c := newAgentDeviceWSClient()
+		srv.handleWSDeviceRegister(c, WSMessage{Type: "device_register", SIPDomain: "sip.example.com", SIPUsername: "101", SIPPassword: "fixture", FastDialV1: enabled})
+		msgs := readAgentWSMessages(t, c)
+		if len(msgs) != 1 || msgs[0].FastDialV1 != enabled {
+			t.Fatal("registration mismatch")
+		}
+		req := WSMessage{Type: "offer", Destination: "202", FastDialV1: true}
+		if srv.fastOffer(c, req) != enabled {
+			t.Fatal("unexpected negotiation")
+		}
+		req.SessionID = "incoming"
+		if srv.fastOffer(c, req) {
+			t.Fatal("incoming negotiated fast path")
+		}
+		req.SessionID = ""
+		req.FastDialV1 = false
+		if srv.fastOffer(c, req) {
+			t.Fatal("legacy offer changed")
+		}
+		if !enabled {
+			raw, _ := json.Marshal(msgs[0])
+			if strings.Contains(string(raw), "fastDialV1") {
+				t.Fatal("legacy reply changed")
+			}
+		}
+	}
+}
+
 func TestFastDialTrickleAndConfirmation(t *testing.T) {
-	srv := newAgentTestServer(t, &agentTrunkManagerStub{})
-	c := newAgentWSClient()
+	t.Run("agent", func(t *testing.T) { checkFastDialTrickle(t, false) })
+	t.Run("device", func(t *testing.T) { checkFastDialTrickle(t, true) })
+}
+
+func checkFastDialTrickle(t *testing.T, device bool) {
+	var srv *Server
+	var c *WSClient
+	reg := WSMessage{SIPDomain: "sip.example.com", SIPUsername: "101", SIPPassword: "fixture", FastDialV1: true}
+	if device {
+		srv = newAgentDeviceTestServer(t, &agentTrunkManagerStub{})
+		c = newAgentDeviceWSClient()
+		reg.Type = "device_register"
+	} else {
+		srv = newAgentTestServer(t, &agentTrunkManagerStub{})
+		c = newAgentWSClient()
+		reg.Type = "agent_register"
+	}
 	c.send = make(chan []byte, 128)
-	srv.handleWSAgentRegister(c, WSMessage{Type: "agent_register", SIPDomain: "sip.example.com", SIPUsername: "101", SIPPassword: "fixture", FastDialV1: true})
+	if device {
+		srv.handleWSDeviceRegister(c, reg)
+	} else {
+		srv.handleWSAgentRegister(c, reg)
+	}
 	readAgentWSMessages(t, c)
 	pc := newLoopbackBrowserPeerConnection(t)
 	defer pc.Close()

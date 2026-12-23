@@ -31,9 +31,10 @@ const (
 // H264AccessUnitNormalizerConfig bounds memory and latency while an H.264
 // access unit is assembled from reordered RTP packets.
 type H264AccessUnitNormalizerConfig struct {
-	MaxPackets int
-	MaxBytes   int
-	MaxAge     time.Duration
+	MobileRecovery func() bool
+	MaxPackets     int
+	MaxBytes       int
+	MaxAge         time.Duration
 	// ReuseSameSourceTimestamp (SIP_VIDEO_SAME_TS_REUSE) gives an access unit
 	// whose source timestamp equals the previous one that same outbound
 	// timestamp. False keeps the old wall-clock step (reason=source-gap).
@@ -384,7 +385,7 @@ func (n *H264AccessUnitNormalizer) mapTimestampLocked(source uint32, firstSeq ui
 		return n.outputTS, nil, true
 	}
 	n.replayAfterOutput = false
-	sourceBroken := int32(sourceDelta) <= 0 || sourceDelta > maxReasonableH264TimestampGap
+	sourceBroken := int32(sourceDelta) <= 0 || sourceDelta > maxReasonableH264TimestampGap || mobileClockJump(n.config.MobileRecovery, sourceDelta, now.Sub(n.lastOutputAt))
 	if !switched && !sourceBroken {
 		n.outputTS += sourceDelta
 		n.lastSourceTS = source

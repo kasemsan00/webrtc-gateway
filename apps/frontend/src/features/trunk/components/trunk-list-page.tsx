@@ -19,10 +19,7 @@ import type {
   VisibilityState,
 } from '@tanstack/react-table'
 
-import {
-  formatCallCodecs,
-  type LiveFilter,
-} from '@/features/trunk/live-board'
+import { formatCallCodecs, type LiveFilter } from '@/features/trunk/live-board'
 import type {
   CreateTrunkPayload,
   TestIncomingPushChannel,
@@ -1036,6 +1033,7 @@ export function TrunkListPage() {
           </LiveBoardErrorBoundary>
         ) : (
           <TrunkTable
+            codecsByTrunkId={codecsByTrunkId}
             trunks={trunks}
             columnVisibility={columnVisibility}
             onColumnVisibilityChange={handleColumnVisibilityChange}
@@ -1590,6 +1588,7 @@ export function TrunkListPage() {
 }
 
 function TrunkTable({
+  codecsByTrunkId,
   trunks,
   columnVisibility,
   onColumnVisibilityChange,
@@ -1600,6 +1599,7 @@ function TrunkTable({
   onSoftDelete,
   onRestore,
 }: {
+  codecsByTrunkId: Map<number, Array<string>>
   trunks: Array<Trunk>
   columnVisibility: VisibilityState
   onColumnVisibilityChange: OnChangeFn<VisibilityState>
@@ -1716,7 +1716,12 @@ function TrunkTable({
       {
         accessorKey: 'transport',
         header: 'Transport',
-        cell: ({ row }) => row.original.transport.toUpperCase(),
+        cell: ({ row }) => (
+          <>
+            {row.original.transport.toUpperCase()}
+            <small className="block">{row.original.rtpProfile}</small>
+          </>
+        ),
       },
       {
         id: 'destination',
@@ -1828,7 +1833,7 @@ function TrunkTable({
         ),
       },
     ],
-    [onEdit, onRegister, onRestore, onSoftDelete, onTestPush, onUnregister],
+    [codecsByTrunkId, onEdit, onRegister, onRestore, onSoftDelete, onTestPush, onUnregister],
   )
 
   return (

@@ -127,6 +127,10 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	s.mu.RLock()
+	mobileRecovery := client.screenRecoveryLocked()
+	s.mu.RUnlock()
+	sess.MobileScreenRecovery.Store(mobileRecovery)
 	fast := s.fastOffer(client, msg)
 	var candidates <-chan webrtc.ICECandidateInit
 	if fast {

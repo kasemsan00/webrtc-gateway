@@ -66,6 +66,7 @@ type LiveDiagnosticsSnapshot struct {
 	SampledAtMs       int64                    `json:"sampledAtMs"`
 	AudioCodec        string                   `json:"audioCodec,omitempty"`
 	VideoCodec        string                   `json:"videoCodec,omitempty"`
+	VideoQuality      VideoQuality             `json:"videoQuality"`
 	VideoIn           LiveMediaStreamStats     `json:"videoIn"`
 	VideoOut          LiveMediaStreamStats     `json:"videoOut"`
 	AudioIn           LiveMediaStreamStats     `json:"audioIn"`
@@ -136,14 +137,16 @@ func (t *rtpJitterTracker) observe(seq uint16, ts uint32, arrivalNs int64, clock
 }
 
 type liveMediaMetrics struct {
-	videoInPackets  atomic.Uint64
-	videoInBytes    atomic.Uint64
-	videoInFrames   atomic.Uint64
-	videoInLost     atomic.Uint64
-	videoInJitterUs atomic.Uint64
-	videoInLastAt   atomic.Int64
-	videoInRRSeen   atomic.Bool
-	videoInTracker  rtpJitterTracker
+	inGaps, outGaps               frameGaps
+	badRTP, badRTCP, unexpectedPT atomic.Uint64
+	videoInPackets                atomic.Uint64
+	videoInBytes                  atomic.Uint64
+	videoInFrames                 atomic.Uint64
+	videoInLost                   atomic.Uint64
+	videoInJitterUs               atomic.Uint64
+	videoInLastAt                 atomic.Int64
+	videoInRRSeen                 atomic.Bool
+	videoInTracker                rtpJitterTracker
 
 	videoOutPackets  atomic.Uint64
 	videoOutBytes    atomic.Uint64
@@ -173,6 +176,7 @@ func (s *Session) noteVideoInRawRTP(data []byte) {
 	s.liveMedia.videoInBytes.Add(uint64(len(data)))
 	s.liveMedia.videoInLastAt.Store(nowNs)
 	if (data[1] & 0x80) != 0 {
+		s.liveMedia.inGaps.mark(nowNs)
 		s.liveMedia.videoInFrames.Add(1)
 	}
 	seq := binary.BigEndian.Uint16(data[2:4])
@@ -205,6 +209,7 @@ func (s *Session) noteUplinkRTP(kind string, n int, marker bool, seq uint16, ts 
 		s.liveMedia.videoOutBytes.Add(uint64(n))
 		s.liveMedia.videoOutLastAt.Store(nowNs)
 		if marker {
+			s.liveMedia.outGaps.mark(nowNs)
 			s.liveMedia.videoOutFrames.Add(1)
 		}
 		lost, jitterMs := s.liveMedia.videoOutTracker.observe(seq, ts, nowNs, 90000.0)
@@ -320,17 +325,18 @@ func (s *Session) LiveDiagnostics() LiveDiagnosticsSnapshot {
 	}
 
 	snap := LiveDiagnosticsSnapshot{
-		SessionID:   s.ID,
-		SIPCallID:   sipCallID,
-		State:       state,
-		Direction:   direction,
-		From:        from,
-		To:          to,
-		CreatedAt:   createdAt.Format(time.RFC3339),
-		SampledAt:   now.UTC().Format(time.RFC3339Nano),
-		SampledAtMs: now.UnixMilli(),
-		AudioCodec:  audioCodec,
-		VideoCodec:  videoCodec,
+		SessionID:    s.ID,
+		SIPCallID:    sipCallID,
+		State:        state,
+		Direction:    direction,
+		From:         from,
+		To:           to,
+		CreatedAt:    createdAt.Format(time.RFC3339),
+		SampledAt:    now.UTC().Format(time.RFC3339Nano),
+		SampledAtMs:  now.UnixMilli(),
+		AudioCodec:   audioCodec,
+		VideoCodec:   videoCodec,
+		VideoQuality: s.VideoQualityCounters(),
 		VideoIn: LiveMediaStreamStats{
 			Packets:      s.liveMedia.videoInPackets.Load(),
 			Bytes:        s.liveMedia.videoInBytes.Load(),

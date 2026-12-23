@@ -21,6 +21,7 @@ import (
 
 // TrunkResponse represents a SIP trunk entry for REST responses
 type TrunkResponse struct {
+	RTPProfile         string   `json:"rtpProfile,omitempty"`
 	ID                 int64    `json:"id"`
 	PublicID           string   `json:"public_id"`
 	PublicIDCompat     string   `json:"publicId"`
@@ -176,7 +177,7 @@ func (s *Server) handleCreateTrunk(w http.ResponseWriter, r *http.Request) {
 	createdID := trunk.ID
 	s.notifyTrunkListChanged("created", &createdID)
 
-	s.respondJSON(w, http.StatusCreated, trunkResponseFrom(trunk, 0, nil))
+	s.respondJSON(w, http.StatusCreated, s.mediaTrunk(trunk, 0, nil))
 }
 
 // handleListTrunks returns trunks with pagination, search, and time filtering
@@ -245,7 +246,7 @@ func (s *Server) handleListTrunks(w http.ResponseWriter, r *http.Request) {
 	items := make([]TrunkResponse, 0, len(result.Items))
 	for _, trunk := range result.Items {
 		active := callInfoByTrunk[trunk.ID]
-		items = append(items, trunkResponseFrom(trunk, active.Count, active.Destinations))
+		items = append(items, s.mediaTrunk(trunk, active.Count, active.Destinations))
 	}
 
 	s.respondJSON(w, http.StatusOK, TrunkListResponse{
@@ -279,7 +280,7 @@ func (s *Server) handleGetTrunk(w http.ResponseWriter, r *http.Request) {
 
 	callInfoByTrunk := s.collectActiveCallsByTrunk()
 	active := callInfoByTrunk[trunk.ID]
-	s.respondJSON(w, http.StatusOK, trunkResponseFrom(trunk, active.Count, active.Destinations))
+	s.respondJSON(w, http.StatusOK, s.mediaTrunk(trunk, active.Count, active.Destinations))
 }
 
 // handleUpdateTrunk updates a trunk by ID with partial patch semantics.
@@ -411,7 +412,7 @@ func (s *Server) handleUpdateTrunk(w http.ResponseWriter, r *http.Request) {
 
 	callInfoByTrunk = s.collectActiveCallsByTrunk()
 	active := callInfoByTrunk[trunk.ID]
-	s.respondJSON(w, http.StatusOK, trunkResponseFrom(trunk, active.Count, active.Destinations))
+	s.respondJSON(w, http.StatusOK, s.mediaTrunk(trunk, active.Count, active.Destinations))
 }
 
 // handleRefreshTrunks triggers a trunk reload from the database

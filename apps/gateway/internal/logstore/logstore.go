@@ -1062,6 +1062,11 @@ func buildListSessionsQueries(params SessionListParams) (countSQL, dataSQL strin
 	args := []interface{}{}
 	argIdx := 1
 
+	if params.MediaRoute != "" {
+		where += fmt.Sprintf(" AND COALESCE((SELECT CASE WHEN p.actual IN ('direct','relay') THEN p.actual WHEN p.requested='direct PBX' THEN 'pbx' ELSE 'unknown' END FROM sip_call_profiles p WHERE p.session_id=cs.session_id),'unknown')=$%d", argIdx)
+		args = append(args, params.MediaRoute)
+		argIdx++
+	}
 	if params.SessionID != "" {
 		where += fmt.Sprintf(" AND cs.session_id = $%d", argIdx)
 		args = append(args, params.SessionID)

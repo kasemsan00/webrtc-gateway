@@ -1,4 +1,7 @@
+import type { Profile } from '@/components/MediaRoute'
+
 export interface ActiveSession {
+  media?: Profile
   id: string
   state: string
   direction: string
@@ -79,6 +82,7 @@ export interface SessionLiveDiagnostics {
   sampledAtMs: number
   audioCodec?: string
   videoCodec?: string
+  videoQuality?: { badRtp: number; badRtcp: number; unexpectedPt: number }
   videoIn: LiveMediaStreamStats
   videoOut: LiveMediaStreamStats
   audioIn: LiveMediaStreamStats

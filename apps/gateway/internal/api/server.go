@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"webrtc-sip-gateway/internal/policy"
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
@@ -25,6 +26,7 @@ import (
 
 // Server represents the HTTP/WebSocket API server
 type Server struct {
+	MediaPolicies *policy.Cache
 	desktopLeases map[string]*desktopLease // protected by mu
 
 	sessionMgr            *session.Manager
@@ -125,6 +127,7 @@ type SIPCallMaker interface {
 // WSClient represents a WebSocket client connection
 type WSClient struct {
 	fastDialV1 bool // protected by Server.mu
+	screenRecoveryV1 bool // per device socket, protected by Server.mu
 	desktopKey [32]byte
 
 	conn            *websocket.Conn
@@ -157,6 +160,7 @@ func (c *WSClient) isAgentPresence() bool {
 // WSMessage represents a WebSocket message
 type WSMessage struct {
 	FastDialV1    bool                 `json:"fastDialV1,omitempty"`
+	ScreenRecoveryV1 bool `json:"screenRecoveryV1,omitempty"`
 	DesktopResume bool                 `json:"desktopResume,omitempty"`
 	ResumeToken   string               `json:"resumeToken,omitempty"`
 	Capabilities  *desktopCapabilities `json:"capabilities,omitempty"`
@@ -491,6 +495,8 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dashboard", s.handleDashboard).Methods("GET", "OPTIONS")
 		api.HandleFunc("/health/details", s.handleDetailedHealth).Methods("GET", "OPTIONS")
 		api.HandleFunc("/dashboard/summary", s.handleDashboardSummary).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sip-servers", s.handleMedia).Methods("GET", "POST", "PUT", "OPTIONS")
+		api.HandleFunc("/sip-call-profile", s.handleCallProfile).Methods("GET", "OPTIONS")
 		api.HandleFunc("/config", s.handleGetConfig).Methods("GET", "OPTIONS")
 		api.HandleFunc("/client-diagnostics", s.handleClientDiagnostics).Methods("POST", "OPTIONS")
 		api.HandleFunc("/trunks", s.handleListTrunks).Methods("GET", "OPTIONS")

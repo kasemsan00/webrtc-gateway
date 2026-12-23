@@ -8,6 +8,7 @@ export interface Trunk {
   domain: string
   port: number
   username: string
+  rtpProfile?: string
   transport: string
   enabled: boolean
   isDefault: boolean

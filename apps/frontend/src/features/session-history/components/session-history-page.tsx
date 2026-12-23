@@ -1,3 +1,4 @@
+import { RouteCell, RouteFilter } from '@/components/MediaRoute'
 import {
   RiArrowDownLine,
   RiArrowUpLine,
@@ -106,6 +107,14 @@ export function endReasonView(reason: string): {
   variant: 'success' | 'warning' | 'destructive' | 'secondary' | 'outline'
 } {
   switch (reason) {
+    case 'sip_sdp_negotiation_failed':
+    case 'incompatible':
+      return { label: 'SDP negotiation failed', variant: 'destructive' }
+    case 'sip_invite_auth_rejected':
+    case 'auth_failed':
+      return { label: 'SIP authentication rejected', variant: 'destructive' }
+    case 'sip_invite_transport_failed':
+      return { label: 'INVITE transport failure', variant: 'destructive' }
     case 'busy':
       return { label: '486 Busy', variant: 'warning' }
     case 'decline':
@@ -196,6 +205,7 @@ export function SessionHistoryPage() {
         direction: search.direction,
         state: search.state,
         endReason: search.endReason,
+        mediaRoute: search.mediaRoute,
         createdAfter: search.from
           ? bangkokDayBoundsIso(search.from, 'start')
           : undefined,
@@ -256,6 +266,11 @@ export function SessionHistoryPage() {
             maxWidth="max-w-[130px]"
           />
         ),
+      },
+      {
+        id: 'mediaRoute',
+        header: 'Media Route',
+        cell: ({ row }) => <RouteCell media={row.original.media} />,
       },
       {
         accessorKey: 'finalState',
@@ -395,6 +410,10 @@ export function SessionHistoryPage() {
           </Button>
         ))}
       </div>
+      <RouteFilter
+        value={search.mediaRoute ?? ''}
+        onChange={(v) => updateSearch({ mediaRoute: v || undefined })}
+      />
       <select
         className={SELECT_CLASS}
         value={search.state ?? ''}
@@ -510,10 +529,11 @@ export function SessionHistoryPage() {
             )}
           </div>
         ) : (
-          <div className={cn(refreshing && 'opacity-80 transition-opacity')}>
+          <div>
             <DataTable
               columns={columns}
               data={sessions}
+              getRowId={(s) => s.sessionId}
               onRowClick={(sess) =>
                 void navigate({
                   to: '/sessions/$sessionId',

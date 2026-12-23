@@ -306,9 +306,9 @@ If you add/change a message type, update all of:
 2. TTRS VRI client handlers/types in `lib/gateway/`
 3. this document
 
-## Optional fastDialV1 on /ws-agent
+## Optional fastDialV1 on /ws-agent and /ws-agent-device
 
-A client that supports remote trickle ICE and defers outgoing camera frames until the SIP leg is active may send `fastDialV1: true` on `agent_register`. Only use it when `trunk_resolved` echoes true on that connection. Recheck on reconnect. All fields are optional and false is omitted from gateway responses.
+A client that supports remote trickle ICE and defers outgoing camera frames until the SIP leg is active may send `fastDialV1: true` on `agent_register` or `device_register` respectively. Device authentication, push binding and incoming calls are unchanged. Only use it when `trunk_resolved` echoes true on that connection. Recheck on reconnect. All fields are optional and false is omitted from gateway responses.
 
 1. For an initial outbound offer only, send `fastDialV1: true`, the intended `destination`, and the SDP. Omit `sessionId`. An offer alone never sends a SIP INVITE.
 2. The gateway stages that destination and returns an immediate `answer` with the new session ID and `fastDialV1: true`. Subsequent `ice` messages use that session ID and an RTCIceCandidateInit object. The gateway queues the answer before candidates. Incoming, resume, and legacy offers retain the usual SDP gathering behavior.
@@ -316,3 +316,14 @@ A client that supports remote trickle ICE and defers outgoing camera frames unti
 4. For a confirmed fast dial the SIP offer still includes video when negotiated. The gateway skips the pre-INVITE wait for camera SPS/PPS because this client publishes only once active. Existing in-band keyframe recovery and SIP 200 OK recovery remain enabled.
 
 When either side omits the flag use the existing offer, answer and call flow. The Rust desktop also takes that path when ICE prewarming is disabled.
+
+## Optional screen recovery on /ws-agent and /ws-agent-device
+
+A desktop or device may offer `screenRecoveryV1: true` with `multiVideo: true` in `agent_register` or `device_register`, independently of fast dial.
+Only after `trunk_resolved` echoes this capability on the same connection may the device
+send `request_keyframe` with its own sessionId and `role: "screen"`. This requests a
+rate-limited PLI for the active auxiliary downlink. No auxiliary track means no action.
+Omit role for existing camera recovery. Re-negotiate after reconnect.
+On negotiated desktop and device calls, the H.264 normalizer and the separate screen downlink
+use elapsed time for an RTP jump more than 500 ms ahead of wall time. This protects
+playout across cached IDR replay. Other clients retain their existing clocks.

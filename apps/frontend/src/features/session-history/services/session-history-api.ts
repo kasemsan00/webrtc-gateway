@@ -17,6 +17,7 @@ export async function fetchSessionHistory(
     direction: params.direction,
     state: params.state,
     endReason: params.endReason,
+    mediaRoute: params.mediaRoute,
     sessionId: params.sessionId,
     createdAfter: params.createdAfter,
     createdBefore: params.createdBefore,

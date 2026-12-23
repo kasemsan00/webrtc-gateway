@@ -67,6 +67,7 @@ export function normalizeTrunk(raw: unknown): Trunk {
     port: num(r.port),
     username: str(r.username),
     transport: str(r.transport),
+    rtpProfile: str(r.rtpProfile),
     enabled: bool(r.enabled),
     isDefault: bool(r.isDefault),
     activeCallCount: Math.max(0, num(r.activeCallCount)),

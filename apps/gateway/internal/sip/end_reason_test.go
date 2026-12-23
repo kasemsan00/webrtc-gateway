@@ -14,3 +14,20 @@ func TestEndReasonForSIPStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestInviteFailureEvent(t *testing.T) {
+	cases := map[int]string{
+		401: "sip_invite_auth_rejected",
+		407: "sip_invite_auth_rejected",
+		488: "sip_sdp_negotiation_failed",
+		606: "sip_sdp_negotiation_failed",
+		486: "sip_invite_failed",
+		503: "sip_invite_failed",
+		403: "sip_invite_failed",
+	}
+	for code, want := range cases {
+		if got := inviteFailureEvent(code); got != want {
+			t.Errorf("%d got %s want %s", code, got, want)
+		}
+	}
+}

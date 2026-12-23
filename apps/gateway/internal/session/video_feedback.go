@@ -24,17 +24,26 @@ type videoFeedbackTarget struct {
 	IsPrimary bool
 }
 
+// UseDirectAVPMux pins the AVP/rtcp-mux leg to the RTP socket. Sending a
+// duplicate PLI/FIR to RTP+1 can reach an unrelated port on a direct PBX.
+func (s *Session) UseDirectAVPMux() {
+	s.mu.Lock()
+	s.directAVPMux = true
+	s.mu.Unlock()
+}
+
+func (s *Session) feedbackModeLocked() string {
+	mode := normalizedVideoFeedbackTransport(s.VideoFeedbackTransport)
+	if s.directAVPMux && (mode == config.SIPVideoFeedbackTransportAuto || mode == config.SIPVideoFeedbackTransportDual) {
+		return config.SIPVideoFeedbackTransportRTP
+	}
+	return mode
+}
+
 func (s *Session) GetVideoFeedbackTransport() string {
 	s.mu.RLock()
-	mode := strings.ToLower(strings.TrimSpace(s.VideoFeedbackTransport))
-	s.mu.RUnlock()
-
-	switch mode {
-	case config.SIPVideoFeedbackTransportRTP, config.SIPVideoFeedbackTransportRTCP, config.SIPVideoFeedbackTransportDual:
-		return mode
-	default:
-		return config.SIPVideoFeedbackTransportAuto
-	}
+	defer s.mu.RUnlock()
+	return s.feedbackModeLocked()
 }
 
 func buildNACKSignature(nacks []rtcp.NackPair) string {

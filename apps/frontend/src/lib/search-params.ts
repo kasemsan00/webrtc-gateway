@@ -37,6 +37,7 @@ export function optEnum<T extends string>(
 
 /** Call Sessions (history) filters kept in the URL so links can be shared. */
 export interface SessionsSearch {
+  mediaRoute?: string
   q?: string
   direction?: 'inbound' | 'outbound'
   state?: string
@@ -55,6 +56,12 @@ export function validateSessionsSearch(
     direction: optEnum(search.direction, ['inbound', 'outbound'] as const),
     state: optString(search.state),
     endReason: optString(search.endReason),
+    mediaRoute: optEnum(search.mediaRoute, [
+      'direct',
+      'relay',
+      'pbx',
+      'unknown',
+    ] as const),
     from: optDate(search.from),
     to: optDate(search.to),
   }

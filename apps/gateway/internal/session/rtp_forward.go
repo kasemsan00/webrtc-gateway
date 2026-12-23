@@ -92,6 +92,7 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 	heldUntilIDR := 0
 	mode0Reassembler := h264Mode0Reassembler{}
 	uplinkAU := uplinkH264AU{}
+	var recent k2VideoHistory
 	mode0Reassembled := 0
 	mode0Dropped := 0
 	browserRTP := 0
@@ -130,6 +131,9 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 		// Parse RTP packet
 		packet := &rtp.Packet{}
 		if err := packet.Unmarshal(buffer[:n]); err != nil {
+			continue
+		}
+		if kind == "video" && recent.duplicate(s, packet, "camera") {
 			continue
 		}
 		s.noteUplinkRTP(kind, n, packet.Header.Marker, packet.Header.SequenceNumber, packet.Header.Timestamp)

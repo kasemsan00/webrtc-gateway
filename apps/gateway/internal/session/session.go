@@ -55,6 +55,9 @@ func generateSSRC() uint32 {
 
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
+	pinnedRTP           string
+	directAVPMux        bool
+	k2VideoRecovery     atomic.Bool
 	fastDialDestination string
 	fastDialCommitted   bool
 	initialTrickle      chan webrtc.ICECandidateInit
@@ -392,6 +395,7 @@ type Session struct {
 	switchRTPMinPacketDeltaSoftened bool
 	sipVideoIDRReplayRewriter       func([]*rtp.Packet) []*rtp.Packet
 	sipVideoAUNumberer              func(*NormalizedH264AccessUnit)
+	MobileScreenRecovery            atomic.Bool `json:"-"`
 	videoEgressMu                   sync.Mutex
 	// audioEgressMu fences WebRTC audio writes the way videoEgressMu fences
 	// video: hold it while detaching audio tracks before a PeerConnection

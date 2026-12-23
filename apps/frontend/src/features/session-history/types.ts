@@ -1,4 +1,5 @@
 export interface SessionHistory {
+  media?: import('@/components/MediaRoute').Profile
   sessionId: string
   createdAt: string
   updatedAt: string
@@ -23,6 +24,7 @@ export interface SessionHistoryListResponse {
 }
 
 export interface SessionHistoryListParams {
+  mediaRoute?: string
   page?: number
   pageSize?: number
   search?: string

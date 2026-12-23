@@ -107,6 +107,7 @@ type ClientDiagnosticListResult struct {
 
 // SessionListParams defines query parameters for listing call sessions with pagination, search, and filtering.
 type SessionListParams struct {
+	MediaRoute    string
 	Page          int        // 1-based page number (default 1)
 	PageSize      int        // Items per page (default 20, max 100)
 	SessionID     string     // Filter by exact session ID

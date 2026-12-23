@@ -1,3 +1,6 @@
+import { MediaQuality } from './media-quality'
+import { RouteCell, RouteFilter, routeKey } from '@/components/MediaRoute'
+import { createContext, useContext } from 'react'
 import {
   RiFileTextLine,
   RiLoader4Line,
@@ -107,6 +110,8 @@ export function ActiveSessionsPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [fetchedAt, setFetchedAt] = useState(() => Date.now())
+  const [mediaRoute, setMediaRoute] = useState('')
+  const generation = useRef(0)
   const [query, setQuery] = useState('')
   const [stateFilter, setStateFilter] = useState<StateFilter>('all')
   const [hangupTarget, setHangupTarget] = useState<CallTarget | null>(null)
@@ -115,17 +120,27 @@ export function ActiveSessionsPage() {
 
   // Realtime reloads are silent: the table stays on screen while refreshing.
   const load = useCallback(async () => {
+    const version = ++generation.current
     setRefreshing(true)
     try {
       const data = await fetchActiveSessions()
-      setSessions(data)
+      if (version !== generation.current) return
+      setSessions(
+        [...data].sort(
+          (a, b) =>
+            b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id),
+        ),
+      )
       setFetchedAt(Date.now())
       setError(null)
     } catch (err) {
+      if (version !== generation.current) return
       setError(err instanceof Error ? err.message : 'Failed to fetch sessions')
     } finally {
-      setRefreshing(false)
-      setInitialLoading(false)
+      if (version === generation.current) {
+        setRefreshing(false)
+        setInitialLoading(false)
+      }
     }
   }, [])
 
@@ -167,13 +182,14 @@ export function ActiveSessionsPage() {
   const visible = useMemo(
     () =>
       sessions.filter((s) => {
+        if (mediaRoute && routeKey(s.media) !== mediaRoute) return false
         if (stateFilter === 'ringing' && !RINGING_STATES.has(s.state)) {
           return false
         }
         if (stateFilter === 'talking' && s.state !== 'active') return false
         return matchesSearch(s, query.trim())
       }),
-    [query, sessions, stateFilter],
+    [query, sessions, stateFilter, mediaRoute],
   )
 
   const columns = useMemo<Array<ColumnDef<ActiveSession>>>(
@@ -181,7 +197,16 @@ export function ActiveSessionsPage() {
       {
         accessorKey: 'id',
         header: 'Session',
-        cell: ({ row }) => <SessionIdLink sessionId={row.original.id} />,
+        cell: ({ row }) => (
+          <>
+            <SessionIdLink sessionId={row.original.id} />
+          </>
+        ),
+      },
+      {
+        id: 'mediaRoute',
+        header: 'Media Route',
+        cell: ({ row }) => <RouteCell media={row.original.media} />,
       },
       {
         accessorKey: 'state',
@@ -219,23 +244,7 @@ export function ActiveSessionsPage() {
         id: 'timer',
         header: 'Time',
         cell: ({ row }) => {
-          const timer = liveCallTimer(row.original, now, fetchedAt)
-          return (
-            <span
-              className={cn(
-                'whitespace-nowrap font-mono text-xs tabular-nums',
-                timer.phase === 'ring' && 'text-amber-600 dark:text-amber-400',
-              )}
-              title={
-                timer.phase === 'talk'
-                  ? 'Talk time since answer'
-                  : 'Ringing / setup time since the call was created'
-              }
-            >
-              {timer.phase === 'ring' ? 'ring ' : ''}
-              {formatDurationSec(timer.seconds)}
-            </span>
-          )
+          return <LiveTimer session={row.original} />
         },
       },
       {
@@ -298,16 +307,12 @@ export function ActiveSessionsPage() {
       {
         accessorKey: 'createdAt',
         header: 'Started',
-        cell: ({ row }) => (
-          <TimestampCell value={row.original.createdAt} relative now={now} />
-        ),
+        cell: ({ row }) => <LiveStamp value={row.original.createdAt} />,
       },
       {
         accessorKey: 'updatedAt',
         header: 'Last update',
-        cell: ({ row }) => (
-          <TimestampCell value={row.original.updatedAt} relative now={now} />
-        ),
+        cell: ({ row }) => <LiveStamp value={row.original.updatedAt} />,
       },
       {
         id: 'actions',
@@ -371,7 +376,7 @@ export function ActiveSessionsPage() {
         },
       },
     ],
-    [fetchedAt, now],
+    [],
   )
 
   const filterButton = (value: StateFilter, label: string, count: number) => (
@@ -390,6 +395,7 @@ export function ActiveSessionsPage() {
 
   const filters = (
     <div className="flex flex-wrap items-center gap-2">
+      <RouteFilter value={mediaRoute} onChange={setMediaRoute} />
       <Input
         className="h-7 w-full text-xs sm:w-56"
         placeholder="Search ID, number, Call-ID, trunk…"
@@ -457,6 +463,7 @@ export function ActiveSessionsPage() {
           </span>
         </div>
 
+        <MediaQuality sessions={sessions} />
         {error ? (
           <div className="mb-3 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
             {error}
@@ -481,11 +488,14 @@ export function ActiveSessionsPage() {
             </p>
           </div>
         ) : (
-          <DataTable
-            columns={columns}
-            data={visible}
-            emptyMessage="No live session matches the filter."
-          />
+          <Clock.Provider value={{ now, fetchedAt }}>
+            <DataTable
+              getRowId={sessionKey}
+              columns={columns}
+              data={visible}
+              emptyMessage="No live session matches the filter."
+            />
+          </Clock.Provider>
         )}
       </div>
 
@@ -496,5 +506,31 @@ export function ActiveSessionsPage() {
       />
       <DtmfDialog target={dtmfTarget} onClose={() => setDtmfTarget(null)} />
     </div>
+  )
+}
+
+const Clock = createContext({ now: 0, fetchedAt: 0 })
+const sessionKey = (s: ActiveSession) => s.id
+function LiveStamp({ value }: { value: string }) {
+  return <TimestampCell value={value} relative now={useContext(Clock).now} />
+}
+function LiveTimer({ session }: { session: ActiveSession }) {
+  const { now, fetchedAt } = useContext(Clock)
+  const timer = liveCallTimer(session, now, fetchedAt)
+  return (
+    <span
+      className={cn(
+        'whitespace-nowrap font-mono text-xs tabular-nums',
+        timer.phase === 'ring' && 'text-amber-600 dark:text-amber-400',
+      )}
+      title={
+        timer.phase === 'talk'
+          ? 'Talk time since answer'
+          : 'Ringing / setup time since the call was created'
+      }
+    >
+      {timer.phase === 'ring' ? 'ring ' : ''}
+      {formatDurationSec(timer.seconds)}
+    </span>
   )
 }

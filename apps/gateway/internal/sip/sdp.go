@@ -168,16 +168,18 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 	// Allow forcing AVP (disabling AVPF) via env to quickly test interoperability.
 	forceAVP := strings.ToLower(os.Getenv("SIP_FORCE_AVP"))
 
+	profile := s.dialogProfile(sess)
+	audioAVPF, videoAVPF := profile == "AVPF" || profile == "Audio AVPF", profile == "AVPF" || profile == "Video AVPF"
 	// Determine audio profile (AVP or AVPF)
 	audioProfile := "RTP/AVP"
-	if s.config.AudioUseAVPF {
+	if audioAVPF {
 		audioProfile = "RTP/AVPF"
 	}
 
 	// Determine video profile (AVP or AVPF)
 	videoProfile := "RTP/AVP"
 	rtcpFbLines := ""
-	if s.config.VideoUseAVPF {
+	if videoAVPF {
 		videoProfile = "RTP/AVPF"
 		rtcpFbLines = sipVideoRTCPFeedbackSDP
 	}
@@ -286,12 +288,12 @@ a=rtcp-mux
 	}
 
 	profileNote := "AVP"
-	if s.config.AudioUseAVPF || s.config.VideoUseAVPF {
+	if audioAVPF || videoAVPF {
 		var profiles []string
-		if s.config.AudioUseAVPF {
+		if audioAVPF {
 			profiles = append(profiles, "Audio=AVPF")
 		}
-		if s.config.VideoUseAVPF {
+		if videoAVPF {
 			profiles = append(profiles, "Video=AVPF")
 		}
 		profileNote = fmt.Sprintf("AVPF (%s)", strings.Join(profiles, ", "))
@@ -301,7 +303,7 @@ a=rtcp-mux
 	} else {
 		fmt.Printf("SDP offer prepared: opusPT=%d profile=%s video=%v bytes=%d\n", opusPT, profileNote, includeVideo, len(sdp))
 	}
-	if includeVideo && s.config.VideoUseAVPF {
+	if includeVideo && videoAVPF {
 		fmt.Printf("📋 AVPF SDP Details: Profile=%s, RTCP Feedback: ccm fir / nack / nack pli\n", videoProfile)
 	}
 	return []byte(sdp)

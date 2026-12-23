@@ -200,6 +200,9 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 
 	// Create INVITE request
 	inviteReq, err := s.createInviteRequestWithParams(destination, from, sdpOffer, params)
+	if err == nil {
+		addRouting(inviteReq, s.trunkRule(sess), s.dialogProfile(sess))
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create INVITE request: %w", err)
 	}
@@ -249,6 +252,18 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	return err
 }
 
+// An authenticated INVITE can still fail during media negotiation.
+func inviteFailureEvent(status int) string {
+	switch status {
+	case 401, 407:
+		return "sip_invite_auth_rejected"
+	case 488, 606:
+		return "sip_sdp_negotiation_failed"
+	default:
+		return "sip_invite_failed"
+	}
+}
+
 // awaitOutboundInvite reads the responses of an outbound INVITE client
 // transaction until a final response, the transaction ends, or ctx is done.
 // Every 1xx is provisional; 180/183 move the session to ringing. On the first
@@ -272,11 +287,6 @@ func (s *Server) awaitOutboundInvite(
 	if cseq := inviteReq.CSeq(); cseq != nil {
 		dialogCSeq = int(cseq.SeqNo)
 	}
-	failedEvent := "sip_invite_failed"
-	if authenticated {
-		failedEvent = "sip_invite_auth_failed"
-	}
-
 	for {
 		select {
 		case res := <-tx.Responses():
@@ -347,14 +357,15 @@ func (s *Server) awaitOutboundInvite(
 					Timestamp:     time.Now(),
 					SessionID:     sess.ID,
 					Category:      "sip",
-					Name:          "sip_invite_auth_rejected",
+					Name:          inviteFailureEvent(res.StatusCode),
 					SIPStatusCode: res.StatusCode,
 					Data:          map[string]interface{}{"reason": res.Reason},
 				})
-				s.logSessionSnapshot(ctx, sess, "sip_invite_auth_rejected")
+				s.logSessionSnapshot(ctx, sess, inviteFailureEvent(res.StatusCode))
 				return false, fmt.Errorf("authentication failed - check username/password: %d %s", res.StatusCode, res.Reason)
 
 			default:
+				failedEvent := inviteFailureEvent(res.StatusCode)
 				// Other final responses (3xx, 4xx, 5xx, 6xx). A 487 that
 				// answers our own CANCEL is the caller hanging up, not a
 				// failure, so it carries no end reason.
@@ -558,10 +569,10 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 			Timestamp: time.Now(),
 			SessionID: sess.ID,
 			Category:  "sip",
-			Name:      "sip_invite_auth_failed",
+			Name:      "sip_invite_transport_failed",
 			Data:      map[string]interface{}{"error": err.Error()},
 		})
-		s.logSessionSnapshot(ctx, sess, "sip_invite_auth_failed")
+		s.logSessionSnapshot(ctx, sess, "sip_invite_transport_failed")
 		return false, fmt.Errorf("authenticated INVITE failed: %w", err)
 	}
 	defer authTx.Terminate()
@@ -910,6 +921,7 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	// A second m=video on the initial INVITE is refused: a screen share
 	// starts after the call is answered.
 	sdpOffer, _ = s.answerSDPForInboundOffer(sess, sdpOffer, inviteBody, false)
+	s.recordProfile(sess, string(sdpOffer), nil, req)
 	sess.RememberLastWireSIPAnswer(sdpOffer)
 
 	// Create 200 OK response using original request
@@ -1747,6 +1759,7 @@ func (s *Server) completeOutboundInvite200(
 			}
 		}
 		s.parseAsteriskSDPAndSetEndpoints(res.Body(), sess)
+		s.recordProfile(sess, string(res.Body()), inviteReq, res)
 		sess.SeedInitialSIPMediaState(string(res.Body()))
 	}
 

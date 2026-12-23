@@ -144,12 +144,15 @@ func (s *Server) readAuxVideoSocket(conn *net.UDPConn, aux *session.AuxVideo, is
 		readErrors = 0
 		data := buffer[:n]
 		switch {
-		case isRTCPPacketCheck(data):
+		case len(data) >= 2 && data[1] >= 192 && data[1] <= 223:
+			if !session.ValidVideoRTCP(data) {
+				continue
+			}
 			if !isRTPSocket {
 				aux.LearnSymmetricRTCP(remoteAddr)
 			}
 			aux.HandleSIPRTCP(data)
-		case isLikelyRTPPacket(data):
+		case session.ValidVideoRTP(data):
 			if isRTPSocket {
 				aux.LearnSymmetricRTP(remoteAddr)
 			}

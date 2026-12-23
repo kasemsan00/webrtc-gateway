@@ -54,6 +54,7 @@ type auxTrackBinding struct {
 //     on each share. Normalizing egress sequence numbers and timestamps per
 //     WebRTC SSRC prevents SRTP replay/ROC drops and backward timestamp jumps.
 type auxDownlinkLocalTrack struct {
+	mobileRecovery func() bool
 	mu             sync.RWMutex
 	id             string
 	streamID       string
@@ -150,9 +151,9 @@ func (t *auxDownlinkLocalTrack) Unbind(ctx webrtc.TrackLocalContext) error {
 	return webrtc.ErrUnbindFailed
 }
 
-func (t *auxDownlinkLocalTrack) ID() string              { return t.id }
-func (t *auxDownlinkLocalTrack) RID() string             { return "" }
-func (t *auxDownlinkLocalTrack) StreamID() string        { return t.streamID }
+func (t *auxDownlinkLocalTrack) ID() string                { return t.id }
+func (t *auxDownlinkLocalTrack) RID() string               { return "" }
+func (t *auxDownlinkLocalTrack) StreamID() string          { return t.streamID }
 func (t *auxDownlinkLocalTrack) Kind() webrtc.RTPCodecType { return webrtc.RTPCodecTypeVideo }
 
 // NormalizeDownlink rewrites the RTP sequence number and timestamp on a copy of
@@ -186,7 +187,7 @@ func (t *auxDownlinkLocalTrack) NormalizeDownlink(data []byte) ([]byte, uint16, 
 		}
 		if inTS != t.lastInTS {
 			tsDelta := inTS - t.lastInTS
-			if tsDelta < 0x80000000 && tsDelta <= 90000*60 {
+			if tsDelta < 0x80000000 && tsDelta <= 90000*60 && !mobileClockJump(t.mobileRecovery, tsDelta, now.Sub(t.lastWriteAt)) {
 				t.outTS += tsDelta
 			} else {
 				t.outTS += elapsedVideoTicks(now.Sub(t.lastWriteAt))
@@ -280,6 +281,7 @@ func (s *Session) prepareAuxDownlinkTrackOn(pc *webrtc.PeerConnection) error {
 	}
 
 	track := newAuxDownlinkLocalTrack("screen", fmt.Sprintf("pion-screen-%s", s.ID))
+	track.mobileRecovery = s.MobileScreenRecovery.Load
 	transceiver, err := pc.AddTransceiverFromTrack(track,
 		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
 	if err != nil {

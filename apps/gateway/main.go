@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 	_ "time/tzdata"
+	"webrtc-sip-gateway/internal/policy"
 
 	"webrtc-sip-gateway/internal/api"
 	"webrtc-sip-gateway/internal/auth"
@@ -209,7 +210,9 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 	if cfg.DB.Enable && cfg.SIPTrunk.Enable {
 		dbInterface := store.GetDB()
 		if dbInterface != nil {
+			sipServer.MediaPolicies = policy.Start(ctx, dbInterface, cfg.Gateway.InstanceID)
 			trunkManager = sip.NewTrunkManager(dbInterface, cfg, sipServer.GetUserAgent(), cfg.Gateway.InstanceID)
+			trunkManager.MediaPolicies = sipServer.MediaPolicies
 			if cfg.Gateway.SingleInstance {
 				trunkManager.SetSingleInstance(true)
 			}
@@ -240,6 +243,7 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 	if trunkManager != nil {
 		apiServer.AttachTrunkListChangeCallback(trunkManager)
 	}
+	apiServer.MediaPolicies = sipServer.MediaPolicies
 	apiServer.SetRuntimeConfig(cfg)
 	apiServer.SetOfferICEGatherTimeout(time.Duration(cfg.API.OfferICEGatherTimeoutMS) * time.Millisecond)
 	apiServer.SetOfferICEHasNAT1To1(len(cfg.SIP.WebRTCICE.NAT1To1IPs) > 0)
