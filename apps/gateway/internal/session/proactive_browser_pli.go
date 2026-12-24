@@ -132,6 +132,7 @@ func (s *Session) SendProactivePLIToWebRTC() bool {
 	if !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = "proactive"
 	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	return true
 }
@@ -540,6 +541,7 @@ func (s *Session) SendSwitchKeyframePLI(attempt int) bool {
 	if !ready || !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = "client"
 	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	fmt.Printf("[%s] switch_keyframe_pli sent attempt=%d\n", id, attempt)
 	return true
@@ -569,6 +571,7 @@ func (s *Session) SendBrowserPLIImmediate(reason string) bool {
 	if !ready || !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = reason
 	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	fmt.Printf("[%s] browser_pli sent reason=%s\n", id, reason)
 	return true
@@ -598,6 +601,7 @@ func (s *Session) SendBrowserPLI(reason string) bool {
 	if !ready || !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = reason
 	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	fmt.Printf("[%s] browser_pli sent reason=%s\n", id, reason)
 	return true
@@ -788,6 +792,7 @@ func (s *Session) ObserveUplinkVideoForwardMarked(isIDR bool, rtpTimestamp uint3
 		if !s.uplinkVideoLastIDR.IsZero() {
 			idrGap = now.Sub(s.uplinkVideoLastIDR)
 		}
+		s.insights.idr(now)
 		s.uplinkVideoLastIDR = now
 		s.uplinkVideoLastIDRTimestamp = rtpTimestamp
 		s.uplinkVideoIDRTimestampSeen = true

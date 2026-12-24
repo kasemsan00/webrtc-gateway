@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"webrtc-sip-gateway/internal/session"
 )
 
 // OfferRequest represents a WebRTC offer request
@@ -35,6 +36,8 @@ type CallResponse struct {
 
 // SessionResponse represents session information
 type SessionResponse struct {
+	Pulse session.Pulse `json:"pulse"`
+	session.ClientInfo
 	Media              *sessionMedia `json:"media,omitempty"`
 	ID                 string        `json:"id"`
 	State              string        `json:"state"`

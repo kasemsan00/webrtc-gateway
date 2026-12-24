@@ -106,6 +106,7 @@ func (s *Server) handleWSDeviceRegister(client *WSClient, msg WSMessage) {
 	s.notifyWSClientChanged("updated", client)
 	s.sendWSMessage(client, WSMessage{
 		Type:             "trunk_resolved",
+		VideoPolicy:      s.registrationPolicy(),
 		ScreenRecoveryV1: msg.ScreenRecoveryV1 && msg.MultiVideo,
 		FastDialV1:       msg.FastDialV1,
 		TrunkID:          trunk.ID,

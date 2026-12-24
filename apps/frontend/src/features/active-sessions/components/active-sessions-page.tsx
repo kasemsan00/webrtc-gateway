@@ -1,3 +1,5 @@
+import { issues, age } from '@/features/incidents/model'
+import { ClientBadge } from '@/components/ClientBadge'
 import { MediaQuality } from './media-quality'
 import { RouteCell, RouteFilter, routeKey } from '@/components/MediaRoute'
 import { createContext, useContext } from 'react'
@@ -96,6 +98,7 @@ function matchesSearch(session: ActiveSession, query: string): boolean {
     session.sipCallId,
     session.trunkName,
     session.sipUsername,
+    session.clientPlatform,
     session.state,
   ].some((value) => value && value.toLowerCase().includes(q))
 }
@@ -110,6 +113,8 @@ export function ActiveSessionsPage() {
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [fetchedAt, setFetchedAt] = useState(() => Date.now())
+  const [signal, setSignal] = useState('')
+  const [monitored, monitor] = useState('')
   const [mediaRoute, setMediaRoute] = useState('')
   const generation = useRef(0)
   const [query, setQuery] = useState('')
@@ -182,6 +187,17 @@ export function ActiveSessionsPage() {
   const visible = useMemo(
     () =>
       sessions.filter((s) => {
+        const p = s.pulse
+        if (signal === 'signals' && !issues(p)) return false
+        if (signal === 'audio' && !p?.audioGap && !p?.audioAsymmetric)
+          return false
+        if (signal === 'video' && !p?.videoGap) return false
+        if (signal === 'hold' && !p?.held && !p?.remoteHeld) return false
+        if (signal === 'reconnecting' && s.state !== 'reconnecting')
+          return false
+        if (signal === 'sharing' && !s.screenShareActive) return false
+        if (signal === 'missing' && p && p.audioIn >= 0 && p.audioOut >= 0)
+          return false
         if (mediaRoute && routeKey(s.media) !== mediaRoute) return false
         if (stateFilter === 'ringing' && !RINGING_STATES.has(s.state)) {
           return false
@@ -189,7 +205,7 @@ export function ActiveSessionsPage() {
         if (stateFilter === 'talking' && s.state !== 'active') return false
         return matchesSearch(s, query.trim())
       }),
-    [query, sessions, stateFilter, mediaRoute],
+    [query, sessions, stateFilter, mediaRoute, signal],
   )
 
   const columns = useMemo<Array<ColumnDef<ActiveSession>>>(
@@ -202,6 +218,53 @@ export function ActiveSessionsPage() {
             <SessionIdLink sessionId={row.original.id} />
           </>
         ),
+      },
+      {
+        accessorKey: 'clientPlatform',
+        header: 'Client',
+        cell: ({ row }) => <ClientBadge client={row.original} />,
+      },
+      {
+        id: 'health',
+        header: 'Media · last RTP',
+        cell: ({ row }) => {
+          const s = row.original,
+            p = s.pulse
+          return (
+            <button
+              className="text-left text-xs hover:underline"
+              onClick={() => {
+                monitor(s.id)
+                document
+                  .getElementById('monitor')
+                  ?.scrollIntoView({ block: 'nearest' })
+              }}
+            >
+              <strong
+                className={
+                  issues(p)
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-cyan-700 dark:text-cyan-300'
+                }
+              >
+                {p?.held || p?.remoteHeld ? 'On hold' : issues(p) || 'Monitor'}
+              </strong>{' '}
+              · {p?.ice || 'ICE —'}{' '}
+              {p?.iceRoute === 'relay' ? 'TURN' : p?.iceRoute}{' '}
+              {p?.rtt ? Math.round(p.rtt) + ' ms' : ''}
+              <div>
+                Audio {s.audioCodec} ↓ {p ? age(p.audioIn) : '—'} ↑{' '}
+                {p ? age(p.audioOut) : '—'}
+              </div>
+              {s.videoCodec && (
+                <div>
+                  {s.videoCodec} ↓ {p ? age(p.videoIn) : '—'} ↑{' '}
+                  {p ? age(p.videoOut) : '—'}
+                </div>
+              )}
+            </button>
+          )
+        },
       },
       {
         id: 'mediaRoute',
@@ -408,6 +471,21 @@ export function ActiveSessionsPage() {
         role="group"
         aria-label="State"
       >
+        <select
+          aria-label="Media signals"
+          className="h-7 rounded border bg-background px-1 text-xs"
+          value={signal}
+          onChange={(e) => setSignal(e.target.value)}
+        >
+          <option value="">All media</option>
+          <option value="signals">Media signals</option>
+          <option value="audio">Audio gap / one way</option>
+          <option value="video">Video gap</option>
+          <option value="missing">Audio not observed</option>
+          <option value="reconnecting">Reconnecting</option>
+          <option value="hold">On hold</option>
+          <option value="sharing">Screen share</option>
+        </select>
         {filterButton('all', 'All', sessions.length)}
         {filterButton('ringing', 'Ringing', counts.ringing)}
         {filterButton('talking', 'In call', counts.talking)}
@@ -463,7 +541,11 @@ export function ActiveSessionsPage() {
           </span>
         </div>
 
-        <MediaQuality sessions={sessions} />
+        <MediaQuality
+          sessions={visible}
+          selected={monitored}
+          onSelect={monitor}
+        />
         {error ? (
           <div className="mb-3 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
             {error}

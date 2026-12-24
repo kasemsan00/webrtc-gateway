@@ -55,6 +55,7 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		}
 	}
 
+	sess.VideoStage("offer")
 	ctx := context.Background()
 	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,

@@ -38,6 +38,7 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 	s.mu.Lock()
 	client.screenRecoveryV1 = false
 	client.fastDialV1 = false
+	client.applyAgentInfo(msg)
 	client.multiCall = msg.MultiCall
 	client.multiVideo = msg.MultiVideo
 	client.sfuVideo = msg.SFUVideo && msg.MultiVideo
@@ -86,6 +87,7 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	s.recordConnection(client, "registered")
 	s.notifyWSClientChanged("updated", client)
 	token, caps := s.issueDesktopKey(client, msg.DesktopResume)
 	s.mu.Lock()
@@ -97,6 +99,7 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 		ResumeToken: token, Capabilities: caps, FastDialV1: msg.FastDialV1,
 		ScreenRecoveryV1: recovery,
 		Type:             "trunk_resolved",
+		VideoPolicy:      s.registrationPolicy(),
 		TrunkID:          trunk.ID,
 		TrunkPublicID:    trunk.PublicID,
 	})

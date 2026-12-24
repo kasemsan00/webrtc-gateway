@@ -35,6 +35,7 @@ type sipFeedbackSnapshot struct {
 }
 
 type webRTCFeedbackSnapshot struct {
+	reason     string
 	authorized bool
 	ready      bool
 	throttled  bool
@@ -241,6 +242,11 @@ func (s *Session) recordWebRTCFeedbackSent(snapshot webRTCFeedbackSnapshot, sent
 		return
 	}
 	s.mu.Lock()
+	reason := snapshot.reason
+	if reason == "" {
+		reason = "generic"
+	}
+	s.insights.feedback(snapshot.kind+"/"+reason, sentAt)
 	if snapshot.kind == "pli" {
 		s.LastWebRTCPLISent = sentAt
 	}

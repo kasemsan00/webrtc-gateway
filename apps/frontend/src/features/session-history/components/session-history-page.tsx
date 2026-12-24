@@ -1,3 +1,5 @@
+import { issues, results, timing } from '@/features/incidents/model'
+import { ClientBadge } from '@/components/ClientBadge'
 import { RouteCell, RouteFilter } from '@/components/MediaRoute'
 import {
   RiArrowDownLine,
@@ -43,10 +45,10 @@ const DEFAULT_PAGE_SIZE = 20
 
 /** Final states recorded for a call, with the meaning shown to operators. */
 export const SESSION_STATE_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: 'ended', label: 'ended: finished normally' },
+  { value: 'ended', label: 'ended: session closed' },
   { value: 'failed', label: 'failed: setup or media failed' },
   { value: 'unknown', label: 'unknown: gateway lost track' },
-  { value: 'active', label: 'active: still in progress' },
+  { value: 'active', label: 'active: recorded state' },
   { value: 'ringing', label: 'ringing' },
   { value: 'connecting', label: 'connecting' },
   { value: 'incoming', label: 'incoming' },
@@ -55,9 +57,9 @@ export const SESSION_STATE_OPTIONS: Array<{ value: string; label: string }> = [
 
 export const END_REASON_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'hangup', label: 'BYE / hangup (normal end)' },
-  { value: 'busy', label: '486 busy' },
-  { value: 'decline', label: '486 declined by user' },
-  { value: 'no_answer', label: '480 no answer / offline' },
+  { value: 'busy', label: 'Busy' },
+  { value: 'decline', label: 'Declined by user' },
+  { value: 'no_answer', label: 'No answer / offline' },
   { value: 'caller_cancelled', label: 'caller cancelled (CANCEL)' },
   { value: 'outgoing_cancelled', label: 'outgoing cancelled' },
 ]
@@ -116,12 +118,12 @@ export function endReasonView(reason: string): {
     case 'sip_invite_transport_failed':
       return { label: 'INVITE transport failure', variant: 'destructive' }
     case 'busy':
-      return { label: '486 Busy', variant: 'warning' }
+      return { label: 'Busy', variant: 'warning' }
     case 'decline':
-      return { label: '486 Declined', variant: 'warning' }
+      return { label: 'Declined', variant: 'warning' }
     case 'no_answer':
     case 'offline':
-      return { label: '480 No answer', variant: 'destructive' }
+      return { label: 'No answer', variant: 'destructive' }
     case 'caller_cancelled':
       return { label: 'Caller cancelled', variant: 'secondary' }
     case 'outgoing_cancelled':
@@ -195,32 +197,49 @@ export function SessionHistoryPage() {
     [navigate],
   )
 
+  const requestId = useRef(0)
   const load = useCallback(async () => {
+    const request = ++requestId.current
     setRefreshing(true)
     try {
       const res = await fetchSessionHistory({
         page,
         pageSize,
         search: search.q,
+        minSeconds: search.minSeconds,
+        maxSeconds: search.maxSeconds,
+        sipServer: search.sipServer,
+        iceRoute: search.iceRoute,
+        outcome: search.outcome,
+        platform: search.platform,
+        trunk: search.trunk,
+        issue: search.issue,
+        instance: search.instance,
+        clientVersion: search.clientVersion,
+        gatewayVersion: search.gatewayVersion,
+        codec: search.codec,
+        sipCode: search.sipCode,
         direction: search.direction,
         state: search.state,
         endReason: search.endReason,
         mediaRoute: search.mediaRoute,
-        createdAfter: search.from
-          ? bangkokDayBoundsIso(search.from, 'start')
-          : undefined,
-        createdBefore: search.to
-          ? bangkokDayBoundsIso(search.to, 'end')
-          : undefined,
+        createdAfter:
+          search.after ||
+          (search.from ? bangkokDayBoundsIso(search.from, 'start') : undefined),
+        createdBefore:
+          search.before ||
+          (search.to ? bangkokDayBoundsIso(search.to, 'end') : undefined),
       })
+      if (request !== requestId.current) return
       setSessions(res.items)
       setTotal(res.total)
       setError(null)
     } catch (err) {
+      if (request !== requestId.current) return
       setError(err instanceof Error ? err.message : 'Failed to fetch sessions')
     } finally {
-      setRefreshing(false)
-      setInitialLoading(false)
+      if (request === requestId.current) setRefreshing(false)
+      if (request === requestId.current) setInitialLoading(false)
     }
     // filterKey captures every field of `search`.
   }, [page, pageSize, filterKey])
@@ -268,6 +287,11 @@ export function SessionHistoryPage() {
         ),
       },
       {
+        accessorKey: 'clientPlatform',
+        header: 'Client',
+        cell: ({ row }) => <ClientBadge client={row.original} />,
+      },
+      {
         id: 'mediaRoute',
         header: 'Media Route',
         cell: ({ row }) => <RouteCell media={row.original.media} />,
@@ -275,12 +299,37 @@ export function SessionHistoryPage() {
       {
         accessorKey: 'finalState',
         header: 'State',
-        cell: ({ row }) => <StateBadge state={row.original.finalState} />,
+        cell: ({ row }) => (
+          <StateBadge
+            state={
+              row.original.endedAt ? row.original.finalState : 'unverified'
+            }
+          />
+        ),
       },
       {
         accessorKey: 'endReason',
         header: 'Outcome',
-        cell: ({ row }) => <EndReasonBadge reason={row.original.endReason} />,
+        cell: ({ row }) => (
+          <div className="space-y-1">
+            <strong
+              className={
+                row.original.evidence?.outcome === 'failed'
+                  ? 'text-red-600'
+                  : ''
+              }
+            >
+              {results[row.original.evidence?.outcome ?? ''] ?? '—'}
+            </strong>
+            <div className="text-xs">
+              {row.original.evidence?.sipCode}{' '}
+              <EndReasonBadge reason={row.original.endReason} />
+            </div>
+            <div className="text-xs text-amber-700 dark:text-amber-300">
+              {issues(row.original.evidence)}
+            </div>
+          </div>
+        ),
       },
       {
         id: 'call',
@@ -329,7 +378,7 @@ export function SessionHistoryPage() {
       },
       {
         id: 'duration',
-        header: 'Duration',
+        header: 'Total / connected',
         cell: ({ row }) => {
           const seconds = row.original.endedAt
             ? secondsBetween(row.original.createdAt, row.original.endedAt)
@@ -340,6 +389,8 @@ export function SessionHistoryPage() {
               title="From call creation to end (includes ringing)"
             >
               {seconds === null ? '-' : formatDurationSec(seconds)}
+              <br />
+              {timing(row.original.evidence?.answeredAt, row.original.endedAt)}
             </span>
           )
         },
@@ -433,9 +484,9 @@ export function SessionHistoryPage() {
         onChange={(e) =>
           updateSearch({ endReason: e.target.value || undefined })
         }
-        aria-label="Outcome filter"
+        aria-label="Raw end reason"
       >
-        <option value="">Any outcome</option>
+        <option value="">Any end reason</option>
         {END_REASON_OPTIONS.map((o) => (
           <option key={o.value} value={o.value}>
             {o.label}
@@ -447,7 +498,9 @@ export function SessionHistoryPage() {
         <DatePicker
           className="h-7 w-36 text-xs"
           value={search.from ?? ''}
-          onChange={(next) => updateSearch({ from: next || undefined })}
+          onChange={(next) =>
+            updateSearch({ after: undefined, from: next || undefined })
+          }
           placeholder="Start date"
           clearable
           aria-label="Started on or after (Bangkok date)"
@@ -458,7 +511,9 @@ export function SessionHistoryPage() {
         <DatePicker
           className="h-7 w-36 text-xs"
           value={search.to ?? ''}
-          onChange={(next) => updateSearch({ to: next || undefined })}
+          onChange={(next) =>
+            updateSearch({ before: undefined, to: next || undefined })
+          }
           placeholder="End date"
           clearable
           aria-label="Started on or before (Bangkok date)"
@@ -499,6 +554,147 @@ export function SessionHistoryPage() {
       </Header>
 
       <div className="flex-1 overflow-y-auto p-4">
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+          {(
+            [
+              ['outcome', 'Result', results],
+              [
+                'iceRoute',
+                'Last WebRTC path',
+                { relay: 'TURN', direct: 'Direct ICE' },
+              ],
+              [
+                'platform',
+                'Client',
+                {
+                  rust: 'Rust',
+                  electron: 'Electron',
+                  web: 'Web',
+                  ios: 'iOS',
+                  android: 'Android',
+                  unknown: 'Unknown',
+                },
+              ],
+              [
+                'issue',
+                'Media signals',
+                {
+                  any: 'Any signal',
+                  audioGap: 'Audio gap',
+                  videoGap: 'Video gap',
+                  reconnecting: 'Reconnecting',
+                  highRTT: 'RTT >300 ms',
+                },
+              ],
+            ] as const
+          ).map(([key, label, options]) => (
+            <select
+              key={key}
+              className={SELECT_CLASS}
+              aria-label={label}
+              value={search[key] ?? ''}
+              onChange={(e) => updateSearch({ [key]: e.target.value })}
+            >
+              <option value="">{label}</option>
+              {Object.entries(options).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </select>
+          ))}
+          <details className="w-full">
+            <summary className="cursor-pointer text-muted-foreground">
+              Exact filters · Bangkok time · trunk · codec · SIP code · versions{' '}
+              {search.after || search.before ? ' • time range applied' : ''}
+            </summary>
+            <form
+              key={filterKey}
+              className="mt-2 flex flex-wrap items-end gap-2"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const data = new FormData(e.currentTarget)
+                const patch: Partial<SessionsSearch> = {}
+                for (const key of [
+                  'after',
+                  'before',
+                  'minSeconds',
+                  'maxSeconds',
+                  'sipServer',
+                  'trunk',
+                  'instance',
+                  'codec',
+                  'sipCode',
+                  'clientVersion',
+                  'gatewayVersion',
+                ] as const) {
+                  const v = String(data.get(key) ?? '').trim()
+                  patch[key] =
+                    v && (key === 'after' || key === 'before')
+                      ? new Date(
+                          v + (key === 'before' ? ':59.999' : ':00') + '+07:00',
+                        ).toISOString()
+                      : v
+                }
+                if (patch.after) patch.from = undefined
+                if (patch.before) patch.to = undefined
+                updateSearch(patch)
+              }}
+            >
+              {(
+                [
+                  'after',
+                  'before',
+                  'minSeconds',
+                  'maxSeconds',
+                  'sipServer',
+                  'trunk',
+                  'instance',
+                  'codec',
+                  'sipCode',
+                  'clientVersion',
+                  'gatewayVersion',
+                ] as const
+              ).map((key) => {
+                const date = key === 'after' || key === 'before'
+                const v = search[key] ?? ''
+                return (
+                  <label key={key} className="grid gap-1">
+                    {key === 'minSeconds'
+                      ? 'Min total (s)'
+                      : key === 'maxSeconds'
+                        ? 'Max total (s)'
+                        : key}
+                    <input
+                      className={
+                        SELECT_CLASS + ' w-32 ' + (date ? 'min-w-52' : '')
+                      }
+                      name={key}
+                      min={key.endsWith('Seconds') ? '0' : undefined}
+                      type={
+                        date
+                          ? 'datetime-local'
+                          : key.endsWith('Seconds')
+                            ? 'number'
+                            : 'text'
+                      }
+                      defaultValue={
+                        date && v && Number.isFinite(Date.parse(v))
+                          ? new Date(Date.parse(v) + 25200000)
+                              .toISOString()
+                              .slice(0, 16)
+                          : v
+                      }
+                    />
+                  </label>
+                )
+              })}
+              <button className="rounded bg-primary px-3 py-1 text-primary-foreground">
+                Apply
+              </button>
+            </form>
+          </details>
+        </div>
         <p className="mb-3 text-xs text-muted-foreground">
           <strong className="text-foreground tabular-nums">{total}</strong> call
           {total === 1 ? '' : 's'}
@@ -544,7 +740,8 @@ export function SessionHistoryPage() {
               getRowClassName={(sess) =>
                 cn(
                   'hover:bg-muted/50',
-                  (sess.finalState === 'failed' ||
+                  (sess.evidence?.outcome === 'failed' ||
+                    sess.finalState === 'failed' ||
                     sess.finalState === 'unknown') &&
                     'bg-rose-500/5',
                 )

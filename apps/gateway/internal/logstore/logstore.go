@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -459,7 +460,7 @@ func (s *logStore) UpsertSession(ctx context.Context, sess *SessionRecord) error
 			trunk_id = EXCLUDED.trunk_id,
 			trunk_name = COALESCE(NULLIF(EXCLUDED.trunk_name, ''), call_sessions.trunk_name),
 			sip_username = COALESCE(NULLIF(EXCLUDED.sip_username, ''), call_sessions.sip_username),
-			meta = EXCLUDED.meta
+			meta = COALESCE(NULLIF(call_sessions.meta,'null'::jsonb),'{}'::jsonb) || COALESCE(NULLIF(EXCLUDED.meta,'null'::jsonb),'{}'::jsonb)
 	`
 
 	_, err = s.pool.Exec(ctx, query,
@@ -517,7 +518,7 @@ func (s *logStore) UpsertSession(ctx context.Context, sess *SessionRecord) error
 			audio_profile = EXCLUDED.audio_profile,
 			video_profile = EXCLUDED.video_profile,
 			video_rejected = EXCLUDED.video_rejected,
-			meta = EXCLUDED.meta
+			meta = COALESCE(NULLIF(call_sessions.meta,'null'::jsonb),'{}'::jsonb) || COALESCE(NULLIF(EXCLUDED.meta,'null'::jsonb),'{}'::jsonb)
 	`
 
 	_, legacyErr := s.pool.Exec(ctx, legacyQuery,
@@ -1061,7 +1062,42 @@ func buildListSessionsQueries(params SessionListParams) (countSQL, dataSQL strin
 	where := "WHERE 1=1"
 	args := []interface{}{}
 	argIdx := 1
-
+	eq := func(expr, value string) {
+		if value == "" {
+			return
+		}
+		where += fmt.Sprintf(" AND ("+expr+") = $%d", argIdx)
+		args = append(args, value)
+		argIdx++
+	}
+	eq(outcomeSQL, params.Outcome)
+	eq("cs.meta->>'sipServer'", params.SIPServer)
+	for i, value := range []string{params.MinSeconds, params.MaxSeconds} {
+		if n, err := strconv.Atoi(value); err == nil && n >= 0 {
+			op := []string{">=", "<="}[i]
+			where += fmt.Sprintf(" AND EXTRACT(EPOCH FROM (cs.ended_at-cs.created_at)) %s $%d::double precision", op, argIdx)
+			args = append(args, float64(n))
+			argIdx++
+		}
+	}
+	eq("COALESCE(NULLIF(cs.meta->>'clientPlatform',''),'unknown')", params.Platform)
+	eq("cs.trunk_id::text", params.Trunk)
+	eq("cs.meta->>'iceRoute'", params.ICERoute)
+	eq("cs.meta->>'instance'", params.Instance)
+	eq("cs.meta->>'clientVersion'", params.ClientVersion)
+	eq("cs.meta->>'gatewayVersion'", params.GatewayVersion)
+	eq("cs.meta->>'sipCode'", params.SIPCode)
+	if params.Codec != "" {
+		where += fmt.Sprintf(" AND lower($%d::text) IN (lower(cs.meta->>'audioCodec'),lower(cs.meta->>'videoCodec'))", argIdx)
+		args = append(args, params.Codec)
+		argIdx++
+	}
+	switch params.Issue {
+	case "audioGap", "videoGap", "reconnecting", "highRTT":
+		eq("cs.meta->>'"+params.Issue+"'", "true")
+	case "any":
+		where += " AND " + issueSQL
+	}
 	if params.MediaRoute != "" {
 		where += fmt.Sprintf(" AND COALESCE((SELECT CASE WHEN p.actual IN ('direct','relay') THEN p.actual WHEN p.requested='direct PBX' THEN 'pbx' ELSE 'unknown' END FROM sip_call_profiles p WHERE p.session_id=cs.session_id),'unknown')=$%d", argIdx)
 		args = append(args, params.MediaRoute)
@@ -1132,9 +1168,9 @@ func buildListSessionsQueries(params SessionListParams) (countSQL, dataSQL strin
 		       cs.rtp_audio_port, cs.rtp_video_port, cs.rtcp_audio_port, cs.rtcp_video_port,
 		       cs.sip_opus_pt, COALESCE(cs.audio_profile,''), COALESCE(cs.video_profile,''), COALESCE(cs.video_rejected, false),
 		       COALESCE(cs.auth_mode,''), cs.trunk_id, COALESCE(cs.trunk_name,''), COALESCE(cs.sip_username,''),
-		       cs.meta
+		       COALESCE(NULLIF(cs.meta,'null'::jsonb),'{}'::jsonb) || jsonb_build_object('outcome',`+outcomeSQL+`)
 		FROM call_sessions cs%s%s
-		ORDER BY cs.created_at DESC
+		ORDER BY cs.created_at DESC,cs.session_id
 		LIMIT $%d OFFSET $%d
 	`, trunkJoin, where, argIdx, argIdx+1)
 	dataArgs = append(args, params.PageSize, offset)
@@ -1816,6 +1852,28 @@ func (s *logStore) GetDashboardSummary(ctx context.Context, params DashboardSumm
 	}
 	if err := trunkRows.Err(); err != nil {
 		return nil, fmt.Errorf("dashboard trunk rows failed: %w", err)
+	}
+
+	analysisRows, err := s.pool.Query(ctx, `
+ SELECT COALESCE(NULLIF(cs.meta->>'clientPlatform',''),'unknown'), `+outcomeSQL+` AS result,
+ COALESCE(cs.direction,''), COUNT(*),COUNT(*) FILTER (WHERE `+issueSQL+`)
+ FROM call_sessions cs WHERE cs.created_at >= $1 AND cs.created_at < $2
+ GROUP BY 1,2,3 ORDER BY 4 DESC`, params.RangeStartUTC, params.RangeEndUTC)
+	if err != nil {
+		return nil, fmt.Errorf("dashboard results: %w", err)
+	}
+	defer analysisRows.Close()
+	for analysisRows.Next() {
+		var c ClientCount
+		var direction string
+		if err := analysisRows.Scan(&c.Platform, &c.Outcome, &direction, &c.Count, &c.Issues); err != nil {
+			return nil, err
+		}
+		result.Clients = append(result.Clients, c)
+		result.Results = append(result.Results, DashboardTerminalOutcomeCount{Outcome: c.Outcome, Direction: direction, Count: c.Count})
+	}
+	if err := analysisRows.Err(); err != nil {
+		return nil, fmt.Errorf("dashboard terminal outcome rows failed: %w", err)
 	}
 
 	terminalRows, err := s.pool.Query(ctx, `

@@ -1,3 +1,4 @@
+import { PlatformReport } from '@/features/incidents/platform-report'
 import { LiveRoutes } from '@/components/MediaRoute'
 import { Link, useNavigate } from '@tanstack/react-router'
 import {
@@ -102,16 +103,15 @@ const LINE_COLOR = '#06b6d4'
 const PREV_LINE_COLOR = '#06b6d480'
 const BAR_COLOR = '#0ea5e9'
 
-const SUCCESS_STATES = new Set(['ended', 'active'])
-const FAILURE_STATES = new Set(['failed', 'unknown'])
-const IN_PROGRESS_STATES = new Set([
-  'connecting',
-  'new',
-  'incoming',
-  'ringing',
-  'reconnecting',
-])
-
+const SUCCESS_STATES = new Set(['answered'])
+const FAILURE_STATES = new Set(['failed', 'busy', 'no_answer', 'cancelled'])
+const IN_PROGRESS_STATES = new Set(['unverified'])
+function outcomeCounts(data: DashboardSummaryResponse | null) {
+  const map = new Map<string, number>()
+  for (const point of data?.results ?? [])
+    map.set(point.outcome, (map.get(point.outcome) ?? 0) + point.count)
+  return [...map].map(([state, count]) => ({ state, count }))
+}
 type Accent = 'cyan' | 'emerald' | 'amber' | 'violet' | 'sky' | 'rose' | 'slate'
 
 const ACCENT_ICON: Record<Accent, string> = {
@@ -147,6 +147,7 @@ function getTodayBangkokDate() {
 }
 
 function formatNumber(value: number) {
+  if (!Number.isFinite(value)) return '—'
   return new Intl.NumberFormat('en-US').format(value)
 }
 
@@ -296,15 +297,6 @@ export function sessionsRangeSearch(
     ...extra,
   }
 }
-
-const END_REASON_FILTERS = new Set([
-  'busy',
-  'decline',
-  'no_answer',
-  'caller_cancelled',
-  'outgoing_cancelled',
-  'hangup',
-])
 
 const TONE: Record<
   'success' | 'warning' | 'danger' | 'muted',
@@ -558,6 +550,7 @@ function ChartSkeleton() {
 }
 
 function formatUptimeSeconds(seconds: number) {
+  if (!Number.isFinite(seconds)) return '—'
   const total = Math.max(0, Math.floor(seconds))
   const hours = Math.floor(total / 3600)
   const minutes = Math.floor((total % 3600) / 60)
@@ -978,7 +971,7 @@ export function DashboardPage() {
           fetchDashboardSummary({
             period,
             anchorDate: previousAnchorDate(period, anchorDate),
-          }),
+          }).catch(() => null),
         ])
         if (signal?.aborted) return
         setSummary(data)
@@ -1021,7 +1014,7 @@ export function DashboardPage() {
   }, [loadSummary])
 
   // Memoized chart data
-  const stateChartData = useMemo(() => summary?.states ?? [], [summary?.states])
+  const stateChartData = useMemo(() => outcomeCounts(summary), [summary])
   const trunkChartData = useMemo(
     () => summary?.topTrunks ?? [],
     [summary?.topTrunks],
@@ -1031,12 +1024,12 @@ export function DashboardPage() {
     [summary?.directions],
   )
   const terminalOutcomeSummary = useMemo(
-    () => summarizeTerminalOutcomes(summary?.terminalOutcomes ?? []),
-    [summary?.terminalOutcomes],
+    () => summarizeTerminalOutcomes(summary?.results ?? []),
+    [summary?.results],
   )
   const terminalOutcomeChartData = useMemo(
-    () => buildTerminalOutcomeChartData(summary?.terminalOutcomes ?? []),
-    [summary?.terminalOutcomes],
+    () => buildTerminalOutcomeChartData(summary?.results ?? []),
+    [summary?.results],
   )
   const terminalTrunkRows = useMemo(
     () => buildTerminalTrunkRows(summary?.terminalTrunks ?? []),
@@ -1053,8 +1046,8 @@ export function DashboardPage() {
   )
 
   const prevSuccessFailure = useMemo(
-    () => computeSuccessFailure(prevSummary?.states ?? []),
-    [prevSummary?.states],
+    () => computeSuccessFailure(outcomeCounts(prevSummary)),
+    [prevSummary],
   )
   const prevSuccessRate = useMemo(
     () =>
@@ -1070,7 +1063,7 @@ export function DashboardPage() {
   const unknownCount =
     stateChartData.find((s) => s.state === 'unknown')?.count ?? 0
   const prevFailedCount = prevSummary
-    ? (prevSummary.states.find((s) => s.state === 'failed')?.count ?? 0)
+    ? (outcomeCounts(prevSummary).find((s) => s.state === 'failed')?.count ?? 0)
     : undefined
 
   const inboundCount = useMemo(
@@ -1276,6 +1269,9 @@ export function DashboardPage() {
                   title="Overview"
                 />
                 <LiveRoutes />
+                {summary && (
+                  <PlatformReport summary={summary} range={rangeSearch()} />
+                )}
 
                 {showSkeletons ? (
                   <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
@@ -1331,7 +1327,7 @@ export function DashboardPage() {
                         </Link>
                       )}
                       value={`${formatNumber(summary.metrics.registeredTrunks)} / ${formatNumber(summary.metrics.enabledTrunks)}`}
-                      hint="Registered trunks out of enabled trunks. A gap means some enabled trunks failed to register: open Trunks to see the last SIP error."
+                      hint="Registered trunks out of enabled trunks. Check registration policy, connected clients and last errors in Trunks."
                       sub={
                         <>
                           registered / enabled ·{' '}
@@ -1428,9 +1424,9 @@ export function DashboardPage() {
                     />
                     <KpiCard
                       icon={<RiCheckboxCircleLine className="size-4" />}
-                      label="Completed Rate"
+                      label="Answer rate"
                       accent="emerald"
-                      hint="Share of completed sessions (ended or active) versus failed or unknown. In-progress states are excluded."
+                      hint="Answered ÷ closed calls with known result. Includes busy, cancelled and no answer in the denominator. Open and unknown excluded."
                       value={
                         successRate != null
                           ? `${successRate.toFixed(1)}%`
@@ -1438,8 +1434,8 @@ export function DashboardPage() {
                       }
                       sub={
                         <>
-                          Completed: {formatNumber(successFailure.success)} ·
-                          Failed: {formatNumber(successFailure.failure)}
+                          Answered: {formatNumber(successFailure.success)} · Not
+                          answered: {formatNumber(successFailure.failure)}
                         </>
                       }
                       progress={successRate ?? undefined}
@@ -1450,11 +1446,11 @@ export function DashboardPage() {
                     />
                     <KpiCard
                       icon={<RiErrorWarningLine className="size-4" />}
-                      label="Failed Calls"
+                      label="Setup failures"
                       accent="rose"
-                      hint="Calls whose final state is failed. Click to list them with their end reason and SIP Call-ID."
+                      hint="Confirmed setup failures. See Call Sessions for the recorded end reason."
                       value={formatNumber(failedCount)}
-                      sub={<>unknown state: {formatNumber(unknownCount)}</>}
+                      sub={<>unknown result: {formatNumber(unknownCount)}</>}
                       trend={{
                         current: failedCount,
                         previous: prevFailedCount,
@@ -1463,7 +1459,7 @@ export function DashboardPage() {
                       link={(card) => (
                         <Link
                           to="/sessions"
-                          search={rangeSearch({ state: 'failed' })}
+                          search={rangeSearch({ outcome: 'failed' })}
                           className="block h-full"
                         >
                           {card}
@@ -1558,12 +1554,10 @@ export function DashboardPage() {
                       </CardContent>
                     </Card>
 
-                    {/* Session State Breakdown */}
+                    {/* Call results */}
                     <Card>
                       <CardHeader className="pb-0">
-                        <CardTitle className="text-sm">
-                          Session State Breakdown
-                        </CardTitle>
+                        <CardTitle className="text-sm">Call results</CardTitle>
                       </CardHeader>
                       <CardContent className="pt-3">
                         {stateChartData.length === 0 ? (
@@ -1585,7 +1579,7 @@ export function DashboardPage() {
                                   className="cursor-pointer"
                                   onClick={(_data: unknown, index: number) => {
                                     const state = stateChartData[index]?.state
-                                    if (state) openSessions({ state })
+                                    if (state) openSessions({ outcome: state })
                                   }}
                                   label={({
                                     name,
@@ -1598,10 +1592,7 @@ export function DashboardPage() {
                                   {stateChartData.map((entry) => (
                                     <Cell
                                       key={`${entry.state}-${entry.count}`}
-                                      fill={
-                                        STATE_COLORS[entry.state] ??
-                                        STATE_COLORS.unknown
-                                      }
+                                      fill={getStateOutcomeColor(entry.state)}
                                     />
                                   ))}
                                 </Pie>
@@ -1617,10 +1608,11 @@ export function DashboardPage() {
                     <Card className="xl:col-span-2">
                       <CardHeader className="pb-0">
                         <CardTitle className="text-sm">
-                          Session Outcome by State
+                          Results by count
                         </CardTitle>
                         <p className="text-[11px] text-muted-foreground">
-                          Green = completed · Red = failed · Amber = in progress
+                          Green = answered · Red = not answered · Amber = open /
+                          unverified
                         </p>
                       </CardHeader>
                       <CardContent className="pt-3">
@@ -1659,7 +1651,7 @@ export function DashboardPage() {
                                   className="cursor-pointer"
                                   onClick={(_data: unknown, index: number) => {
                                     const state = stateChartData[index]?.state
-                                    if (state) openSessions({ state })
+                                    if (state) openSessions({ outcome: state })
                                   }}
                                 >
                                   {stateChartData.map((entry) => (
@@ -1706,15 +1698,15 @@ export function DashboardPage() {
                       <CardContent className="p-4">
                         <EmptyState
                           icon={<RiServerLine className="size-8" />}
-                          message="No terminal action data in selected range"
+                          message="No call result data in selected range"
                         />
                       </CardContent>
                     </Card>
                   ) : (
                     <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-6">
-                      {terminalOutcomeSummary.slice(0, 6).map((item) => {
+                      {terminalOutcomeSummary.map((item) => {
                         const accent: Accent =
-                          item.key === 'accepted'
+                          item.key === 'answered'
                             ? 'emerald'
                             : item.key === 'no_answer'
                               ? 'rose'
@@ -1728,11 +1720,7 @@ export function DashboardPage() {
                           <Link
                             key={item.key}
                             to="/sessions"
-                            search={rangeSearch(
-                              END_REASON_FILTERS.has(item.key)
-                                ? { endReason: item.key }
-                                : {},
-                            )}
+                            search={rangeSearch({ outcome: item.key })}
                             className="block"
                             title={`List ${item.label} calls`}
                           >
@@ -1758,7 +1746,7 @@ export function DashboardPage() {
                                 <p className="mt-1.5 text-xs text-muted-foreground">
                                   {item.sipStatusCode
                                     ? `SIP ${item.sipStatusCode}`
-                                    : 'WS/SIP terminal action'}
+                                    : 'View matching calls'}
                                 </p>
                               </CardContent>
                             </Card>
@@ -1778,11 +1766,11 @@ export function DashboardPage() {
                   </div>
                 ) : summary ? (
                   <div className="grid gap-4 xl:grid-cols-2">
-                    {/* SIP Terminal Outcomes by Direction */}
+                    {/* Call results by direction */}
                     <Card>
                       <CardHeader className="pb-0">
                         <CardTitle className="text-sm">
-                          SIP Terminal Outcomes by Direction
+                          Call results by direction
                         </CardTitle>
                       </CardHeader>
                       <CardContent className="pt-3">
@@ -1822,10 +1810,7 @@ export function DashboardPage() {
                                     if (!entry) return
                                     const reason = entry.outcome?.toLowerCase()
                                     openSessions({
-                                      endReason:
-                                        reason && END_REASON_FILTERS.has(reason)
-                                          ? reason
-                                          : undefined,
+                                      outcome: reason,
                                       direction:
                                         entry.direction === 'inbound' ||
                                         entry.direction === 'outbound'

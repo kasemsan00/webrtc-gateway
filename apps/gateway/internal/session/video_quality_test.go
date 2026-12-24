@@ -1,6 +1,7 @@
 package session
 
 import (
+	"net"
 	"testing"
 	"time"
 )
@@ -27,6 +28,9 @@ func TestVideoIngressValidation(t *testing.T) {
 	s.noteVideoInRawRTP(p)
 	s.noteUplinkRTP("video", len(p), true, 1, 1)
 	v := s.VideoQualityCounters()
+	if v.Downlink.Read.Packets != 2 || v.Downlink.Written.Frames != 1 || v.Uplink.Read.Frames != 1 || v.Uplink.Written.Packets != 0 {
+		t.Fatalf("unexpected checkpoints %+v", v)
+	}
 	if v.BadRTP != 6 || v.BadRTCP != 2 || v.UnexpectedPT != 1 || v.In.Frames != 1 || v.Out.Frames != 1 {
 		t.Fatalf("%+v", v)
 	}
@@ -38,5 +42,31 @@ func TestVideoFrameGap(t *testing.T) {
 	}
 	if g.count.Load() != 1 {
 		t.Fatal(g.count.Load())
+	}
+}
+
+type failedVideoTrack struct{ VideoEgressTrack }
+
+func (failedVideoTrack) Write([]byte) (int, error) { return 0, net.ErrClosed }
+
+func TestVideoPathWriteOutcomes(t *testing.T) {
+	s := &Session{VideoTrack: failedVideoTrack{}}
+	data := testRTP(123, true, []byte{0x41, 1})
+	if _, err := s.WriteVideoToWebRTC(data); err == nil {
+		t.Fatal("expected track error")
+	}
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	conn, err := net.ListenUDP("udp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	pkt := heldUplinkVideo{conn: conn, addr: *conn.LocalAddr().(*net.UDPAddr), data: data, marker: true, rtpTS: 123}
+	s.deliverUplinkVideo(pkt)
+	conn.Close()
+	s.deliverUplinkVideo(pkt)
+	q := s.VideoQualityCounters()
+	if q.Downlink.WriteErrors != 1 || q.Downlink.Written.Packets != 0 || q.Uplink.WriteErrors != 1 || q.Uplink.Written.Packets != 1 || q.Uplink.Written.Frames != 1 || q.Uplink.Written.LastMarkerMs <= 0 {
+		t.Fatalf("write outcomes %+v", q)
 	}
 }

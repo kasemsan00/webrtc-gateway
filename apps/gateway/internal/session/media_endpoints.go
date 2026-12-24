@@ -98,6 +98,7 @@ func (s *Session) SetAsteriskEndpoints(audioAddr, videoAddr *net.UDPAddr) {
 	videoDestBecameReady := s.AsteriskVideoAddr == nil && videoAddr != nil
 	s.AsteriskAudioAddr = audioAddr
 	s.AsteriskVideoAddr = videoAddr
+	s.wakeFirstVideoLocked()
 	if videoDestBecameReady && s.sipVideoDestReadyAt.IsZero() {
 		s.sipVideoDestReadyAt = time.Now()
 	}
@@ -188,6 +189,7 @@ func (s *Session) UpdateAsteriskVideoEndpointFromRTP(remoteAddr *net.UDPAddr) {
 	// If no endpoint set yet, set it directly
 	if s.AsteriskVideoAddr == nil {
 		s.AsteriskVideoAddr = cloneUDPAddr(remoteAddr)
+		s.wakeFirstVideoLocked()
 		s.UpdatedAt = now
 		updatedVideoEndpoint = true
 		kickUplink = true
@@ -461,6 +463,7 @@ func (s *Session) ResetMediaState() {
 	s.uplinkKeyframeKickOnFirstSIPRTCP = false
 	s.remoteVideoSSRCLearnedAt = time.Time{}
 	s.sipFarEndVideoSeenUnixNano.Store(0)
+	s.wakeFirstVideoLocked()
 	s.sipVideoDestReadyAt = time.Time{}
 	s.bridgedPeerAnsweredAt = time.Time{}
 	s.PendingBrowserKeyframeRequest = false

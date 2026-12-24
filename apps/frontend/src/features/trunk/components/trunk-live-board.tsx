@@ -1,3 +1,4 @@
+import { TrunkClients, Readiness } from './trunk-clients'
 import {
   RiAndroidFill,
   RiAppleFill,
@@ -158,7 +159,7 @@ const STATUS_META: Record<
   dialing: { tone: 'dialing', label: 'Dialing out', icon: RiPhoneFill },
   incoming: { tone: 'incoming', label: 'Incoming call', icon: RiPhoneFill },
   busy: { tone: 'talking', label: 'In call', icon: RiUserVoiceFill },
-  online: { tone: 'online', label: 'Online', icon: RiCheckboxCircleFill },
+  online: { tone: 'online', label: 'Registered', icon: RiCheckboxCircleFill },
   error: { tone: 'error', label: 'Register failed', icon: RiErrorWarningFill },
   offline: { tone: 'offline', label: 'Offline', icon: RiWifiOffLine },
   disabled: { tone: 'offline', label: 'Disabled', icon: RiForbidLine },
@@ -208,7 +209,7 @@ const TILES: Array<{
   {
     filter: 'online',
     tone: 'online',
-    label: 'Online',
+    label: 'Registered',
     icon: RiCheckboxCircleFill,
     value: (summary) => summary.online,
     suffix: (summary) => `/ ${summary.trunks}`,
@@ -318,7 +319,7 @@ function SummaryTiles({
 }
 
 const LEGEND: Array<{ tone: Tone; label: string }> = [
-  { tone: 'online', label: 'Online' },
+  { tone: 'online', label: 'Registered' },
   { tone: 'dialing', label: 'Dialing out' },
   { tone: 'incoming', label: 'Incoming' },
   { tone: 'talking', label: 'In call' },
@@ -475,7 +476,9 @@ function ScreenShareBadge({
             dotClass,
           )}
         />
-        <span className={cn('relative inline-flex size-2 rounded-full', dotClass)} />
+        <span
+          className={cn('relative inline-flex size-2 rounded-full', dotClass)}
+        />
       </span>
       <RiCastFill className="size-3.5" aria-hidden />
       {label}
@@ -860,7 +863,9 @@ function CallFlow({
         <div className="order-last col-span-3 flex flex-col gap-1 md:order-none md:col-span-1">
           <LinkCell
             tone={tone}
-            flowing={ringing || call.phase === 'reconnecting' ? 'dashed' : 'solid'}
+            flowing={
+              ringing || call.phase === 'reconnecting' ? 'dashed' : 'solid'
+            }
             reverse={inbound}
             className="order-none col-span-1 w-full"
           >
@@ -990,6 +995,12 @@ function ActiveLane({
           >
             {row.trunk.username}@{row.trunk.domain} {row.trunk.rtpProfile}
           </p>
+          {row.clients.some(
+            (c) =>
+              c.clientPlatform &&
+              !['ios', 'android'].includes(c.clientPlatform),
+          ) && <TrunkClients clients={row.clients} />}
+          <Readiness trunk={row.trunk} clients={row.clients} />
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 md:justify-between md:pl-4.5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1142,6 +1153,10 @@ function CompactTrunkCard({
           {meta.label}
         </span>
         <ConnectedChip row={row} />
+        {row.clients.some(
+          (c) =>
+            c.clientPlatform && !['ios', 'android'].includes(c.clientPlatform),
+        ) && <TrunkClients clients={row.clients} />}
         <MultiStreamChip active={row.multiVideoReady} />
         {trunk.isDefault ? (
           <span className="rounded-full border px-1.5 text-[11px] text-muted-foreground">
@@ -1149,6 +1164,7 @@ function CompactTrunkCard({
           </span>
         ) : null}
       </div>
+      <Readiness trunk={trunk} clients={row.clients} />
       {status === 'error' && trunk.lastError ? (
         <ErrorLine message={trunk.lastError} />
       ) : null}

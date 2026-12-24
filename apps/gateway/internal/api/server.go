@@ -26,6 +26,7 @@ import (
 
 // Server represents the HTTP/WebSocket API server
 type Server struct {
+	wsHistory     []connectionRecord
 	MediaPolicies *policy.Cache
 	desktopLeases map[string]*desktopLease // protected by mu
 
@@ -126,9 +127,10 @@ type SIPCallMaker interface {
 
 // WSClient represents a WebSocket client connection
 type WSClient struct {
-	fastDialV1 bool // protected by Server.mu
-	screenRecoveryV1 bool // per device socket, protected by Server.mu
-	desktopKey [32]byte
+	lastMessage, lastPong time.Time
+	fastDialV1            bool // protected by Server.mu
+	screenRecoveryV1      bool // per device socket, protected by Server.mu
+	desktopKey            [32]byte
 
 	conn            *websocket.Conn
 	clientID        string // UUID assigned at connect, stable across session assignment
@@ -150,7 +152,9 @@ type WSClient struct {
 	publicOnly      bool                 // true for unauthenticated /ws-public clients
 	agentOnly       bool                 // true for /ws-agent clients; JWT is optional
 	agentDeviceOnly bool                 // true for JWT /ws-agent-device clients
-	devicePlatform  string               // android|ios from upgrade query when present
+	clientInfo      session.ClientInfo
+	legacyNative    bool
+	devicePlatform  string // android|ios from upgrade query when present
 }
 
 func (c *WSClient) isAgentPresence() bool {
@@ -159,11 +163,17 @@ func (c *WSClient) isAgentPresence() bool {
 
 // WSMessage represents a WebSocket message
 type WSMessage struct {
-	FastDialV1    bool                 `json:"fastDialV1,omitempty"`
-	ScreenRecoveryV1 bool `json:"screenRecoveryV1,omitempty"`
-	DesktopResume bool                 `json:"desktopResume,omitempty"`
-	ResumeToken   string               `json:"resumeToken,omitempty"`
-	Capabilities  *desktopCapabilities `json:"capabilities,omitempty"`
+	ClientPlatform   string               `json:"clientPlatform,omitempty"`
+	ClientVersion    string               `json:"clientVersion,omitempty"`
+	ClientOS         string               `json:"clientOS,omitempty"`
+	VideoPolicy      *keyframePolicy      `json:"videoPolicy,omitempty"`
+	VideoMetricsV1   bool                 `json:"videoMetricsV1,omitempty"`
+	ClientVideo      *session.ClientVideo `json:"clientVideo,omitempty"`
+	FastDialV1       bool                 `json:"fastDialV1,omitempty"`
+	ScreenRecoveryV1 bool                 `json:"screenRecoveryV1,omitempty"`
+	DesktopResume    bool                 `json:"desktopResume,omitempty"`
+	ResumeToken      string               `json:"resumeToken,omitempty"`
+	Capabilities     *desktopCapabilities `json:"capabilities,omitempty"`
 
 	RequestID    string          `json:"requestId,omitempty"`
 	Type         string          `json:"type"`
@@ -490,6 +500,7 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/gateway/instances", s.handleListGatewayInstances).Methods("GET", "OPTIONS")
 		api.HandleFunc("/session-directory", s.handleListSessionDirectory).Methods("GET", "OPTIONS")
 		api.HandleFunc("/public-accounts", s.handleListPublicAccounts).Methods("GET", "OPTIONS")
+		api.HandleFunc("/ws-clients/history", s.listConnectionHistory).Methods("GET", "OPTIONS")
 		api.HandleFunc("/ws-clients", s.handleListWSClients).Methods("GET", "OPTIONS")
 		api.HandleFunc("/ws-clients/stream", s.handleWSClientsStream).Methods("GET", "OPTIONS")
 		api.HandleFunc("/dashboard", s.handleDashboard).Methods("GET", "OPTIONS")
@@ -497,6 +508,7 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dashboard/summary", s.handleDashboardSummary).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sip-servers", s.handleMedia).Methods("GET", "POST", "PUT", "OPTIONS")
 		api.HandleFunc("/sip-call-profile", s.handleCallProfile).Methods("GET", "OPTIONS")
+		api.HandleFunc("/config/keyframes", s.handleKeyframes).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/config", s.handleGetConfig).Methods("GET", "OPTIONS")
 		api.HandleFunc("/client-diagnostics", s.handleClientDiagnostics).Methods("POST", "OPTIONS")
 		api.HandleFunc("/trunks", s.handleListTrunks).Methods("GET", "OPTIONS")

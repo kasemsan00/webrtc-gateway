@@ -221,6 +221,7 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	s.notifySessionStateChange(sess, session.StateConnecting)
 	sess.SetCallInfo("outbound", from, destination, inviteReq.CallID().Value())
 
+	sess.VideoStage("invite")
 	fmt.Printf("[%s] Making outbound call to %s\n", sess.ID, destination)
 
 	// Send INVITE using TransactionRequest for proper response handling
@@ -293,6 +294,9 @@ func (s *Server) awaitOutboundInvite(
 			if res == nil {
 				continue
 			}
+			if res.StatusCode >= 200 && (authenticated || (res.StatusCode != 401 && res.StatusCode != 407)) {
+				sess.SetInviteResult(res.StatusCode)
+			}
 
 			s.logEvent(&logstore.Event{
 				Timestamp:     time.Now(),
@@ -330,6 +334,7 @@ func (s *Server) awaitOutboundInvite(
 				continue
 
 			case res.IsSuccess():
+				sess.VideoStage("ok")
 				if err := s.completeOutboundInvite200(ctx, inviteReq, res, sess, params, dialogCSeq, authenticated); err != nil {
 					return false, err
 				}

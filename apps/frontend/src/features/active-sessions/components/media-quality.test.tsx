@@ -59,6 +59,8 @@ it('only polls the selected session, discards stale replies and stops on hangup'
     await Promise.resolve()
   })
   expect(screen.getByText(/36.0 ms/)).toBeTruthy()
+  expect(screen.getAllByText(/Jitter N.A/)).toHaveLength(2)
+  expect(screen.getAllByText(/N.A lost/)).toHaveLength(2)
   expect(screen.queryByText(/99.0 ms/)).toBeNull()
   await act(async () => {
     await vi.advanceTimersByTimeAsync(3100)

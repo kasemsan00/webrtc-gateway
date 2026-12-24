@@ -1,3 +1,5 @@
+import { issues } from '@/features/incidents/model'
+import { Link } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { routeReason } from './media-route-reason'
 import {
@@ -150,6 +152,8 @@ export function RouteFilter({
   )
 }
 export function LiveRoutes() {
+  const [alerts, setAlerts] = useState<Array<{ id: string; label: string }>>([])
+  const [at, setAt] = useState('')
   const [counts, set] = useState<Record<Route, number>>()
   const [failed, fail] = useState(false)
   useEffect(() => {
@@ -163,6 +167,12 @@ export function LiveRoutes() {
         for (const s of sessions) totals[routeKey(s.media)]++
         if (!done) {
           set(totals)
+          setAt(new Date().toLocaleTimeString())
+          setAlerts(
+            sessions
+              .filter((s) => issues(s.pulse))
+              .map((s) => ({ id: s.id, label: issues(s.pulse) })),
+          )
           fail(false)
         }
       } catch {
@@ -185,7 +195,9 @@ export function LiveRoutes() {
           <MediaRouteHelp />
         </div>
         <span className="font-normal text-muted-foreground">
-          {failed ? 'Update unavailable' : 'Every 15s'}
+          {failed
+            ? 'Update unavailable · last sample ' + at
+            : 'Every 15s · ' + at}
         </span>
       </div>
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
@@ -204,6 +216,25 @@ export function LiveRoutes() {
           </div>
         ))}
       </div>
+      {counts && (
+        <div className="mt-3 flex max-h-36 flex-wrap items-center gap-3 overflow-auto text-xs">
+          <b>{alerts.length} calls with sampled signals</b>
+          {alerts.map((a) => (
+            <Link
+              key={a.id}
+              className="text-amber-700 underline dark:text-amber-300"
+              to="/sessions/$sessionId"
+              params={{ sessionId: a.id }}
+              search={{ tab: 'stats' }}
+            >
+              {a.id} · {a.label}
+            </Link>
+          ))}
+          <Link to="/active-sessions" className="ml-auto underline">
+            Monitor live calls
+          </Link>
+        </div>
+      )}
     </section>
   )
 }

@@ -137,16 +137,18 @@ func (t *rtpJitterTracker) observe(seq uint16, ts uint32, arrivalNs int64, clock
 }
 
 type liveMediaMetrics struct {
-	inGaps, outGaps               frameGaps
-	badRTP, badRTCP, unexpectedPT atomic.Uint64
-	videoInPackets                atomic.Uint64
-	videoInBytes                  atomic.Uint64
-	videoInFrames                 atomic.Uint64
-	videoInLost                   atomic.Uint64
-	videoInJitterUs               atomic.Uint64
-	videoInLastAt                 atomic.Int64
-	videoInRRSeen                 atomic.Bool
-	videoInTracker                rtpJitterTracker
+	sipRead, sipWritten            videoCheckpoint
+	webWriteErrors, sipWriteErrors atomic.Uint64
+	inGaps, outGaps                frameGaps
+	badRTP, badRTCP, unexpectedPT  atomic.Uint64
+	videoInPackets                 atomic.Uint64
+	videoInBytes                   atomic.Uint64
+	videoInFrames                  atomic.Uint64
+	videoInLost                    atomic.Uint64
+	videoInJitterUs                atomic.Uint64
+	videoInLastAt                  atomic.Int64
+	videoInRRSeen                  atomic.Bool
+	videoInTracker                 rtpJitterTracker
 
 	videoOutPackets  atomic.Uint64
 	videoOutBytes    atomic.Uint64

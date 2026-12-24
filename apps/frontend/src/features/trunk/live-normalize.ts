@@ -146,6 +146,10 @@ export function normalizeWSClient(raw: unknown): WSClient {
     activeCalls: num(r.activeCalls),
     presenceMode: str(r.presenceMode),
     devicePlatform: str(r.devicePlatform),
+    clientPlatform: str(r.clientPlatform) || str(r.devicePlatform),
+    clientInferred: bool(r.clientInferred),
+    clientVersion: str(r.clientVersion),
+    clientOS: str(r.clientOS),
     agentTrunkRefCount: num(r.agentTrunkRefCount),
   }
 }

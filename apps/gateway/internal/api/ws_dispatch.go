@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"webrtc-sip-gateway/internal/session"
 	"webrtc-sip-gateway/internal/telemetry"
@@ -47,6 +48,12 @@ func (s *Server) handleWSMessage(client *WSClient, message []byte) {
 	}
 
 	switch msg.Type {
+	case "video_metrics":
+		if client != nil && (client.agentOnly || client.agentDeviceOnly) && msg.ClientVideo != nil && s.clientOwnsSession(client, msg.SessionID) {
+			if sess, ok := s.sessionMgr.GetSession(msg.SessionID); ok {
+				sess.RecordClientVideo(*msg.ClientVideo, time.Now())
+			}
+		}
 	case "offer":
 		s.handleWSoffer(client, msg)
 	case "ice":
@@ -117,7 +124,7 @@ func (s *Server) allowAgentDeviceWSMessage(client *WSClient, msg WSMessage) (boo
 			return true, ""
 		}
 		return s.agentClientCanAccessSession(client, msg)
-	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
+	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "video_metrics", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
 		return s.agentClientCanAccessSession(client, msg)
 	case "resume":
 		return s.agentDeviceCanResume(client, msg)
@@ -137,7 +144,7 @@ func (s *Server) allowAgentWSMessage(client *WSClient, msg WSMessage) (bool, str
 			return true, ""
 		}
 		return s.agentClientCanAccessSession(client, msg)
-	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
+	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "video_metrics", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
 		return s.agentClientCanAccessSession(client, msg)
 	case "resume":
 		return s.desktopCanResume(client, msg)

@@ -163,6 +163,8 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	defer conn.Close()
 
 	client := &WSClient{
+		clientInfo:      requestClientInfo(r),
+		legacyNative:    agentOnly && r.UserAgent() == "" && r.Header.Get("Origin") == "",
 		conn:            conn,
 		clientID:        uuid.NewString(),
 		send:            make(chan []byte, 256),
@@ -191,6 +193,7 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 		releaseMobileAccount()
 		releaseMobileAccount = nil
 	}
+	s.recordConnection(client, "connected")
 	s.notifyWSClientChanged("connected", client)
 	_ = telemetry.Log(req.Context(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "websocket", Name: "websocket.connected", Outcome: "success", Reason: "none"})
 
@@ -207,6 +210,9 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	conn.SetReadLimit(maxMessageSize)
 	conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
+		s.mu.Lock()
+		client.lastPong = time.Now()
+		s.mu.Unlock()
 		if s.config.DebugWebSocket {
 			fmt.Printf("[WebSocket] 🏓 Received native pong from client (sessionID=%s)\n", client.sessionID)
 		}
@@ -219,6 +225,9 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	for {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
+			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				disconnectReason = "connection_lost"
+			}
 			switch {
 			case errors.Is(err, websocket.ErrReadLimit):
 				disconnectReason = "read_limit_exceeded"
@@ -232,6 +241,9 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 			break
 		}
 
+		s.mu.Lock()
+		client.lastMessage = time.Now()
+		s.mu.Unlock()
 		s.handleWSMessage(client, message)
 	}
 
@@ -239,6 +251,7 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	// Cleanup can involve BYE/CANCEL/UNREGISTER network I/O; keeping the client
 	// indexed until that work completes lets a closed agent remain an incoming
 	// call recipient and can leave trunk refcounts stale after a reconnect.
+	s.recordConnection(client, disconnectReason)
 	s.detachWSClient(client)
 
 	// Agent presence cleanup may hang up calls and unregister the trunk. The

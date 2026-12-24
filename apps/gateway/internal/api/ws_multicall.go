@@ -2,7 +2,6 @@ package api
 
 import (
 	"strings"
-
 )
 
 // bindClientSession records per-call ownership while retaining sessionID for
@@ -12,7 +11,6 @@ func (s *Server) bindClientSession(client *WSClient, sessionID string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if client.ownedSessionIDs == nil {
 		client.ownedSessionIDs = make(map[string]struct{})
 	}
@@ -20,6 +18,15 @@ func (s *Server) bindClientSession(client *WSClient, sessionID string) {
 	delete(client.pendingIncoming, sessionID)
 	client.sessionID = sessionID
 	s.wsClients[sessionID] = client
+	info := client.connectionInfo()
+	s.mu.Unlock()
+	s.recordConnection(client, "session_bound")
+	if s.sessionMgr != nil {
+		if sess, ok := s.sessionMgr.GetSession(sessionID); ok {
+			sess.SetClientInfo(info)
+			sess.SetGatewayInstance(s.gatewayConfig.InstanceID)
+		}
+	}
 }
 
 func (s *Server) unbindClientSession(client *WSClient, sessionID string) {

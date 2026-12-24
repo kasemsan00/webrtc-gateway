@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+	"webrtc-sip-gateway/internal/session"
 
 	"github.com/gorilla/mux"
 
@@ -13,21 +14,23 @@ import (
 
 // SessionHistoryResponse represents a call session entry for REST responses
 type SessionHistoryResponse struct {
-	Media       *sessionMedia `json:"media,omitempty"`
-	SessionID   string        `json:"sessionId"`
-	CreatedAt   string        `json:"createdAt"`
-	UpdatedAt   string        `json:"updatedAt"`
-	EndedAt     string        `json:"endedAt,omitempty"`
-	Direction   string        `json:"direction"`
-	FromURI     string        `json:"fromUri"`
-	ToURI       string        `json:"toUri"`
-	SIPCallID   string        `json:"sipCallId"`
-	FinalState  string        `json:"finalState"`
-	EndReason   string        `json:"endReason"`
-	AuthMode    string        `json:"authMode,omitempty"`
-	TrunkID     *int64        `json:"trunkId,omitempty"`
-	TrunkName   string        `json:"trunkName,omitempty"`
-	SIPUsername string        `json:"sipUsername,omitempty"`
+	session.ClientInfo
+	Evidence    map[string]any `json:"evidence,omitempty"`
+	Media       *sessionMedia  `json:"media,omitempty"`
+	SessionID   string         `json:"sessionId"`
+	CreatedAt   string         `json:"createdAt"`
+	UpdatedAt   string         `json:"updatedAt"`
+	EndedAt     string         `json:"endedAt,omitempty"`
+	Direction   string         `json:"direction"`
+	FromURI     string         `json:"fromUri"`
+	ToURI       string         `json:"toUri"`
+	SIPCallID   string         `json:"sipCallId"`
+	FinalState  string         `json:"finalState"`
+	EndReason   string         `json:"endReason"`
+	AuthMode    string         `json:"authMode,omitempty"`
+	TrunkID     *int64         `json:"trunkId,omitempty"`
+	TrunkName   string         `json:"trunkName,omitempty"`
+	SIPUsername string         `json:"sipUsername,omitempty"`
 }
 
 // SessionHistoryListResponse represents a paginated list of call sessions
@@ -82,6 +85,7 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 	params := logstore.SessionListParams{
+		SIPServer: q.Get("sipServer"), MinSeconds: q.Get("minSeconds"), MaxSeconds: q.Get("maxSeconds"), ICERoute: q.Get("iceRoute"), Platform: q.Get("platform"), Outcome: q.Get("outcome"), Trunk: q.Get("trunk"), Issue: q.Get("issue"), Codec: q.Get("codec"), Instance: q.Get("instance"), GatewayVersion: q.Get("gatewayVersion"), ClientVersion: q.Get("clientVersion"), SIPCode: q.Get("sipCode"),
 		MediaRoute:    route,
 		Page:          page,
 		PageSize:      pageSize,
@@ -108,6 +112,7 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 	items := make([]SessionHistoryResponse, 0, len(result.Items))
 	for _, sess := range result.Items {
 		items = append(items, SessionHistoryResponse{
+			ClientInfo: session.ClientInfoFromMeta(sess.Meta), Evidence: safeEvidence(sess.Meta),
 			Media:       profiles[sess.SessionID],
 			SessionID:   sess.SessionID,
 			CreatedAt:   sess.CreatedAt.Format(time.RFC3339),
@@ -138,34 +143,37 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 // live session facts. Internal metadata (including account keys and secrets)
 // is never returned through this API.
 type SessionOverviewResponse struct {
-	SessionID       string `json:"sessionId"`
-	CreatedAt       string `json:"createdAt,omitempty"`
-	UpdatedAt       string `json:"updatedAt,omitempty"`
-	EndedAt         string `json:"endedAt,omitempty"`
-	Direction       string `json:"direction,omitempty"`
-	FromURI         string `json:"fromUri,omitempty"`
-	ToURI           string `json:"toUri,omitempty"`
-	SIPCallID       string `json:"sipCallId,omitempty"`
-	FinalState      string `json:"finalState,omitempty"`
-	EndReason       string `json:"endReason,omitempty"`
-	AuthMode        string `json:"authMode,omitempty"`
-	TrunkID         *int64 `json:"trunkId,omitempty"`
-	TrunkName       string `json:"trunkName,omitempty"`
-	SIPUsername     string `json:"sipUsername,omitempty"`
-	RTPAudioPort    int    `json:"rtpAudioPort,omitempty"`
-	RTPVideoPort    int    `json:"rtpVideoPort,omitempty"`
-	RTCPAudioPort   int    `json:"rtcpAudioPort,omitempty"`
-	RTCPVideoPort   int    `json:"rtcpVideoPort,omitempty"`
-	SIPOpusPT       int    `json:"sipOpusPt,omitempty"`
-	AudioProfile    string `json:"audioProfile,omitempty"`
-	VideoProfile    string `json:"videoProfile,omitempty"`
-	VideoRejected   bool   `json:"videoRejected"`
-	LiveState       string `json:"liveState,omitempty"`
-	LiveDurationSec int64  `json:"liveDurationSec,omitempty"`
+	session.ClientInfo
+	Evidence        map[string]any `json:"evidence,omitempty"`
+	SessionID       string         `json:"sessionId"`
+	CreatedAt       string         `json:"createdAt,omitempty"`
+	UpdatedAt       string         `json:"updatedAt,omitempty"`
+	EndedAt         string         `json:"endedAt,omitempty"`
+	Direction       string         `json:"direction,omitempty"`
+	FromURI         string         `json:"fromUri,omitempty"`
+	ToURI           string         `json:"toUri,omitempty"`
+	SIPCallID       string         `json:"sipCallId,omitempty"`
+	FinalState      string         `json:"finalState,omitempty"`
+	EndReason       string         `json:"endReason,omitempty"`
+	AuthMode        string         `json:"authMode,omitempty"`
+	TrunkID         *int64         `json:"trunkId,omitempty"`
+	TrunkName       string         `json:"trunkName,omitempty"`
+	SIPUsername     string         `json:"sipUsername,omitempty"`
+	RTPAudioPort    int            `json:"rtpAudioPort,omitempty"`
+	RTPVideoPort    int            `json:"rtpVideoPort,omitempty"`
+	RTCPAudioPort   int            `json:"rtcpAudioPort,omitempty"`
+	RTCPVideoPort   int            `json:"rtcpVideoPort,omitempty"`
+	SIPOpusPT       int            `json:"sipOpusPt,omitempty"`
+	AudioProfile    string         `json:"audioProfile,omitempty"`
+	VideoProfile    string         `json:"videoProfile,omitempty"`
+	VideoRejected   bool           `json:"videoRejected"`
+	LiveState       string         `json:"liveState,omitempty"`
+	LiveDurationSec int64          `json:"liveDurationSec,omitempty"`
 }
 
 func overviewFromRecord(record *logstore.SessionRecord) SessionOverviewResponse {
 	return SessionOverviewResponse{
+		ClientInfo: session.ClientInfoFromMeta(record.Meta), Evidence: safeEvidence(record.Meta),
 		SessionID: record.SessionID, CreatedAt: record.CreatedAt.Format(time.RFC3339), UpdatedAt: record.UpdatedAt.Format(time.RFC3339),
 		EndedAt: formatOptionalTime(record.EndedAt), Direction: record.Direction, FromURI: record.FromURI, ToURI: record.ToURI,
 		SIPCallID: record.SIPCallID, FinalState: record.FinalState, EndReason: record.EndReason, AuthMode: record.AuthMode,
@@ -209,6 +217,8 @@ func (s *Server) handleGetSessionOverview(w http.ResponseWriter, r *http.Request
 	overview := overviewFromRecord(record)
 	if s.sessionMgr != nil {
 		if active, ok := s.sessionMgr.GetSession(sessionID); ok {
+			active.AddCallEvidence(overview.Evidence)
+			overview.ClientInfo = active.ClientInfo()
 			overview.LiveState = string(active.GetState())
 			overview.LiveDurationSec = int64(time.Since(active.CreatedAt).Seconds())
 		}
@@ -532,4 +542,14 @@ func (s *Server) handleListSessionStats(w http.ResponseWriter, r *http.Request) 
 	s.respondJSON(w, http.StatusOK, StatsListResponse{
 		Items: items, Total: result.Total, Page: result.Page, PageSize: result.PageSize,
 	})
+}
+
+func safeEvidence(m map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, k := range []string{"sipServer", "iceRoute", "highRTT", "answeredAt", "cause", "decision", "sipCode", "outcome", "instance", "gatewayVersion", "audioGap", "videoGap", "reconnecting", "audioCodec", "videoCodec"} {
+		if v, ok := m[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
 }

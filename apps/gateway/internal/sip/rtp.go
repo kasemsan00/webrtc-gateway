@@ -642,6 +642,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			}
 		}
 	})
+	reorderBuf.OnRelease = sess.ObserveVideoRelease
 	if sess.VideoReorderPacing > 0 {
 		reorderBuf.SetPacing(sess.VideoReorderPacing)
 	}
@@ -970,6 +971,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 				rBuf, rRel, rDrop, rTO := reorderBuf.GetStats()
 				rPend := reorderBuf.Pending()
+				sess.VideoQueue(rPend, rDrop, rTO)
 				fmt.Printf("[%s] 📊 SIP→WebRTC video stats: packets=%d gaps=%d missing=%d ooo=%d dup=%d reorder(buf=%d rel=%d drop=%d to=%d pend=%d skip=%d) keyframeAge=%s\n",
 					sess.ID, packetCount, seqGapEvents, seqGapPackets, seqOutOfOrder, seqDuplicates,
 					rBuf, rRel, rDrop, rTO, rPend, reorderBuf.SkipEventCount(), keyframeAge)

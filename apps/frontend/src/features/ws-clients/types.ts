@@ -1,5 +1,11 @@
 // apps/frontend/src/features/ws-clients/types.ts
-export interface WSClient {
+import type { ClientInfo } from '@/components/ClientBadge'
+
+export interface WSClient extends ClientInfo {
+  callStates?: Record<string, string>
+  sessionIds?: string[]
+  lastMessage?: string
+  lastPong?: string
   clientId: string
   sessionId?: string
   connectedAt: string
@@ -46,4 +52,27 @@ export function resolveWSClientCapabilities(
   if (client.multiCall) caps.push('multi-call')
   if (client.multiVideo) caps.push('multi-video')
   return caps
+}
+
+export function ownedCalls(c: WSClient) {
+  return [
+    ...new Set(
+      c.sessionIds?.length ? c.sessionIds : c.sessionId ? [c.sessionId] : [],
+    ),
+  ]
+}
+export function hasCall(c: WSClient) {
+  return (
+    (c.activeCalls ?? 0) > 0 ||
+    (ownedCalls(c).length > 0 &&
+      [
+        'incall',
+        'active',
+        'ringing',
+        'connecting',
+        'calling',
+        'incoming',
+        'reconnecting',
+      ].includes(c.callState ?? ''))
+  )
 }

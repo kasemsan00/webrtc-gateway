@@ -13,6 +13,9 @@ import (
 )
 
 func (s *Server) sendWSMessage(client *WSClient, msg WSMessage) {
+	if msg.SessionID != "" && (msg.Type == "answer" || msg.Type == "state") && (client.agentOnly || client.agentDeviceOnly) {
+		msg.VideoMetricsV1 = true
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		log.Printf("Failed to marshal message: %v", err)
@@ -56,6 +59,7 @@ func (s *Server) logTerminalAction(sess *session.Session, action string, sipStat
 	if sess == nil {
 		return
 	}
+	sess.SetDecision(reason)
 	_, _, _, sipCallID := sess.GetCallInfo()
 	data := map[string]interface{}{
 		"sessionId": sess.ID,
@@ -200,6 +204,9 @@ func (s *Server) upsertSessionDirectory(ctx context.Context, sessionID string) {
 
 func (s *Server) buildSessionMeta(sess *session.Session, source string) map[string]interface{} {
 	meta := map[string]interface{}{"source": source}
+	if sess != nil {
+		sess.AddCallEvidence(meta)
+	}
 	if sess != nil {
 		authMode, accountKey, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
 		if authMode != "" {

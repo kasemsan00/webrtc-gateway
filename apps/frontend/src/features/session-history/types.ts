@@ -1,4 +1,7 @@
-export interface SessionHistory {
+import type { Evidence } from '@/features/incidents/model'
+import type { ClientInfo } from '@/components/ClientBadge'
+export interface SessionHistory extends ClientInfo {
+  evidence?: Evidence
   media?: import('@/components/MediaRoute').Profile
   sessionId: string
   createdAt: string
@@ -24,6 +27,21 @@ export interface SessionHistoryListResponse {
 }
 
 export interface SessionHistoryListParams {
+  sipServer?: string
+  minSeconds?: string
+  maxSeconds?: string
+  iceRoute?: string
+  outcome?: string
+  platform?: string
+  trunk?: string
+  issue?: string
+  instance?: string
+  clientVersion?: string
+  gatewayVersion?: string
+  codec?: string
+  sipCode?: string
+  after?: string
+  before?: string
   mediaRoute?: string
   page?: number
   pageSize?: number

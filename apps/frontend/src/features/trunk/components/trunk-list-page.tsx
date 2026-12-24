@@ -19,7 +19,13 @@ import type {
   VisibilityState,
 } from '@tanstack/react-table'
 
-import { formatCallCodecs, type LiveFilter } from '@/features/trunk/live-board'
+import { TrunkClients, Readiness } from './trunk-clients'
+import type { WSClient } from '@/features/ws-clients/types'
+import {
+  formatCallCodecs,
+  groupClientsByTrunk,
+  type LiveFilter,
+} from '@/features/trunk/live-board'
 import type {
   CreateTrunkPayload,
   TestIncomingPushChannel,
@@ -100,6 +106,7 @@ const DEFAULT_PAGE_SIZE = 20
 const TRUNK_TABLE_COLUMN_TOGGLES = [
   { id: 'id', label: 'ID' },
   { id: 'name', label: 'Name', locked: true },
+  { id: 'client', label: 'Client' },
   { id: 'inUseBy', label: 'In Use By' },
   { id: 'register', label: 'Registration' },
   { id: 'lastError', label: 'Last error' },
@@ -144,7 +151,7 @@ function formatDestinations(destinations?: Array<string>) {
 
 function formatInUseBy(trunk: Pick<Trunk, 'in_use_by' | 'inUseBy'>) {
   const value = trunk.in_use_by ?? trunk.inUseBy
-  return <Badge variant="success">{value ? value : 'Not in use'}</Badge>
+  return value ? <Badge variant="success">{value}</Badge> : <span>—</span>
 }
 
 export function isPushContactReady(trunk: Trunk) {
@@ -1033,6 +1040,7 @@ export function TrunkListPage() {
           </LiveBoardErrorBoundary>
         ) : (
           <TrunkTable
+            clients={liveData.clientsError ? null : liveData.clients}
             codecsByTrunkId={codecsByTrunkId}
             trunks={trunks}
             columnVisibility={columnVisibility}
@@ -1588,6 +1596,7 @@ export function TrunkListPage() {
 }
 
 function TrunkTable({
+  clients,
   codecsByTrunkId,
   trunks,
   columnVisibility,
@@ -1599,6 +1608,7 @@ function TrunkTable({
   onSoftDelete,
   onRestore,
 }: {
+  clients: Array<WSClient> | null
   codecsByTrunkId: Map<number, Array<string>>
   trunks: Array<Trunk>
   columnVisibility: VisibilityState
@@ -1610,6 +1620,10 @@ function TrunkTable({
   onSoftDelete: (trunk: Trunk) => void
   onRestore: (trunk: Trunk) => void
 }) {
+  const clientsByTrunk = useMemo(
+    () => clients && groupClientsByTrunk(clients),
+    [clients],
+  )
   const columns = useMemo<Array<ColumnDef<Trunk>>>(
     () => [
       {
@@ -1625,6 +1639,31 @@ function TrunkTable({
         enableHiding: false,
         cell: ({ row }) => (
           <span className="font-medium">{row.original.name}</span>
+        ),
+      },
+      {
+        id: 'client',
+        header: 'Client',
+        cell: ({ row }) => (
+          <>
+            {' '}
+            <TrunkClients
+              clients={
+                clientsByTrunk
+                  ? (clientsByTrunk.get(row.original.id) ?? [])
+                  : null
+              }
+              lastPlatform={row.original.lastOnlinePlatform}
+            />
+            <Readiness
+              trunk={row.original}
+              clients={
+                clientsByTrunk
+                  ? (clientsByTrunk.get(row.original.id) ?? [])
+                  : null
+              }
+            />
+          </>
         ),
       },
       {
@@ -1833,7 +1872,16 @@ function TrunkTable({
         ),
       },
     ],
-    [codecsByTrunkId, onEdit, onRegister, onRestore, onSoftDelete, onTestPush, onUnregister],
+    [
+      clientsByTrunk,
+      codecsByTrunkId,
+      onEdit,
+      onRegister,
+      onRestore,
+      onSoftDelete,
+      onTestPush,
+      onUnregister,
+    ],
   )
 
   return (

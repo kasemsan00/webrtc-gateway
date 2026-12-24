@@ -121,6 +121,9 @@ func (s *Server) logSessionSnapshot(ctx context.Context, sess *session.Session, 
 func buildSessionMeta(sess *session.Session, source string) map[string]interface{} {
 	meta := map[string]interface{}{"source": source}
 	if sess != nil {
+		sess.AddCallEvidence(meta)
+	}
+	if sess != nil {
 		authMode, accountKey, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
 		if authMode != "" {
 			meta["authMode"] = authMode

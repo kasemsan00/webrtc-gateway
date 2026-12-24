@@ -10,6 +10,7 @@ import (
 // heldUplinkVideo is one WebRTC→SIP packet waiting to learn whether it is
 // the last slice of its RTP timestamp.
 type heldUplinkVideo struct {
+	readAt      time.Time
 	conn        *net.UDPConn
 	addr        net.UDPAddr
 	data        []byte
@@ -190,10 +191,13 @@ func (s *Session) maybeLogFIRIDRSlice(payload []byte, ts uint32, marker bool) {
 // is right. There is no queue, pacing, or IDR delay. data is copied because
 // the WebRTC read buffer is reused.
 func (s *Session) sendUplinkVideo(conn *net.UDPConn, addr *net.UDPAddr, data []byte, keyframe bool, rtpTS uint32, packetCount int) {
+	s.sendUplinkVideoAt(conn, addr, data, keyframe, rtpTS, packetCount, time.Time{})
+}
+func (s *Session) sendUplinkVideoAt(conn *net.UDPConn, addr *net.UDPAddr, data []byte, keyframe bool, rtpTS uint32, packetCount int, readAt time.Time) {
 	if s == nil || conn == nil || addr == nil || len(data) == 0 {
 		return
 	}
-	next := heldUplinkVideo{
+	next := heldUplinkVideo{readAt: readAt,
 		conn:        conn,
 		addr:        *addr,
 		data:        append([]byte(nil), data...),
@@ -233,11 +237,16 @@ func (s *Session) deliverUplinkVideo(pkt heldUplinkVideo) {
 		return
 	}
 	if _, err := pkt.conn.WriteToUDP(pkt.data, &pkt.addr); err != nil {
+		s.liveMedia.sipWriteErrors.Add(1)
 		if pkt.packetCount <= 5 {
 			fmt.Printf("[%s] Error forwarding video to Asterisk: %v\n", s.ID, err)
 		}
 		return
 	}
+	if !pkt.readAt.IsZero() {
+		s.insights.up.add(time.Since(pkt.readAt))
+	}
+	s.liveMedia.sipWritten.record(pkt.marker)
 	if !nonH264 {
 		s.observeUplinkParameterSets(pkt.data, payload, pkt.rtpTS, pkt.marker, keyframe, time.Now())
 	}

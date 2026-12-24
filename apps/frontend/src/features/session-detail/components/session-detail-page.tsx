@@ -1,3 +1,5 @@
+import { CaseReview } from './case-review'
+import { ClientBadge } from '@/components/ClientBadge'
 import {
   RiArrowLeftLine,
   RiArrowRightLine,
@@ -219,6 +221,10 @@ function TabToolbar({
 
 export function SessionDetailPage() {
   const { sessionId } = useParams({ from: '/sessions/$sessionId' })
+  return <Detail key={sessionId} />
+}
+function Detail() {
+  const { sessionId } = useParams({ from: '/sessions/$sessionId' })
   const search = useSearch({ from: '/sessions/$sessionId' })
   const navigate = useNavigate()
   const tab: SessionDetailTab = search.tab ?? 'overview'
@@ -394,7 +400,9 @@ function sessionDurationSec(overview: SessionOverview, now: number) {
   if (overview.endedAt)
     return secondsBetween(overview.createdAt, overview.endedAt)
   if (overview.liveDurationSec !== undefined) return overview.liveDurationSec
-  return secondsBetween(overview.createdAt, null, now)
+  return overview.liveState
+    ? secondsBetween(overview.createdAt, null, now)
+    : null
 }
 
 function SessionSummaryBar({
@@ -423,7 +431,10 @@ function SessionSummaryBar({
       </div>
     ) : null
   }
-  const state = overview.liveState || overview.finalState || 'unknown'
+  const state =
+    overview.liveState ||
+    (overview.endedAt ? overview.finalState : 'unverified') ||
+    'unknown'
   const duration = sessionDurationSec(overview, now)
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-border bg-muted/20 px-4 py-2 text-xs">
@@ -553,6 +564,7 @@ function OverviewTab({
   return (
     <div className="space-y-3">
       <TabToolbar onRefresh={onRefresh} refreshing={loading} />
+      <CaseReview key={overview.sessionId} overview={overview} />
       {error ? (
         <ErrorBanner error={`${error} (showing last loaded data)`} />
       ) : null}
@@ -567,7 +579,9 @@ function OverviewTab({
               'State',
               overview.liveState
                 ? `${overview.liveState} (live)`
-                : overview.finalState,
+                : overview.endedAt
+                  ? overview.finalState
+                  : 'Unverified · recorded as ' + overview.finalState,
               'Live state while the call runs; final state once it ended',
             ],
             [
@@ -604,6 +618,7 @@ function OverviewTab({
                 overview.trunkName
               ),
             ],
+            ['Client platform', <ClientBadge client={overview} detail />],
             ['SIP username', overview.sipUsername],
             [
               'Auth mode',

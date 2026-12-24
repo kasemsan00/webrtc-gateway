@@ -36,11 +36,13 @@ func loadReorderTimeout() time.Duration {
 
 // reorderEntry holds a buffered RTP packet with metadata.
 type reorderEntry struct {
+	entered    time.Time
 	data       []byte
 	isKeyframe bool
 }
 
 type reorderWrite struct {
+	entered    time.Time
 	data       []byte
 	isKeyframe bool
 	paced      bool
@@ -63,17 +65,19 @@ type reorderSkip struct {
 //   - Packets too far ahead force-flush the gap
 //   - Skip callbacks fire only for unrecovered gaps (after timeout/force-flush)
 type VideoReorderBuffer struct {
-	mu      sync.Mutex
-	emitMu  sync.Mutex
-	packets map[uint16]*reorderEntry
-	nextSeq uint16
-	hasBase bool
-	sessID  string
-	writeFn func(data []byte, isKeyframe bool)
-	onSkip  func(skipped int, fromSeq, toSeq uint16)
-	pace    time.Duration
-	timer   *time.Timer
-	closed  bool
+	// Set before the first Push. Includes the synchronous release callback.
+	OnRelease func(time.Duration)
+	mu        sync.Mutex
+	emitMu    sync.Mutex
+	packets   map[uint16]*reorderEntry
+	nextSeq   uint16
+	hasBase   bool
+	sessID    string
+	writeFn   func(data []byte, isKeyframe bool)
+	onSkip    func(skipped int, fromSeq, toSeq uint16)
+	pace      time.Duration
+	timer     *time.Timer
+	closed    bool
 
 	// Stats (read under mu)
 	Buffered   int64 // packets inserted into buffer (not immediate flush)
@@ -143,6 +147,9 @@ func (b *VideoReorderBuffer) writeLocked(writes []reorderWrite) {
 		}
 		if b.writeFn != nil {
 			b.writeFn(w.data, w.isKeyframe)
+			if b.OnRelease != nil && !w.entered.IsZero() {
+				b.OnRelease(time.Since(w.entered))
+			}
 		}
 	}
 }
@@ -197,7 +204,7 @@ func (b *VideoReorderBuffer) pushCollect(seq uint16, data []byte, isKeyframe boo
 		b.nextSeq = seq + 1
 		b.hasBase = true
 		b.Released++
-		writes = append(writes, reorderWrite{data: pkt, isKeyframe: isKeyframe})
+		writes = append(writes, reorderWrite{entered: time.Now(), data: pkt, isKeyframe: isKeyframe})
 		return writes, nil
 	}
 
@@ -206,7 +213,7 @@ func (b *VideoReorderBuffer) pushCollect(seq uint16, data []byte, isKeyframe boo
 	switch {
 	case offset == 0:
 		// Exactly the next expected packet: flush immediately, then any that were waiting.
-		writes = append(writes, reorderWrite{data: pkt, isKeyframe: isKeyframe})
+		writes = append(writes, reorderWrite{entered: time.Now(), data: pkt, isKeyframe: isKeyframe})
 		b.Released++
 		b.nextSeq++
 		b.flushConsecutiveLocked(&writes)
@@ -214,7 +221,7 @@ func (b *VideoReorderBuffer) pushCollect(seq uint16, data []byte, isKeyframe boo
 	case offset < 0x8000 && offset < reorderWindowSize:
 		// Ahead of nextSeq but within window: buffer it.
 		if _, exists := b.packets[seq]; !exists {
-			b.packets[seq] = &reorderEntry{data: pkt, isKeyframe: isKeyframe}
+			b.packets[seq] = &reorderEntry{entered: time.Now(), data: pkt, isKeyframe: isKeyframe}
 			b.Buffered++
 			b.resetTimerLocked()
 		}
@@ -224,7 +231,7 @@ func (b *VideoReorderBuffer) pushCollect(seq uint16, data []byte, isKeyframe boo
 		newBase := seq - reorderWindowSize/2
 		b.forceFlushToLocked(newBase, &writes, &skips)
 		if _, exists := b.packets[seq]; !exists {
-			b.packets[seq] = &reorderEntry{data: pkt, isKeyframe: isKeyframe}
+			b.packets[seq] = &reorderEntry{entered: time.Now(), data: pkt, isKeyframe: isKeyframe}
 			b.Buffered++
 		}
 		b.flushConsecutiveLocked(&writes)
@@ -271,7 +278,7 @@ func (b *VideoReorderBuffer) noteOldLocked(seq uint16, pkt []byte, isKeyframe bo
 		b.oldRunPackets = b.oldRunPackets[:0]
 	}
 	b.oldLast = seq
-	b.oldRunPackets = append(b.oldRunPackets, reorderWrite{data: pkt, isKeyframe: isKeyframe})
+	b.oldRunPackets = append(b.oldRunPackets, reorderWrite{entered: time.Now(), data: pkt, isKeyframe: isKeyframe})
 	if len(b.oldRunPackets) < reorderRebaseRun {
 		return
 	}
@@ -309,7 +316,7 @@ func (b *VideoReorderBuffer) flushConsecutiveLocked(writes *[]reorderWrite) {
 			break
 		}
 		delete(b.packets, b.nextSeq)
-		*writes = append(*writes, reorderWrite{data: entry.data, isKeyframe: entry.isKeyframe, paced: true})
+		*writes = append(*writes, reorderWrite{entered: entry.entered, data: entry.data, isKeyframe: entry.isKeyframe, paced: true})
 		b.Released++
 		b.nextSeq++
 	}
@@ -329,7 +336,7 @@ func (b *VideoReorderBuffer) forceFlushToLocked(target uint16, writes *[]reorder
 		entry, ok := b.packets[b.nextSeq]
 		if ok {
 			delete(b.packets, b.nextSeq)
-			*writes = append(*writes, reorderWrite{data: entry.data, isKeyframe: entry.isKeyframe, paced: true})
+			*writes = append(*writes, reorderWrite{entered: entry.entered, data: entry.data, isKeyframe: entry.isKeyframe, paced: true})
 			b.Released++
 		} else {
 			skipped++
@@ -475,7 +482,7 @@ func (b *VideoReorderBuffer) Drain() {
 		entry, ok := b.packets[b.nextSeq]
 		if ok {
 			delete(b.packets, b.nextSeq)
-			writes = append(writes, reorderWrite{data: entry.data, isKeyframe: entry.isKeyframe})
+			writes = append(writes, reorderWrite{entered: entry.entered, data: entry.data, isKeyframe: entry.isKeyframe})
 			b.Released++
 		}
 		b.nextSeq++

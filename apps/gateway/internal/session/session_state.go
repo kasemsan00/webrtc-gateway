@@ -32,6 +32,9 @@ func (s *Session) SetState(state SessionState) {
 	s.State = state
 	now := time.Now()
 	s.UpdatedAt = now
+	if state == StateReconnecting {
+		s.incident.reconnecting = true
+	}
 	if state == StateActive && s.answeredAt.IsZero() {
 		s.answeredAt = now
 	}

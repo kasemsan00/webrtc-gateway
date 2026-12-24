@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { fetchSessionLiveDiagnostics } from '../services/active-sessions-api'
 import type { ActiveSession, SessionLiveDiagnostics } from '../types'
+import { VideoPaths } from '@/components/VideoPaths'
 import { RouteCell, routeKey } from '@/components/MediaRoute'
 
 const streams = ['audioIn', 'audioOut', 'videoIn', 'videoOut'] as const
@@ -35,8 +36,18 @@ function rate(
   return (((now - then) * multiplier) / elapsed).toFixed(1)
 }
 
-export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
-  const [id, select] = useState('')
+export function MediaQuality({
+  sessions,
+  selected,
+  onSelect,
+}: {
+  sessions: Array<ActiveSession>
+  selected?: string
+  onSelect?: (id: string) => void
+}) {
+  const [localId, setLocal] = useState('')
+  const id = selected ?? localId
+  const select = onSelect ?? setLocal
   const current = sessions.find((s) => s.id === id)
   const [[stats, previous], setStats] = useState<
     [SessionLiveDiagnostics?, SessionLiveDiagnostics?]
@@ -76,6 +87,7 @@ export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
     typeof n === 'number' && Number.isFinite(n) ? n.toFixed(1) + ' ms' : '—'
   return (
     <section
+      id="monitor"
       aria-label="Media Quality"
       className="mb-4 rounded-lg border p-3 text-sm"
     >
@@ -104,6 +116,11 @@ export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
         </select>
         {current && <RouteCell media={current.media} />}
       </div>
+      <p className="my-2 text-xs text-muted-foreground">
+        Filtered calls · ↓ SIP to app · ↑ App to SIP · — no sample. Gap =
+        previously seen RTP silent for 8s, excluding known hold. Check mute,
+        silence suppression and camera state.
+      </p>
       {current &&
         (failed ? (
           <p role="status">Diagnostics unavailable. Retrying…</p>
@@ -112,7 +129,19 @@ export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
         ) : (
           <>
             <p className="my-2 text-xs text-muted-foreground">
-              WebRTC RTT {ms(data.transport.rttMs)} · {data.videoCodec || '—'} ·{' '}
+              WebRTC RTT {ms(data.transport.rttMs)} · {data.audioCodec || '—'} /{' '}
+              {data.videoCodec || '—'} · ICE{' '}
+              {data.transport.iceConnectionState || '—'} · WebRTC{' '}
+              {data.transport.route === 'relay'
+                ? 'TURN'
+                : data.transport.route || 'unknown'}{' '}
+              {data.transport.localProtocol} ·{' '}
+              {data.held
+                ? 'Local hold'
+                : data.remoteHeld
+                  ? 'Remote hold'
+                  : 'No reported hold'}{' '}
+              ·{' '}
               {current.screenShareActive ? 'Sharing screen' : 'No screen share'}{' '}
               · Updated {new Date(data.sampledAt).toLocaleTimeString()}
             </p>
@@ -123,6 +152,9 @@ export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
                 {data.videoQuality.unexpectedPt}
               </p>
             )}
+            <VideoPaths
+              samples={[{ time: data.sampledAtMs, quality: data.videoQuality }]}
+            />
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {streams.map((name, i) => {
                 const stream = data[name]
@@ -136,7 +168,8 @@ export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
                       {['Audio in', 'Audio out', 'Video in', 'Video out'][i]}
                     </strong>
                     <div>
-                      {stream.packets} packets · {stream.lost} lost
+                      {stream.packets} packets ·{' '}
+                      {name.startsWith('audio') ? 'N/A' : stream.lost} lost
                     </div>
                     <div>
                       {rate(stream.bytes, prior?.bytes, elapsed, 8)} kbps{' '}
@@ -153,7 +186,16 @@ export function MediaQuality({ sessions }: { sessions: Array<ActiveSession> }) {
                         </>
                       )}
                     </div>
-                    <div>Jitter {ms(stream.jitterMs)}</div>
+                    <div>
+                      Jitter{' '}
+                      {name.startsWith('audio') ? 'N/A' : ms(stream.jitterMs)}
+                    </div>
+                    <div>
+                      Last RTP{' '}
+                      {stream.lastPacketAt
+                        ? new Date(stream.lastPacketAt).toLocaleTimeString()
+                        : '—'}
+                    </div>
                     {stream.width && stream.height ? (
                       <div>
                         {stream.width} × {stream.height}

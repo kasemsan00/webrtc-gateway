@@ -73,6 +73,7 @@ func (s *Server) collectSessionStats(timestamp time.Time, sessions []*session.Se
 			VideoRTCPRR: snapshot.VideoRTCPRR, VideoRTCPSR: snapshot.VideoRTCPSR,
 			LastPLISentAt: snapshot.LastPLISentAt, LastKeyframeAt: snapshot.LastKeyframeAt,
 			Data: map[string]interface{}{
+				"pulse":             active.MediaPulse(timestamp, true),
 				"videoQuality":      active.VideoQualityCounters(),
 				"mediaForwardReady": snapshot.MediaForwardOK, "videoRecoveryActive": snapshot.VideoRecoveryOn,
 			},

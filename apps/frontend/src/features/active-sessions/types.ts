@@ -1,6 +1,9 @@
+import type { Pulse } from '@/features/incidents/model'
+import type { ClientInfo } from '@/components/ClientBadge'
 import type { Profile } from '@/components/MediaRoute'
 
-export interface ActiveSession {
+export interface ActiveSession extends ClientInfo {
+  pulse?: Pulse
   media?: Profile
   id: string
   state: string
@@ -82,7 +85,13 @@ export interface SessionLiveDiagnostics {
   sampledAtMs: number
   audioCodec?: string
   videoCodec?: string
-  videoQuality?: { badRtp: number; badRtcp: number; unexpectedPt: number }
+  videoQuality?: {
+    badRtp: number
+    badRtcp: number
+    unexpectedPt: number
+    downlink?: unknown
+    uplink?: unknown
+  }
   videoIn: LiveMediaStreamStats
   videoOut: LiveMediaStreamStats
   audioIn: LiveMediaStreamStats

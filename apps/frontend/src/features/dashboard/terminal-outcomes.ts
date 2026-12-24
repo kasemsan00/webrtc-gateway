@@ -5,6 +5,11 @@ import type {
 
 export const TERMINAL_OUTCOME_LABELS: Record<string, string> = {
   accepted: 'Accepted',
+  answered: 'Answered',
+  failed: 'Setup failed',
+  cancelled: 'Cancelled',
+  unknown: 'Unknown result',
+  unverified: 'Open / unverified',
   busy: 'Declined / Busy',
   decline: 'Declined / Busy',
   no_answer: 'No Answer / Offline',
@@ -15,6 +20,10 @@ export const TERMINAL_OUTCOME_LABELS: Record<string, string> = {
 }
 
 export const TERMINAL_OUTCOME_COLORS: Record<string, string> = {
+  answered: '#22c55e',
+  failed: '#ef4444',
+  unverified: '#d97706',
+  cancelled: '#64748b',
   accepted: '#22c55e',
   busy: '#f59e0b',
   decline: '#f59e0b',
@@ -75,7 +84,17 @@ export function summarizeTerminalOutcomes(
 export function buildTerminalOutcomeChartData(
   points: Array<DashboardSummaryTerminalOutcomePoint>,
 ) {
-  return points.map((point) => ({
+  const groups = new Map<string, DashboardSummaryTerminalOutcomePoint>()
+  for (const point of points) {
+    const key = JSON.stringify([
+      point.direction,
+      point.outcome,
+      point.sipStatusCode,
+    ])
+    const old = groups.get(key)
+    groups.set(key, { ...point, count: (old?.count ?? 0) + point.count })
+  }
+  return Array.from(groups.values()).map((point) => ({
     ...point,
     outcomeLabel: formatTerminalOutcomeLabel(point.outcome),
     directionLabel: point.direction || 'unknown',

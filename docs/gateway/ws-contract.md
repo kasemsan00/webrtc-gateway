@@ -327,3 +327,32 @@ Omit role for existing camera recovery. Re-negotiate after reconnect.
 On negotiated desktop and device calls, the H.264 normalizer and the separate screen downlink
 use elapsed time for an RTP jump more than 500 ms ahead of wall time. This protects
 playout across cached IDR replay. Other clients retain their existing clocks.
+
+## Optional agent video metrics v1
+
+An answer or state carrying `videoMetricsV1: true` enables the owning agent or agent-device socket to send `{"type":"video_metrics","sessionId":"…","clientVideo":{"policy":"adaptive"}}`. Policy is fixed2, fixed5 or adaptive. No acknowledgement. Send at most one per second. The server ignores reports within 750 ms of the last accepted sample. Public clients cannot publish. The latest sample is untrusted diagnostic data only, persisted with call_stats.data.videoQuality.insights. No routing or feedback decisions depend on the submitted payload.
+
+Optional client fields use the ClientVideo schema. Capture, EncodeFPS, DecodeFPS and RenderFPS are frames/s. Available and Target are bps. FirstDecoded, FirstRendered and FirstHD are milliseconds since the client saw the session, with decode observed at polling resolution. BufferMs is cumulative jitter buffer delay per emitted frame. FrameGap is the maximum observed callback interval, and Rendered counts callbacks. FrozenMs is cumulative. Other counts are cumulative on the selected video stream. Missing fields mean unavailable. Never send SDP, device labels, addresses or credentials.
+
+### Agent keyframe policy
+
+The gateway adds `videoPolicy: { keyframeMode: "fixed2", revision: 1 }` to
+`trunk_resolved` on /ws-agent and /ws-agent-device. A missing policy, an
+unknown preset or an unavailable database falls back to Fixed 2s. Revision
+zero indicates a gateway fallback. Older clients can ignore the field.
+
+Browser SDK 0.1.54 with `outboundKeyframePolicy.fromGateway` enabled snapshots
+the preset for each outgoing video call. `fixed2` and `fixed5` request a
+keyframe every 2 or 5 seconds after startup. `adaptive` disables periodic
+requests and keeps event recovery, including Electron's decoder stall
+detector. Startup and deduplication settings remain client-side.
+
+Admin Settings uses GET and PUT /api/config/keyframes with the admin bearer
+credential. PUT accepts the saved revision and one of the three keyframeMode
+values. Reload after a 409. All instances using this database share the
+setting. Re-register clients to pick up changes. Existing timers stay active.
+
+Android SDK 0.1.37 uses the same presets on incoming and outgoing agent calls.
+With videoMetricsV1 in the answer, its video_metrics clientVideo object includes
+platform `android`, Keys (decoded keyframes) and TxKeys (encoded keyframes)
+when provided by WebRTC. Legacy Electron samples omit platform.

@@ -526,8 +526,12 @@ func mergeSessionSnapshot(existing, incoming *SessionRecord) *SessionRecord {
 	if merged.SIPUsername == "" {
 		merged.SIPUsername = existing.SIPUsername
 	}
-	if merged.Meta == nil && existing.Meta != nil {
-		merged.Meta = cloneMap(existing.Meta)
+	if len(existing.Meta) > 0 {
+		combined := cloneMap(existing.Meta)
+		for k, v := range merged.Meta {
+			combined[k] = v
+		}
+		merged.Meta = combined
 	}
 	return &merged
 }

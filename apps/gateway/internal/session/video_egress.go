@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 )
@@ -27,7 +28,12 @@ func (s *Session) WriteVideoToWebRTC(data []byte) (int, error) {
 	}
 	n, err := track.Write(data)
 	if err == nil && n > 0 {
+		if s.insights.firstWrite.Load() == 0 {
+			s.insights.firstWrite.CompareAndSwap(0, time.Now().UnixMilli())
+		}
 		s.noteVideoInRawRTP(data)
+	} else if err != nil {
+		s.liveMedia.webWriteErrors.Add(1)
 	}
 	return n, err
 }

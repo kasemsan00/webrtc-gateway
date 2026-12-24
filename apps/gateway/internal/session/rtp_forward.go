@@ -114,6 +114,13 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 		}
 
 		packetCount++
+		var readAt time.Time
+		if kind == "video" {
+			readAt = time.Now()
+			if packetCount == 1 {
+				s.insights.firstTx.CompareAndSwap(0, readAt.UnixMilli())
+			}
+		}
 		if kind == "video" {
 			now := time.Now()
 			browserRTP++
@@ -148,6 +155,9 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 		}
 		isH264Video := kind == "video" && videoCodec == VideoCodecH264
 
+		if isH264Video && packetCount == 1 {
+			s.waitForFirstVideoDestination(100 * time.Millisecond)
+		}
 		if isH264Video && s.GetSIPVideoPacketizationMode() == 0 && !s.WebRTCMode0FallbackToMode1() {
 			decision := mode0Reassembler.push(packet)
 			packet = decision.packet
@@ -388,6 +398,10 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 			if holdUplinkVideoUntilIDR(uplinkOpen, isKeyframe) {
 				s.mu.Unlock()
 				heldUntilIDR++
+				s.insights.held.Add(1)
+				if heldUntilIDR == 1 {
+					s.insights.gateStart.CompareAndSwap(0, time.Now().UnixMilli())
+				}
 				if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
 					fmt.Printf("[%s] holding WebRTC→SIP %s video until uplink keyframe (held=%d)\n", s.ID, videoCodec, heldUntilIDR)
 				}
@@ -559,6 +573,10 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 						go s.SendBrowserPLIImmediate("picture_size_change")
 					}
 					heldUntilIDR++
+					s.insights.held.Add(1)
+					if heldUntilIDR == 1 {
+						s.insights.gateStart.CompareAndSwap(0, time.Now().UnixMilli())
+					}
 					if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
 						fmt.Printf("[%s] holding WebRTC→SIP video until uplink IDR (held=%d kind=stap-a)\n", s.ID, heldUntilIDR)
 					}
@@ -620,6 +638,7 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 
 						if out, err := nalPacket.Marshal(); err == nil {
 							if destAddr != nil && conn != nil {
+								s.insights.repacked.Add(1)
 								pendingWrites = append(pendingWrites, out)
 								if packetCount <= 3 || (s.debugVideoPackets && packetCount <= 50) {
 									fmt.Printf("[%s] 📤 De-aggregated STAP-A NAL #%d type=%d (Seq=%d, Size=%d, Marker=%v)\n",
@@ -638,7 +657,7 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 				// the next timestamp, so one IDR stays one access unit.
 				if stapaForwarded {
 					for _, w := range pendingWrites {
-						s.sendUplinkVideo(conn, destAddr, w, false, stapaTS, packetCount)
+						s.sendUplinkVideoAt(conn, destAddr, w, false, stapaTS, packetCount, readAt)
 					}
 				} else if containsIDR {
 					fmt.Printf("[%s] 🔑 KEYFRAME (STAP-A IDR) held in video packet #%d - Asterisk endpoint not set yet\n", s.ID, packetCount)
@@ -652,6 +671,10 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 					go s.SendBrowserPLIImmediate("picture_size_change")
 				}
 				heldUntilIDR++
+				s.insights.held.Add(1)
+				if heldUntilIDR == 1 {
+					s.insights.gateStart.CompareAndSwap(0, time.Now().UnixMilli())
+				}
 				if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
 					fmt.Printf("[%s] holding WebRTC→SIP video until uplink IDR (held=%d nal=%d)\n", s.ID, heldUntilIDR, nalType)
 				}
@@ -689,7 +712,9 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 			}
 
 			if redundancyCount > 0 {
-				pendingWrites = append(pendingWrites, s.uplinkIDRParameterSetPacketsLocked(videoPT, packet.Timestamp, outTS)...)
+				injected := s.uplinkIDRParameterSetPacketsLocked(videoPT, packet.Timestamp, outTS)
+				s.insights.injected.Add(int64(len(injected)))
+				pendingWrites = append(pendingWrites, injected...)
 			}
 
 			// Rewrite Header of the Keyframe (or regular packet)
@@ -712,7 +737,7 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 		// timestamp) gets the marker. Audio stays on this loop.
 		if videoForward {
 			for _, w := range pendingWrites {
-				s.sendUplinkVideo(conn, destAddr, w, false, packet.Header.Timestamp, packetCount)
+				s.sendUplinkVideoAt(conn, destAddr, w, false, packet.Header.Timestamp, packetCount, readAt)
 			}
 		} else if destAddr != nil && conn != nil {
 			for _, w := range pendingWrites {
@@ -735,7 +760,7 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 			}
 
 			if videoForward {
-				s.sendUplinkVideo(conn, destAddr, outBuf, isKeyframe, packet.Header.Timestamp, packetCount)
+				s.sendUplinkVideoAt(conn, destAddr, outBuf, isKeyframe, packet.Header.Timestamp, packetCount, readAt)
 			} else if _, err = conn.WriteToUDP(outBuf, destAddr); err != nil && packetCount <= 5 {
 				fmt.Printf("[%s] Error forwarding %s to Asterisk: %v\n", s.ID, kind, err)
 			}

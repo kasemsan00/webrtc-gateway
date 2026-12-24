@@ -381,6 +381,18 @@ const STATUS_RANK: Record<TrunkLiveStatus, number> = {
   disabled: 7,
 }
 
+export function groupClientsByTrunk(clients: Array<WSClient>) {
+  const clientsByTrunk = new Map<number, Array<WSClient>>()
+  for (const client of clients) {
+    const trunkId = client.resolvedTrunkId ?? 0
+    if (!client.trunkResolved || trunkId <= 0) continue
+    const list = clientsByTrunk.get(trunkId) ?? []
+    list.push(client)
+    clientsByTrunk.set(trunkId, list)
+  }
+  return clientsByTrunk
+}
+
 /**
  * Inputs may be raw API payloads (fields missing / null, null entries); they
  * are normalised here first so nothing below calls methods on raw values.
@@ -402,14 +414,7 @@ export function buildTrunkLiveRows(
     callsByTrunk.set(call.trunkId, list)
   }
 
-  const clientsByTrunk = new Map<number, Array<WSClient>>()
-  for (const client of clients) {
-    const trunkId = client.resolvedTrunkId ?? 0
-    if (!client.trunkResolved || trunkId <= 0) continue
-    const list = clientsByTrunk.get(trunkId) ?? []
-    list.push(client)
-    clientsByTrunk.set(trunkId, list)
-  }
+  const clientsByTrunk = groupClientsByTrunk(clients)
 
   const rows = trunks.map((trunk, index) => {
     const trunkClients = clientsByTrunk.get(trunk.id) ?? []

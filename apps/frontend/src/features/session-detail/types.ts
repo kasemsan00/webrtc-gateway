@@ -1,3 +1,5 @@
+import type { Evidence } from '@/features/incidents/model'
+import type { ClientInfo } from '@/components/ClientBadge'
 export interface SessionEvent {
   id: number
   timestamp: string
@@ -78,7 +80,8 @@ export interface SessionStatsListResponse {
   pageSize: number
 }
 
-export interface SessionOverview {
+export interface SessionOverview extends ClientInfo {
+  evidence?: Evidence
   sessionId: string
   createdAt?: string
   updatedAt?: string

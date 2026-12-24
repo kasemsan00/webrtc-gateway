@@ -55,6 +55,8 @@ func generateSSRC() uint32 {
 
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
+	incident            incidentState
+	clientInfo          ClientInfo
 	pinnedRTP           string
 	directAVPMux        bool
 	k2VideoRecovery     atomic.Bool
@@ -93,7 +95,9 @@ type Session struct {
 	// not receiving yet, so remote-ssrc-learn must not treat it as fresh.
 	remoteVideoSSRCLearnedAt time.Time `json:"-"`
 	// When SIP video dest first became reachable (200 OK / first RTP dest).
-	sipVideoDestReadyAt time.Time `json:"-"`
+	insights            videoInsights `json:"-"`
+	firstVideoDest      chan struct{} `json:"-"`
+	sipVideoDestReadyAt time.Time     `json:"-"`
 	// Queue-bridged callee answered after this outbound session already sent
 	// an auto-200 IDR. A new WebRTC→SIP IDR is required so the late joiner
 	// is not stuck on P-frames.
@@ -966,6 +970,11 @@ func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.Pe
 	})
 
 	// Set ICE connection state change handler
+	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateConnected {
+			s.VideoStage("connected")
+		}
+	})
 	peerConnection.OnICEConnectionStateChange(func(connectionState webrtc.ICEConnectionState) {
 		fmt.Printf("[%s] ICE Connection State: %s\n", id, connectionState.String())
 		if connectionState == webrtc.ICEConnectionStateConnected || connectionState == webrtc.ICEConnectionStateFailed {
@@ -987,6 +996,7 @@ func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.Pe
 
 		switch connectionState {
 		case webrtc.ICEConnectionStateConnected:
+			s.insights.ice.CompareAndSwap(0, time.Now().UnixMilli())
 			// Log selected candidate pair if TURN debug is enabled
 			if debugTURN {
 				// Use GetStats to find the selected candidate pair (nominated and succeeded)

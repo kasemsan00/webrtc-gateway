@@ -72,6 +72,7 @@ func (s *Server) notifyWSClientChanged(eventType string, client *WSClient) {
 	s.mu.RLock()
 	resp := s.buildWSClientResponse(client)
 	s.mu.RUnlock()
+	s.populateClientCalls(&resp)
 	payload, err := json.Marshal(WSClientStreamEvent{
 		Type:     eventType,
 		ClientID: client.clientID,
@@ -86,6 +87,7 @@ func (s *Server) notifyWSClientChanged(eventType string, client *WSClient) {
 
 func (s *Server) buildWSClientResponse(client *WSClient) WSClientResponse {
 	resp := WSClientResponse{
+		ClientInfo:      client.connectionInfo(),
 		ClientID:        client.clientID,
 		ConnectedAt:     client.ConnectedAt.Format(time.RFC3339),
 		TrunkResolved:   client.trunkResolved,
@@ -111,6 +113,17 @@ func (s *Server) buildWSClientResponse(client *WSClient) WSClientResponse {
 		resp.PresenceMode = "public"
 	} else {
 		resp.PresenceMode = "sticky"
+	}
+	if !client.lastMessage.IsZero() {
+		resp.LastMessage = client.lastMessage.UTC().Format(time.RFC3339)
+	}
+	if !client.lastPong.IsZero() {
+		resp.LastPong = client.lastPong.UTC().Format(time.RFC3339)
+	}
+	for id := range client.ownedSessionIDs {
+		if s.wsClients[id] == client {
+			resp.SessionIDs = append(resp.SessionIDs, id)
+		}
 	}
 	if client.sessionID != "" {
 		resp.SessionID = client.sessionID
@@ -299,6 +312,20 @@ func (s *Server) handleWSClientsStream(w http.ResponseWriter, r *http.Request) {
 			if err := s.writeSSE(w, "heartbeat", heartbeatPayload); err != nil {
 				return
 			}
+		}
+	}
+}
+
+func (s *Server) populateClientCalls(resp *WSClientResponse) {
+	if s.sessionMgr == nil {
+		return
+	}
+	for _, id := range resp.SessionIDs {
+		if call, ok := s.sessionMgr.GetSession(id); ok {
+			if resp.CallStates == nil {
+				resp.CallStates = make(map[string]string)
+			}
+			resp.CallStates[id] = call.OperatorState()
 		}
 	}
 }
