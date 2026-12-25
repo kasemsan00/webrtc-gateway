@@ -1,7 +1,14 @@
+import { useState } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { DatePicker, formatDateValue, parseDateValue } from './date-picker'
+import {
+  DatePicker,
+  DateRangePicker,
+  formatDateRangeLabel,
+  formatDateValue,
+  parseDateValue,
+} from './date-picker'
 
 afterEach(() => {
   cleanup()
@@ -76,6 +83,95 @@ describe('DatePicker component', () => {
 
     const trigger = screen.getByRole('button', { name: 'Empty date' })
     expect(trigger.textContent).toContain('Select date')
+    expect(trigger.getAttribute('data-empty')).toBe('true')
+  })
+})
+
+describe('DateRangePicker helpers', () => {
+  it('formats full, single-day, and open-ended ranges', () => {
+    const nov10 = parseDateValue('2026-11-10')
+    const nov15 = parseDateValue('2026-11-15')
+    expect(formatDateRangeLabel(nov10, nov15)).toBe('10 Nov 2026 – 15 Nov 2026')
+    expect(formatDateRangeLabel(nov10, nov10)).toBe('10 Nov 2026')
+    expect(formatDateRangeLabel(nov10, undefined)).toBe('10 Nov 2026 – …')
+    expect(formatDateRangeLabel(undefined, nov15)).toBe('… – 15 Nov 2026')
+    expect(formatDateRangeLabel(undefined, undefined)).toBeUndefined()
+  })
+})
+
+describe('DateRangePicker component', () => {
+  it('selects a start and end date range, keeping popover open until end date is picked', () => {
+    const onChange = vi.fn()
+
+    function Harness() {
+      const [range, setRange] = useState<{ from?: string; to?: string }>({
+        from: '2026-11-01',
+        to: '2026-11-05',
+      })
+      return (
+        <DateRangePicker
+          from={range.from}
+          to={range.to}
+          onChange={(next) => {
+            onChange(next)
+            setRange(next)
+          }}
+          clearable
+          aria-label="Date range"
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    const trigger = screen.getByRole('button', { name: 'Date range' })
+    expect(trigger.textContent).toContain('01 Nov 2026 – 05 Nov 2026')
+
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('button', { name: /November 10/i }))
+    expect(onChange).toHaveBeenLastCalledWith({
+      from: '2026-11-10',
+      to: undefined,
+    })
+    expect(screen.getByText('Select end date')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: /November 15/i }))
+    expect(onChange).toHaveBeenLastCalledWith({
+      from: '2026-11-10',
+      to: '2026-11-15',
+    })
+    expect(trigger.textContent).toContain('10 Nov 2026 – 15 Nov 2026')
+  })
+
+  it('clears the selected range when Clear is clicked', () => {
+    const onChange = vi.fn()
+    render(
+      <DateRangePicker
+        from="2026-11-10"
+        to="2026-11-15"
+        onChange={onChange}
+        clearable
+        aria-label="Date range"
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Date range' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+
+    expect(onChange).toHaveBeenCalledWith({ from: undefined, to: undefined })
+  })
+
+  it('shows placeholder when empty', () => {
+    render(
+      <DateRangePicker
+        onChange={vi.fn()}
+        placeholder="Date range"
+        aria-label="Date range"
+      />,
+    )
+
+    const trigger = screen.getByRole('button', { name: 'Date range' })
+    expect(trigger.textContent).toContain('Date range')
     expect(trigger.getAttribute('data-empty')).toBe('true')
   })
 })

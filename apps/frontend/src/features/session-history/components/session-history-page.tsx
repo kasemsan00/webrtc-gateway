@@ -21,7 +21,7 @@ import Header from '@/components/Header'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DataTable } from '@/components/ui/data-table'
-import { DatePicker } from '@/components/ui/date-picker'
+import { DateRangePicker } from '@/components/ui/date-picker'
 import { Input } from '@/components/ui/input'
 import { ServerPaginationControls } from '@/components/ui/server-pagination-controls'
 import {
@@ -42,6 +42,14 @@ import { useVisibilityRealtimeReload } from '@/lib/use-visibility-realtime-reloa
 import { cn } from '@/lib/utils'
 
 const DEFAULT_PAGE_SIZE = 20
+
+export const DIRECTION_OPTIONS: Array<{
+  value: NonNullable<SessionsSearch['direction']>
+  label: string
+}> = [
+  { value: 'inbound', label: 'Inbound' },
+  { value: 'outbound', label: 'Outbound' },
+]
 
 /** Final states recorded for a call, with the meaning shown to operators. */
 export const SESSION_STATE_OPTIONS: Array<{ value: string; label: string }> = [
@@ -426,7 +434,7 @@ export function SessionHistoryPage() {
   )
 
   const filters = (
-    <div className="flex flex-wrap items-center gap-2 text-xs">
+    <div role="search" className="flex flex-wrap items-center gap-2 text-xs">
       <Input
         className="h-7 w-full text-xs sm:w-60"
         placeholder="Search session ID, from, to, Call-ID…"
@@ -437,30 +445,25 @@ export function SessionHistoryPage() {
           debouncedQuery(e.target.value)
         }}
       />
-      <div
-        className="flex items-center gap-0.5"
-        role="group"
-        aria-label="Direction"
+      <select
+        className={SELECT_CLASS}
+        value={search.direction ?? ''}
+        onChange={(e) =>
+          updateSearch({
+            direction: (e.target.value || undefined) as
+              | SessionsSearch['direction']
+              | undefined,
+          })
+        }
+        aria-label="Direction filter"
       >
-        {(
-          [
-            [undefined, 'All'],
-            ['inbound', 'Inbound'],
-            ['outbound', 'Outbound'],
-          ] as const
-        ).map(([value, label]) => (
-          <Button
-            key={label}
-            size="sm"
-            variant={search.direction === value ? 'secondary' : 'ghost'}
-            className="h-7 px-2 text-xs"
-            aria-pressed={search.direction === value}
-            onClick={() => updateSearch({ direction: value })}
-          >
-            {label}
-          </Button>
+        <option value="">All directions</option>
+        {DIRECTION_OPTIONS.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
         ))}
-      </div>
+      </select>
       <RouteFilter
         value={search.mediaRoute ?? ''}
         onChange={(v) => updateSearch({ mediaRoute: v || undefined })}
@@ -493,34 +496,25 @@ export function SessionHistoryPage() {
           </option>
         ))}
       </select>
-      <div className="flex items-center gap-1 text-muted-foreground">
-        <span>From</span>
-        <DatePicker
-          className="h-7 w-36 text-xs"
-          value={search.from ?? ''}
-          onChange={(next) =>
-            updateSearch({ after: undefined, from: next || undefined })
-          }
-          placeholder="Start date"
-          clearable
-          aria-label="Started on or after (Bangkok date)"
-        />
-      </div>
-      <div className="flex items-center gap-1 text-muted-foreground">
-        <span>To</span>
-        <DatePicker
-          className="h-7 w-36 text-xs"
-          value={search.to ?? ''}
-          onChange={(next) =>
-            updateSearch({ before: undefined, to: next || undefined })
-          }
-          placeholder="End date"
-          clearable
-          aria-label="Started on or before (Bangkok date)"
-        />
-      </div>
+      <DateRangePicker
+        className="h-7 min-w-44 text-xs"
+        from={search.from}
+        to={search.to}
+        onChange={({ from, to }) =>
+          updateSearch({
+            after: undefined,
+            before: undefined,
+            from: from || undefined,
+            to: to || undefined,
+          })
+        }
+        placeholder="Date range"
+        clearable
+        aria-label="Date range (Bangkok date)"
+      />
       {activeFilterCount > 0 ? (
         <Button
+          type="button"
           size="sm"
           variant="ghost"
           className="h-7 gap-1 px-2 text-xs"

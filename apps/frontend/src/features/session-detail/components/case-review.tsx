@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   CartesianGrid,
   Line,
@@ -15,6 +15,16 @@ import {
   fetchSessionEvents,
   fetchSessionStats,
 } from '../services/session-detail-api'
+import {
+  BitrateUnitToggle,
+  ChartTooltipContent,
+  ExpandChartButton,
+  FullscreenChartDialog,
+  bitrateUnitLabel,
+  convertBitrate,
+  formatBitrateValue,
+  type BitrateUnit,
+} from './chart-controls'
 
 type Entry = { time: number; source: string; label: string; alert: boolean }
 type Sample = { time: number; p: Pulse }
@@ -41,7 +51,7 @@ function sample(row: SessionStats): Sample[] {
     : []
 }
 
-export function bitrate(samples: Sample[]) {
+export function bitrate(samples: Sample[], unit: BitrateUnit = 'kbps') {
   return samples.map(({ time, p }, i) => {
     const prev = samples[i - 1]
     const rate = (k: number) => {
@@ -49,7 +59,8 @@ export function bitrate(samples: Sample[]) {
       const dt = time - prev.time
       const delta = p.bytes[k] - prev.p.bytes[k]
       if (dt <= 0 || dt > 60000 || delta < 0) return null
-      return Math.round((delta * 80) / dt) / 10
+      const kbps = Math.round((delta * 80) / dt) / 10
+      return convertBitrate(kbps, unit)
     }
     return {
       time,
@@ -209,6 +220,8 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
   const [limit, setLimit] = useState(1)
   const [filter, setFilter] = useState('all')
   const [chart, setChart] = useState('audio')
+  const [unit, setUnit] = useState<BitrateUnit>('kbps')
+  const [chartFullscreen, setChartFullscreen] = useState(false)
   const video = chart === 'video'
   const [notice, setNotice] = useState('')
   const [focus, setFocus] = useState<number>()
@@ -259,6 +272,100 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
   const gaps = issues(e)
   const first = rows.find((r) => r.alert)
   const button = 'rounded-md border bg-background px-2.5 py-1 hover:bg-muted'
+  const chartData = useMemo(
+    () => bitrate(info?.samples ?? [], unit),
+    [info?.samples, unit],
+  )
+  const chartTitle =
+    chart === 'rtt' ? 'ICE RTT · ms' : `RTP bitrate · ${bitrateUnitLabel(unit)}`
+
+  const renderLineChart = () => (
+    <ResponsiveContainer width="100%" height="100%">
+      <LineChart
+        data={chartData}
+        onClick={(s) => {
+          if (s.activeLabel) {
+            setFocus(Number(s.activeLabel))
+            setFilter('all')
+          }
+        }}
+      >
+        <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+        <XAxis
+          dataKey="time"
+          tickFormatter={clock}
+          tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+          stroke="var(--border)"
+          minTickGap={32}
+        />
+        <YAxis
+          width={unit === 'mbps' && chart !== 'rtt' ? 54 : 46}
+          tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+          stroke="var(--border)"
+        />
+        <Tooltip
+          cursor={{
+            stroke: 'var(--muted-foreground)',
+            strokeDasharray: '3 3',
+            strokeOpacity: 0.5,
+          }}
+          content={
+            <ChartTooltipContent
+              labelFormatter={(v) => clock(Number(v))}
+              valueFormatter={(value) =>
+                chart === 'rtt'
+                  ? `${value} ms`
+                  : formatBitrateValue(value, unit)
+              }
+            />
+          }
+        />
+        {chart === 'rtt' ? (
+          <Line
+            dataKey="rtt"
+            name="ICE RTT"
+            stroke="#0284c7"
+            isAnimationActive={false}
+          />
+        ) : (
+          <>
+            <Line
+              dataKey={video ? 'videoDown' : 'down'}
+              name="down"
+              stroke="#0284c7"
+              dot={false}
+              isAnimationActive={false}
+            />
+            <Line
+              dataKey={video ? 'videoUp' : 'up'}
+              name="up"
+              stroke="#d97706"
+              dot={false}
+              isAnimationActive={false}
+            />
+          </>
+        )}
+      </LineChart>
+    </ResponsiveContainer>
+  )
+
+  const chartControls = (
+    <div className="flex flex-wrap items-center gap-2">
+      {chart !== 'rtt' ? (
+        <BitrateUnitToggle unit={unit} onChange={setUnit} />
+      ) : null}
+      <select
+        className={button}
+        aria-label="Graph"
+        value={chart}
+        onChange={(ev) => setChart(ev.target.value)}
+      >
+        <option value="audio">Audio</option>
+        <option value="video">Video</option>
+        <option value="rtt">RTT</option>
+      </select>
+    </div>
+  )
   function save() {
     const href = URL.createObjectURL(
       new Blob([text], { type: 'text/plain;charset=utf-8' }),
@@ -378,68 +485,43 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
       </p>
       {(info?.samples.length ?? 0) > 1 ? (
         <>
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <strong>
-              {chart === 'rtt' ? 'ICE RTT · ms' : 'RTP bitrate · kbps'} ·{' '}
-              <span className="text-sky-600">↓ to app</span> /{' '}
-              <span className="text-amber-600">↑ to SIP</span>
+              {chartTitle} ·{' '}
+              <span className="text-sky-600 dark:text-sky-400">↓ to app</span> /{' '}
+              <span className="text-amber-600 dark:text-amber-400">
+                ↑ to SIP
+              </span>
             </strong>
-            <select
-              className={button}
-              aria-label="Graph"
-              value={chart}
-              onChange={(ev) => setChart(ev.target.value)}
-            >
-              <option value="audio">Audio</option>
-              <option value="video">Video</option>
-              <option value="rtt">RTT</option>
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              {chartControls}
+              <ExpandChartButton
+                onClick={() => setChartFullscreen(true)}
+                label="Expand call analysis chart to fullscreen"
+              />
+            </div>
           </div>
-          <div className="h-36">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart
-                data={bitrate(info?.samples ?? [])}
-                onClick={(s) => {
-                  if (s.activeLabel) {
-                    setFocus(Number(s.activeLabel))
-                    setFilter('all')
-                  }
-                }}
-              >
-                <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                <XAxis
-                  dataKey="time"
-                  tickFormatter={clock}
-                  tick={{ fontSize: 10 }}
-                  minTickGap={32}
-                />
-                <YAxis width={46} tick={{ fontSize: 10 }} />
-                <Tooltip labelFormatter={(v) => clock(Number(v))} />
-                {chart === 'rtt' ? (
-                  <Line
-                    dataKey="rtt"
-                    stroke="#0284c7"
-                    isAnimationActive={false}
-                  />
-                ) : (
-                  <>
-                    <Line
-                      dataKey={video ? 'videoDown' : 'down'}
-                      stroke="#0284c7"
-                      dot={false}
-                      isAnimationActive={false}
-                    />
-                    <Line
-                      dataKey={video ? 'videoUp' : 'up'}
-                      stroke="#d97706"
-                      dot={false}
-                      isAnimationActive={false}
-                    />
-                  </>
-                )}
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          <div className="h-36">{renderLineChart()}</div>
+          <FullscreenChartDialog
+            open={chartFullscreen}
+            onOpenChange={setChartFullscreen}
+            title={chartTitle}
+            description={
+              <span>
+                <span className="text-sky-600 dark:text-sky-400">
+                  ↓ to app (down)
+                </span>{' '}
+                /{' '}
+                <span className="text-amber-600 dark:text-amber-400">
+                  ↑ to SIP (up)
+                </span>
+                {' · Bangkok time · click any point to focus timeline'}
+              </span>
+            }
+            controls={chartControls}
+          >
+            {renderLineChart()}
+          </FullscreenChartDialog>
         </>
       ) : (
         <p className="text-xs text-muted-foreground">
