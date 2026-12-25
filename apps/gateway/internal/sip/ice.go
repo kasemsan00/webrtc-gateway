@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/pion/stun"
+	"github.com/pion/stun/v4"
 )
 
 // ICE-lite implementation for SIP-to-RTP gateway
@@ -38,9 +38,10 @@ func HandleSTUNBindingRequest(data []byte, remoteAddr *net.UDPAddr, creds *ICECr
 	fmt.Printf("[ICE] Received STUN Binding Request from %s (tx=%x)\n", remoteAddr.String(), msg.TransactionID[:4])
 
 	// Build response with the SAME transaction ID as the request
-	response := new(stun.Message)
-	response.SetType(stun.BindingSuccess)
+	response := stun.New()
+	response.Type = stun.BindingSuccess
 	response.TransactionID = msg.TransactionID // Use request's transaction ID
+	response.WriteHeader()
 
 	// Add XOR-MAPPED-ADDRESS
 	xorAddr := &stun.XORMappedAddress{

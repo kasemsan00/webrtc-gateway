@@ -93,7 +93,7 @@ Browser / Mobile / Agent
 
 ## เริ่มพัฒนา
 
-ต้องมี Node.js `>= 18`, pnpm 10 (`packageManager` ใน `package.json` คือ `pnpm@10.32.1`) และ Go `1.27.3`
+ต้องมี Node.js `>= 18`, pnpm 10 (`packageManager` ใน `package.json` คือ `pnpm@10.32.1`) และ Go `1.27.5`
 
 ```bash
 pnpm install

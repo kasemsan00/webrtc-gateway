@@ -13,7 +13,7 @@ PowerShell wrapper for Goose migrations (`./apps/gateway/scripts/migrate.ps1`).
 - `-Name` (positional 1): migration name for `create` or target version for `down-to`.
 - `-Dsn`: PostgreSQL DSN (defaults to `$env:DB_DSN`; required for all commands except `create`).
 - `-Dir`: migrations directory (optional; defaults to `../migrations` relative to the script).
-- `-GooseVersion`: Goose module version (optional; defaults to `v3.24.1`).
+- `-GooseVersion`: Goose module version (optional; defaults to `v3.30.2`).
 
 ### Examples
 
@@ -28,7 +28,7 @@ $env:DB_DSN="postgres://gateway_user:gateway_dev_password@localhost:5432/webrtc_
 Pass `-Dsn` and `-GooseVersion` explicitly:
 
 ```powershell
-./apps/gateway/scripts/migrate.ps1 up -Dsn "postgres://gateway_user:gateway_dev_password@localhost:5432/webrtc_sip_gateway?sslmode=disable" -GooseVersion v3.24.1
+./apps/gateway/scripts/migrate.ps1 up -Dsn "postgres://gateway_user:gateway_dev_password@localhost:5432/webrtc_sip_gateway?sslmode=disable" -GooseVersion v3.30.2
 ```
 
 Create or roll back migrations:
@@ -47,7 +47,7 @@ Bash equivalent of `migrate.ps1` (`./apps/gateway/scripts/migrate.sh`).
 - Positional arguments: `<status|up|up-by-one|down|down-to|redo|reset|version|create> [name_or_version]`.
 - `DB_DSN`: PostgreSQL DSN (required for all commands except `create`).
 - `MIGRATIONS_DIR`: migrations directory (optional; defaults to `../migrations` relative to the script).
-- `GOOSE_VERSION`: Goose module version (optional; defaults to `v3.24.1`; executed via `go run github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}`).
+- `GOOSE_VERSION`: Goose module version (optional; defaults to `v3.30.2`; executed via `go run github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}`).
 
 ### Examples
 

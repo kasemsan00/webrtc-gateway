@@ -10,7 +10,7 @@ COMMAND="$1"
 ARG1="${2:-}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DIR="${MIGRATIONS_DIR:-$SCRIPT_DIR/../migrations}"
-GOOSE_VERSION="${GOOSE_VERSION:-v3.24.1}"
+GOOSE_VERSION="${GOOSE_VERSION:-v3.30.2}"
 GOOSE_BIN="github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
 
 if [[ "$COMMAND" == "create" ]]; then

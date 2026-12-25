@@ -2,7 +2,7 @@
 # Multi-stage build for smaller image size
 
 # Stage 1: Build
-FROM golang:1.27.3-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # Install build dependencies (opus-dev required for CGO inbound audio gain)
 RUN apk add --no-cache git gcc musl-dev opus-dev pkgconf
@@ -17,7 +17,7 @@ COPY apps/gateway/go.mod apps/gateway/go.sum ./
 RUN go mod download
 
 # Install migration runner for one-shot deploy migration jobs.
-RUN go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+RUN go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 
 # Copy source code
 COPY apps/gateway/ .

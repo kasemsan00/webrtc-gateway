@@ -44,7 +44,7 @@ audience are enforced when configured for that realm.
 
 - Monorepo: `pnpm` workspaces (`apps/*`, `packages/*`) + Turborepo (`turbo.json`)
 - `apps/frontend`: React + TypeScript + **TanStack Start** (SSR via Vite, port 3150)
-- `apps/gateway`: Go WebRTC↔SIP bridge, module path `webrtc-sip-gateway`, Go 1.27.3 (`go.mod`)
+- `apps/gateway`: Go WebRTC↔SIP bridge, module path `webrtc-sip-gateway`, Go 1.27.5 (`go.mod`)
 - `packages/`: `eslint-config`, `typescript-config`, `ui`
 - `pnpm-workspace.yaml` blocks native builds (`esbuild`, `sharp`, etc.) on virtiofs mounts
 
