@@ -140,6 +140,7 @@ func NewServer(cfg config.SIPConfig, rtpCfg config.RTPConfig, unicastAddress str
 					server.handleUnhandledSIPResponse(res)
 				}
 			}),
+			sipgoSip.WithTransactionLayerTerminateOnConnClose(),
 		),
 	)
 	if err != nil {

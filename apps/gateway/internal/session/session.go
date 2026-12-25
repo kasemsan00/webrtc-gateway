@@ -515,6 +515,9 @@ type Session struct {
 	TranslationCaptionHandler TranslationCaptionHandler `json:"-"`
 	// ICE gathering limits, reused when a replacement PeerConnection is built
 	WebRTCICE config.WebRTCICEConfig `json:"-"`
+	// Shared Manager-owned DTLS certificate cache and optional ICE muxes
+	dtlsCerts *dtlsCertCache `json:"-"`
+	iceMux    *iceMuxSet     `json:"-"`
 	// Deferred PeerConnection initialization parameters (used by lazy incoming sessions)
 	turnConfig config.TURNConfig `json:"-"`
 	debugTURN  bool              `json:"-"`
@@ -843,6 +846,19 @@ func (s *Session) EnsurePeerConnection() error {
 	return s.initPeerConnectionLocked()
 }
 
+func (s *Session) getDTLSCertificate() (webrtc.Certificate, bool) {
+	if s == nil {
+		return webrtc.Certificate{}, false
+	}
+	s.mu.RLock()
+	cache := s.dtlsCerts
+	s.mu.RUnlock()
+	if cache == nil {
+		return webrtc.Certificate{}, false
+	}
+	return cache.Get()
+}
+
 // initPeerConnectionLocked constructs and installs the initial PeerConnection while
 // s.pcInitMu is held (s.mu is NOT held across Pion construction).
 func (s *Session) initPeerConnectionLocked() error {
@@ -860,13 +876,14 @@ func (s *Session) initPeerConnectionLocked() error {
 	turnConfig := s.turnConfig
 	twccEnabled := s.WebRTCTWCCEnabled
 	iceCfg := s.WebRTCICE
+	iceMux := s.iceMux
 	debugTURN := s.debugTURN
 	s.mu.RUnlock()
 
 	// Build ICE servers configuration
 	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
 
-	api, err := newGatewayWebRTCAPI(twccEnabled, id, iceCfg)
+	api, err := newGatewayWebRTCAPIWithMux(twccEnabled, id, iceCfg, iceMux)
 	if err != nil {
 		return fmt.Errorf("failed to create WebRTC API: %w", err)
 	}
@@ -875,6 +892,9 @@ func (s *Session) initPeerConnectionLocked() error {
 	// Create WebRTC peer connection using custom API
 	webrtcConfig := webrtc.Configuration{
 		ICEServers: iceServers,
+	}
+	if cert, ok := s.getDTLSCertificate(); ok {
+		webrtcConfig.Certificates = []webrtc.Certificate{cert}
 	}
 
 	peerConnection, err := api.NewPeerConnection(webrtcConfig)

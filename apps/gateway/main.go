@@ -177,6 +177,11 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 
 	// Create session manager
 	sessionMgr := session.NewManager(cfg)
+	defer func() {
+		if err := sessionMgr.Close(); err != nil {
+			log.Printf("⚠️ Warning: failed to close session manager: %v", err)
+		}
+	}()
 	sessionMgr.StartCleanup(ctx, 30*time.Second)
 
 	// Initialize SIP server (with nil audio track - sessions will have their own)

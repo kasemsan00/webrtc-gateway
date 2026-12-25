@@ -58,14 +58,17 @@ func NewTTRSClient(baseURL, tokenURL, grantType, clientID, clientSecret string, 
 			"grant_type": []string{grantType},
 		}
 	}
-	ts := oauth2.ReuseTokenSource(nil, ccConfig.TokenSource(context.Background()))
+	ts := newPushTokenSource(ccConfig.TokenSource(context.Background()))
 
 	// FetchNotifications injects the bearer token explicitly. Keep the HTTP client
-	// on the standard transport so timeout cancellation uses request contexts
+	// on a cloned standard transport so timeout cancellation uses request contexts
 	// instead of oauth2.Transport.CancelRequest.
 	return &TTRSClient{
-		baseURL:     baseURL,
-		httpClient:  &http.Client{Timeout: time.Duration(timeoutMS) * time.Millisecond},
+		baseURL: baseURL,
+		httpClient: &http.Client{
+			Timeout:   time.Duration(timeoutMS) * time.Millisecond,
+			Transport: newPushHTTPTransport(),
+		},
 		tokenSource: ts,
 	}
 }

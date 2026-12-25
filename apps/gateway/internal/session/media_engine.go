@@ -151,6 +151,10 @@ func createCustomMediaEngineWithTWCC(twccEnabled bool) (*webrtc.MediaEngine, err
 // carries the ICE gathering limits (interface/IP filters, NAT1To1, network
 // types) so every PeerConnection advertises only reachable candidates.
 func newGatewayWebRTCAPI(twccEnabled bool, sessionID string, ice config.WebRTCICEConfig) (*webrtc.API, error) {
+	return newGatewayWebRTCAPIWithMux(twccEnabled, sessionID, ice, nil)
+}
+
+func newGatewayWebRTCAPIWithMux(twccEnabled bool, sessionID string, ice config.WebRTCICEConfig, mux *iceMuxSet) (*webrtc.API, error) {
 	mediaEngine, err := createCustomMediaEngineWithTWCC(twccEnabled)
 	if err != nil {
 		return nil, err
@@ -164,10 +168,13 @@ func newGatewayWebRTCAPI(twccEnabled bool, sessionID string, ice config.WebRTCIC
 			return nil, err
 		}
 	}
-	settingEngine, err := gatewaySettingEngine(ice)
+	settingEngine, err := gatewaySettingEngineWithMux(ice, mux)
 	if err != nil {
 		return nil, err
 	}
+	// Each PeerConnection creates its own dedicated MediaEngine above, so skip
+	// Pion's redundant deep copy on NewPeerConnection.
+	settingEngine.DisableMediaEngineCopy(true)
 	return webrtc.NewAPI(
 		webrtc.WithMediaEngine(mediaEngine),
 		webrtc.WithInterceptorRegistry(registry),

@@ -80,6 +80,39 @@ func effectivePoolMaxConns(configured int) int32 {
 	return int32(configured)
 }
 
+const (
+	defaultPoolMinConns              int32 = 2
+	defaultPoolMinIdleConns          int32 = 2
+	defaultPoolMaxConnLifetime             = time.Hour
+	defaultPoolMaxConnLifetimeJitter       = 5 * time.Minute
+	defaultPoolMaxConnIdleTime             = 30 * time.Minute
+	defaultPoolPingTimeout                 = 2 * time.Second
+)
+
+func clampPoolMinConns(desired, maxConns int32) int32 {
+	if maxConns <= 0 || desired <= 0 {
+		return 0
+	}
+	if desired > maxConns {
+		return maxConns
+	}
+	return desired
+}
+
+func applyPoolConfigDefaults(poolConfig *pgxpool.Config, configuredMaxConns int) {
+	if poolConfig == nil {
+		return
+	}
+	maxConns := effectivePoolMaxConns(configuredMaxConns)
+	poolConfig.MaxConns = maxConns
+	poolConfig.MinConns = clampPoolMinConns(defaultPoolMinConns, maxConns)
+	poolConfig.MinIdleConns = clampPoolMinConns(defaultPoolMinIdleConns, maxConns)
+	poolConfig.MaxConnLifetime = defaultPoolMaxConnLifetime
+	poolConfig.MaxConnLifetimeJitter = defaultPoolMaxConnLifetimeJitter
+	poolConfig.MaxConnIdleTime = defaultPoolMaxConnIdleTime
+	poolConfig.PingTimeout = defaultPoolPingTimeout
+}
+
 // LogStore interface for database logging
 type LogStore interface {
 	// Lifecycle
@@ -301,10 +334,7 @@ func (s *logStore) Start(ctx context.Context) error {
 	}
 
 	// Configure connection pool
-	poolConfig.MaxConns = effectivePoolMaxConns(s.config.MaxConns)
-	poolConfig.MinConns = 2
-	poolConfig.MaxConnLifetime = time.Hour
-	poolConfig.MaxConnIdleTime = 30 * time.Minute
+	applyPoolConfigDefaults(poolConfig, s.config.MaxConns)
 
 	// Create pool
 	s.pool, err = pgxpool.NewWithConfig(ctx, poolConfig)

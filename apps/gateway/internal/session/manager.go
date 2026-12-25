@@ -19,6 +19,8 @@ type Manager struct {
 	config          *config.Config
 	sipKeyframeINFO SIPKeyframeINFOSender
 	iceEnded        ICEEndedHandler
+	dtlsCerts       *dtlsCertCache
+	iceMux          *iceMuxSet
 	mu              sync.RWMutex
 }
 
@@ -32,10 +34,32 @@ func (m *Manager) SetICEEndedHandler(fn ICEEndedHandler) {
 
 // NewManager creates a new session manager
 func NewManager(cfg *config.Config) *Manager {
-	return &Manager{
-		sessions: make(map[string]*Session),
-		config:   cfg,
+	var iceCfg config.WebRTCICEConfig
+	if cfg != nil {
+		iceCfg = cfg.SIP.WebRTCICE
 	}
+	return &Manager{
+		sessions:  make(map[string]*Session),
+		config:    cfg,
+		dtlsCerts: newDTLSCertCache(),
+		iceMux:    initManagerICEMuxes(iceCfg),
+	}
+}
+
+// Close releases Manager-owned shared resources such as optional ICE UDP/TCP
+// multiplexers. Safe to call multiple times.
+func (m *Manager) Close() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	mux := m.iceMux
+	m.iceMux = nil
+	m.mu.Unlock()
+	if mux != nil {
+		return mux.Close()
+	}
+	return nil
 }
 
 // CreateSession creates a new session with a WebRTC peer connection.
@@ -57,22 +81,21 @@ func (m *Manager) createAndRegisterSession(turnConfig config.TURNConfig, lazyPC 
 	cfg := m.config
 	info := m.sipKeyframeINFO
 	iceEnded := m.iceEnded
+	dtlsCerts := m.dtlsCerts
+	iceMux := m.iceMux
 	m.mu.RUnlock()
 
 	// Generate session ID (12 characters, base62)
 	id := generateShortID()
 
-	var (
-		session *Session
-		err     error
-	)
-	if lazyPC {
-		session, err = NewIncomingSession(id, cfg, turnConfig)
-	} else {
-		session, err = NewSession(id, cfg, turnConfig)
-	}
-	if err != nil {
-		return nil, err
+	session := newBaseSession(id, cfg, turnConfig)
+	session.dtlsCerts = dtlsCerts
+	session.iceMux = iceMux
+	if !lazyPC {
+		if err := session.EnsurePeerConnection(); err != nil {
+			session.Close()
+			return nil, err
+		}
 	}
 	if info != nil {
 		session.SetSIPKeyframeINFOSender(func(reason string) {

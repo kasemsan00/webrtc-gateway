@@ -43,6 +43,7 @@ func (s *Session) createReplacementPeerConnection(
 	oldAudio := s.AudioTrack
 	oldVideo := s.VideoTrack
 	parkedPC := s.legacyPeerConnection
+	iceMux := s.iceMux
 	dropParked := parkedPC != nil && parkedPC != oldPC && (!keepExisting || oldPC != nil)
 	s.pendingRemoteICE = nil
 	if !keepExisting {
@@ -69,12 +70,16 @@ func (s *Session) createReplacementPeerConnection(
 	}
 
 	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
-	api, err := newGatewayWebRTCAPI(s.WebRTCTWCCEnabled, s.ID, s.WebRTCICE)
+	api, err := newGatewayWebRTCAPIWithMux(s.WebRTCTWCCEnabled, s.ID, s.WebRTCICE, iceMux)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WebRTC API: %w", err)
 	}
 	fmt.Printf("[%s] webrtc_api twcc=%v replaced=true\n", s.ID, s.WebRTCTWCCEnabled)
-	newPC, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	webrtcConfig := webrtc.Configuration{ICEServers: iceServers}
+	if cert, ok := s.getDTLSCertificate(); ok {
+		webrtcConfig.Certificates = []webrtc.Certificate{cert}
+	}
+	newPC, err := api.NewPeerConnection(webrtcConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create new PeerConnection: %w", err)
 	}

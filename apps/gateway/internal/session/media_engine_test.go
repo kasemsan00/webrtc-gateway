@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/pion/webrtc/v4"
+
+	"webrtc-sip-gateway/internal/config"
 )
 
 func TestPreferWebRTCH264PacketizationModeAnswersWithSIPModeOnly(t *testing.T) {
@@ -357,5 +359,51 @@ func TestPreferWebRTCH264PacketizationModeFallsBackFromMode0ToMode1(t *testing.T
 // extension and sender interceptor exist.
 func createCustomMediaEngine() (*webrtc.MediaEngine, error) {
 	return createCustomMediaEngineWithTWCC(true)
+}
+
+func TestNewGatewayWebRTCAPIBuildsIndependentPerPCMediaEngines(t *testing.T) {
+	// With DisableMediaEngineCopy(true), each call to newGatewayWebRTCAPI creates
+	// its own dedicated MediaEngine so concurrent PeerConnections remain isolated.
+	api1, err := newGatewayWebRTCAPI(true, "pc-1", config.WebRTCICEConfig{})
+	if err != nil {
+		t.Fatalf("api1: %v", err)
+	}
+	api2, err := newGatewayWebRTCAPI(false, "pc-2", config.WebRTCICEConfig{})
+	if err != nil {
+		t.Fatalf("api2: %v", err)
+	}
+
+	pc1, err := api1.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("pc1: %v", err)
+	}
+	defer pc1.Close()
+	pc2, err := api2.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("pc2: %v", err)
+	}
+	defer pc2.Close()
+
+	if _, err := pc1.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc2.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+
+	offer1, err := pc1.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer2, err := pc2.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(offer1.SDP, "transport-cc") {
+		t.Fatalf("expected pc1 (twcc=true) to advertise transport-cc:\n%s", offer1.SDP)
+	}
+	if strings.Contains(offer2.SDP, "transport-cc") {
+		t.Fatalf("expected pc2 (twcc=false) to omit transport-cc:\n%s", offer2.SDP)
+	}
 }
 

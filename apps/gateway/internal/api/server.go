@@ -267,8 +267,10 @@ func NewServer(cfg config.APIConfig, turnCfg config.TURNConfig, gatewayCfg confi
 		gatewayConfig:  gatewayCfg,
 		translatorCfg:  translatorCfg,
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
+			HandshakeTimeout: 10 * time.Second,
+			ReadBufferSize:   4096,
+			WriteBufferSize:  4096,
+			WriteBufferPool:  &sync.Pool{},
 			CheckOrigin: func(r *http.Request) bool {
 				// Allow all origins for now (controlled by CORS config)
 				return true

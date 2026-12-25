@@ -17,9 +17,35 @@ import (
 )
 
 const (
-	fcmScope   = "https://www.googleapis.com/auth/firebase.messaging"
-	fcmBaseURL = "https://fcm.googleapis.com/v1/projects"
+	fcmScope                    = "https://www.googleapis.com/auth/firebase.messaging"
+	fcmBaseURL                  = "https://fcm.googleapis.com/v1/projects"
+	pushTokenEarlyExpiry        = 60 * time.Second
+	pushHTTPMaxIdleConns        = 64
+	pushHTTPMaxIdleConnsPerHost = 32
+	pushHTTPIdleConnTimeout     = 90 * time.Second
 )
+
+func newPushTokenSource(src oauth2.TokenSource) oauth2.TokenSource {
+	return oauth2.ReuseTokenSourceWithExpiry(nil, src, pushTokenEarlyExpiry)
+}
+
+func newPushHTTPTransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.MaxIdleConns = pushHTTPMaxIdleConns
+	tr.MaxIdleConnsPerHost = pushHTTPMaxIdleConnsPerHost
+	tr.IdleConnTimeout = pushHTTPIdleConnTimeout
+	return tr
+}
 
 // FCMSender sends push notifications via Firebase Cloud Messaging HTTP v1 API.
 type FCMSender struct {
@@ -44,8 +70,11 @@ func NewFCMSender(credentialsFile, projectID string) (*FCMSender, error) {
 
 	return &FCMSender{
 		projectID:   projectID,
-		tokenSource: oauth2.ReuseTokenSource(nil, ts),
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		tokenSource: newPushTokenSource(ts),
+		httpClient: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: newPushHTTPTransport(),
+		},
 	}, nil
 }
 
