@@ -15,6 +15,9 @@ var errVideoEgressStopped = errors.New("video egress stopped")
 // to TrackLocalStaticRTP concurrently with Close can deadlock pion and block
 // the next outbound call.
 func (s *Session) WriteVideoToWebRTC(data []byte) (int, error) {
+	if !s.paceVideo(len(data)) {
+		return 0, errVideoEgressStopped
+	}
 	s.videoEgressMu.Lock()
 	defer s.videoEgressMu.Unlock()
 	if s.videoEgressClosed {

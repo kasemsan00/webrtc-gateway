@@ -58,8 +58,8 @@ func TestGatewayWebRTCAPIAdvertisesTWCC(t *testing.T) {
 			t.Fatalf("TWCC offer missing %q\nSDP:\n%s", want, sdp)
 		}
 	}
-	if strings.Contains(sdp, "goog-remb") {
-		t.Fatalf("offer must not advertise goog-remb\nSDP:\n%s", sdp)
+	if !strings.Contains(sdp, "a=rtcp-fb:96 goog-remb") {
+		t.Fatalf("offer must advertise goog-remb\nSDP:\n%s", sdp)
 	}
 	if strings.Count(sdp, "a=rtcp-fb:96 transport-cc") != 1 {
 		t.Fatalf("expected one transport-cc feedback line for PT 96\nSDP:\n%s", sdp)

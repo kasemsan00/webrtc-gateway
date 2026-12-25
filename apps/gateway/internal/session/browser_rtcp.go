@@ -14,16 +14,62 @@ import (
 // and its NACKs were discarded, so a resumed call lost packet retransmission
 // and keyframe recovery.
 
-// drainSenderRTCP reads and discards RTCP for a sender. Pion interceptors only
-// see inbound RTCP while something reads it.
-func (s *Session) drainSenderRTCP(sender *webrtc.RTPSender) {
+// RED and Opus both use a 48 kHz RTP clock. Keep feedback for only the
+// current PeerConnection, and expire it independently of video reports.
+type audioFeedback struct {
+	at     time.Time
+	jitter time.Duration
+	loss   uint8
+}
+
+func (a *audioFeedback) pressure(now time.Time) (busy, severe bool) {
+	if a == nil || now.Before(a.at) || now.Sub(a.at) > 2500*time.Millisecond {
+		return false, false
+	}
+	return a.jitter >= 6*time.Millisecond || a.loss > 0, a.jitter >= 18*time.Millisecond || a.loss >= 5
+}
+
+// Keep reading even when ABR is disabled so Pion interceptors see RTCP.
+func (s *Session) drainSenderRTCP(sender *webrtc.RTPSender, pc *webrtc.PeerConnection) {
 	if sender == nil {
 		return
 	}
 	buf := make([]byte, s.RTPBufferSize)
 	for {
-		if _, _, err := sender.Read(buf); err != nil {
+		n, _, err := sender.Read(buf)
+		if err != nil {
 			return
+		}
+		adapt := s.listBridgeSessions != nil && s.WebRTCTWCCEnabled
+		if !adapt && !s.PathEnabled() {
+			continue
+		}
+		packets, err := rtcp.Unmarshal(buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, pkt := range packets {
+			rr, ok := pkt.(*rtcp.ReceiverReport)
+			if !ok || len(rr.Reports) == 0 {
+				continue
+			}
+			enc := sender.GetParameters().Encodings
+			if len(enc) != 1 {
+				continue
+			}
+			for _, r := range rr.Reports {
+				if r.SSRC != uint32(enc[0].SSRC) {
+					continue
+				}
+				s.mu.RLock()
+				if s.PeerConnection == pc {
+					s.notePathReports(2, rr.Reports, r.SSRC, 48000)
+					if adapt {
+						s.pacing.audio.Store(&audioFeedback{time.Now(), time.Duration(r.Jitter) * time.Second / 48000, r.FractionLost})
+					}
+				}
+				s.mu.RUnlock()
+			}
 		}
 	}
 }
@@ -48,6 +94,9 @@ func (s *Session) readVideoSenderRTCP(sender *webrtc.RTPSender) {
 		if err != nil {
 			continue
 		}
+		if track := sender.Track(); track == nil || track != s.currentVideoTrack() {
+			continue
+		}
 		for _, p := range packets {
 			switch pkt := p.(type) {
 			case *rtcp.PictureLossIndication:
@@ -59,7 +108,13 @@ func (s *Session) readVideoSenderRTCP(sender *webrtc.RTPSender) {
 			case *rtcp.TransportLayerNack:
 				s.handleBrowserVideoNACK(pkt.Nacks)
 			case *rtcp.ReceiverReport:
+				if s.PathEnabled() && len(pkt.Reports) != 0 {
+					if enc := sender.GetParameters().Encodings; len(enc) == 1 {
+						s.notePathReports(3, pkt.Reports, uint32(enc[0].SSRC), 90000)
+					}
+				}
 				s.NoteBrowserVideoReceiverReport(pkt)
+				s.adaptAgentVideo(sender, pkt, time.Now())
 			}
 		}
 	}
@@ -71,14 +126,15 @@ func (s *Session) handleBrowserVideoNACK(nacks []rtcp.NackPair) {
 		return
 	}
 	now := time.Now()
+	nacks = nacks[:min(len(nacks), maxNACKPairs)]
 	sig := buildNACKSignature(nacks)
 	if s.shouldSuppressBrowserNACK(sig, now) {
 		return
 	}
-	fmt.Printf("[%s] 🔄 Received NACK from browser for video (RTPSender) - Nacks=%v\n", s.ID, nacks)
-	sent, missing := s.RetransmitVideoNACK(nacks)
+	sent, misses := s.repairVideo(nacks, now)
+	missing := len(misses)
 	if missing > 0 {
-		s.forwardBrowserNACKToAsterisk(nacks)
+		s.forwardBrowserNACKToAsterisk(rtcp.NackPairsFromSequenceNumbers(misses))
 	}
 	if (sent > 0 || missing > 0) && !s.shouldSuppressNACKHandledLog(sig, sent, missing, now) {
 		fmt.Printf("[%s] 🔁 NACK handled (retransmit=%d, missing=%d)\n", s.ID, sent, missing)
@@ -133,8 +189,7 @@ func (s *Session) readReceiverRTCP(receiver *webrtc.RTPReceiver, kind string) {
 				fmt.Printf("[%s] 📸 Received FIR from browser for video\n", s.ID)
 				s.SendBrowserRecoveryToAsterisk("browser-fir")
 			case *rtcp.TransportLayerNack:
-				fmt.Printf("[%s] 🔄 Received NACK from browser for video - Nacks=%v\n", s.ID, pkt.Nacks)
-				s.forwardBrowserNACKToAsterisk(pkt.Nacks)
+				s.handleBrowserVideoNACK(pkt.Nacks)
 			}
 		}
 	}

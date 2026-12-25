@@ -8,13 +8,13 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { fetchClientDiagnosticSessionEvents } from '@/features/client-diagnostics/services/client-diagnostics-api'
-import { issues, results, timing, type Pulse } from '@/features/incidents/model'
-import type { SessionOverview, SessionStats } from '../types'
 import {
   fetchSessionEvents,
   fetchSessionStats,
 } from '../services/session-detail-api'
+import { MetricHelp } from './metric-help'
+import { combineSamples, useLiveSession } from './live-session'
+import { RTPPathPanel } from './rtp-path-panel'
 import {
   BitrateUnitToggle,
   ChartTooltipContent,
@@ -23,15 +23,41 @@ import {
   bitrateUnitLabel,
   convertBitrate,
   formatBitrateValue,
-  type BitrateUnit,
 } from './chart-controls'
+import type { SessionOverview, SessionStats } from '../types'
+import type { BitrateUnit, ChartTooltipEntry } from './chart-controls'
+import type { Pulse } from '@/features/incidents/model'
+import { Badge } from '@/components/ui/badge'
+import {
+  Timeline,
+  TimelineConnector,
+  TimelineContent,
+  TimelineDot,
+  TimelineItem,
+  TimelineTime,
+} from '@/components/ui/timeline'
+import { fetchClientDiagnosticSessionEvents } from '@/features/client-diagnostics/services/client-diagnostics-api'
+import { issues, results, timing } from '@/features/incidents/model'
+import { cn } from '@/lib/utils'
+
+export type ChartMode = 'all' | 'audio' | 'video' | 'rtt'
+
+export function formatCaseReviewTooltipValue(
+  value: number,
+  entry: ChartTooltipEntry,
+  unit: BitrateUnit,
+): string {
+  return entry.dataKey === 'rtt'
+    ? `${value} ms`
+    : formatBitrateValue(value, unit)
+}
 
 type Entry = { time: number; source: string; label: string; alert: boolean }
-type Sample = { time: number; p: Pulse }
+type Sample = { time: number; p: Pulse; path?: unknown }
 type EvidenceSet = {
-  rows: Entry[]
-  samples: Sample[]
-  coverage: string[]
+  rows: Array<Entry>
+  samples: Array<Sample>
+  coverage: Array<string>
   partial: boolean
   clientCount: number
   clientVersion?: string
@@ -41,19 +67,19 @@ const clock = (value: number) =>
     timeZone: 'Asia/Bangkok',
     hour12: false,
   })
-function sample(row: SessionStats): Sample[] {
+function sample(row: SessionStats): Array<Sample> {
   const p = row.data?.pulse as Pulse | undefined
   return p &&
     Array.isArray(p.bytes) &&
     p.bytes.length === 4 &&
     p.bytes.every(Number.isFinite)
-    ? [{ time: Date.parse(row.timestamp), p }]
+    ? [{ time: Date.parse(row.timestamp), p, path: row.data?.rtpPath }]
     : []
 }
 
-export function bitrate(samples: Sample[], unit: BitrateUnit = 'kbps') {
+export function bitrate(samples: Array<Sample>, unit: BitrateUnit = 'kbps') {
   return samples.map(({ time, p }, i) => {
-    const prev = samples[i - 1]
+    const prev = i > 0 ? samples[i - 1] : undefined
     const rate = (k: number) => {
       if (!prev) return null
       const dt = time - prev.time
@@ -77,7 +103,7 @@ async function collect(id: string, limit: number): Promise<EvidenceSet> {
     fetcher: (
       id: string,
       params: { page: number; pageSize: number },
-    ) => Promise<{ items: T[]; total: number }>,
+    ) => Promise<{ items: Array<T>; total: number }>,
   ) {
     const first = await fetcher(id, { page: 1, pageSize: 100 })
     const items = first.items.slice()
@@ -93,7 +119,7 @@ async function collect(id: string, limit: number): Promise<EvidenceSet> {
     pages(fetchSessionStats),
     pages(fetchClientDiagnosticSessionEvents),
   ])
-  const rows: Entry[] = []
+  const rows: Array<Entry> = []
   const coverage = [events, stats, client].map(
     (r, i) =>
       ['Events', 'Stats', 'Client'][i] +
@@ -215,11 +241,11 @@ export function report(o: SessionOverview, info?: EvidenceSet) {
   ].join('\n')
 }
 export function CaseReview({ overview: o }: { overview: SessionOverview }) {
-  const [info, setInfo] = useState<EvidenceSet>()
+  const [saved, setInfo] = useState<EvidenceSet>()
   const [reload, setReload] = useState(0)
   const [limit, setLimit] = useState(1)
   const [filter, setFilter] = useState('all')
-  const [chart, setChart] = useState('audio')
+  const [chart, setChart] = useState<ChartMode>('all')
   const [unit, setUnit] = useState<BitrateUnit>('kbps')
   const [chartFullscreen, setChartFullscreen] = useState(false)
   const video = chart === 'video'
@@ -243,6 +269,59 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
       gone = true
     }
   }, [id, reload, o.endedAt, limit])
+  const live = useLiveSession(o)
+  const info = useMemo(() => {
+    if (!saved || !live.enabled) return saved
+    const samples = combineSamples(saved.samples, live.frames, live.minutes)
+    const rows = saved.rows.slice()
+    const seen = new Set(
+      rows.map((r) => r.time + ' ' + r.source + ' ' + r.label),
+    )
+    for (const x of live.events) {
+      const time = Date.parse(x.timestamp)
+      const source = x.category
+      const label =
+        source === 'client'
+          ? x.name
+          : [x.name, x.sipMethod, x.sipStatusCode, x.state]
+              .filter(Boolean)
+              .join(' · ')
+      if (!seen.has(time + ' ' + source + ' ' + label))
+        rows.push({
+          time,
+          source,
+          label,
+          alert:
+            x.level === 'error' ||
+            /fail|timeout|error|disconnected|reject/.test(x.name) ||
+            ((x.sipStatusCode ?? 0) >= 400 &&
+              ![401, 407, 487].includes(x.sipStatusCode ?? 0)),
+        })
+    }
+    let previous = ''
+    for (const point of samples) {
+      if (!point.state) continue
+      const issue = issues(point.p)
+      const label = [point.state, point.abr?.phase, issue]
+        .filter(Boolean)
+        .join(' · ')
+      if (previous !== label)
+        rows.push({ time: point.time, source: 'media', label, alert: !!issue })
+      previous = label
+    }
+    return {
+      ...saved,
+      samples,
+      rows,
+      clientCount: Math.max(
+        saved.clientCount,
+        live.events.filter((x) => x.category === 'client').length,
+      ),
+    }
+  }, [saved, live.enabled, live.frames, live.events, live.minutes])
+  useEffect(() => {
+    setFocus(undefined)
+  }, [live.follow])
   const text = report(o, info)
   const milestones = [
     { at: o.createdAt, label: 'Created' },
@@ -277,7 +356,55 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
     [info?.samples, unit],
   )
   const chartTitle =
-    chart === 'rtt' ? 'ICE RTT · ms' : `RTP bitrate · ${bitrateUnitLabel(unit)}`
+    chart === 'all'
+      ? `RTP bitrate · ${bitrateUnitLabel(unit)} · ICE RTT · ms`
+      : chart === 'rtt'
+        ? 'ICE RTT · ms'
+        : `RTP bitrate · ${bitrateUnitLabel(unit)}`
+
+  const chartLegend =
+    chart === 'all' ? (
+      <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-medium">
+        <span className="text-sky-600 dark:text-sky-400">Audio ↓</span>
+        <span className="text-amber-600 dark:text-amber-400">Audio ↑</span>
+        <span className="text-emerald-600 dark:text-emerald-400">Video ↓</span>
+        <span className="text-purple-600 dark:text-purple-400">Video ↑</span>
+        <span className="text-rose-600 dark:text-rose-400">ICE RTT</span>
+      </span>
+    ) : chart === 'rtt' ? (
+      <span className="text-rose-600 dark:text-rose-400">ICE RTT</span>
+    ) : (
+      <span>
+        <span className="text-sky-600 dark:text-sky-400">↓ to app</span> /{' '}
+        <span className="text-amber-600 dark:text-amber-400">↑ to SIP</span>
+      </span>
+    )
+
+  const chartDescription =
+    chart === 'all' ? (
+      <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+        <span className="text-sky-600 dark:text-sky-400">Audio ↓</span>
+        <span className="text-amber-600 dark:text-amber-400">Audio ↑</span>
+        <span className="text-emerald-600 dark:text-emerald-400">Video ↓</span>
+        <span className="text-purple-600 dark:text-purple-400">Video ↑</span>
+        <span className="text-rose-600 dark:text-rose-400">ICE RTT (ms)</span>
+        <span>· Bangkok time · click any point to focus timeline</span>
+      </span>
+    ) : chart === 'rtt' ? (
+      <span>
+        <span className="text-rose-600 dark:text-rose-400">ICE RTT (ms)</span>
+        {' · Bangkok time · click any point to focus timeline'}
+      </span>
+    ) : (
+      <span>
+        <span className="text-sky-600 dark:text-sky-400">↓ to app (down)</span>{' '}
+        /{' '}
+        <span className="text-amber-600 dark:text-amber-400">
+          ↑ to SIP (up)
+        </span>
+        {' · Bangkok time · click any point to focus timeline'}
+      </span>
+    )
 
   const renderLineChart = () => (
     <ResponsiveContainer width="100%" height="100%">
@@ -298,11 +425,36 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
           stroke="var(--border)"
           minTickGap={32}
         />
-        <YAxis
-          width={unit === 'mbps' && chart !== 'rtt' ? 54 : 46}
-          tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
-          stroke="var(--border)"
-        />
+        {chart !== 'rtt' ? (
+          <YAxis
+            yAxisId="bitrate"
+            width={unit === 'mbps' ? 54 : 46}
+            tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+            stroke="var(--border)"
+          />
+        ) : null}
+        {chart === 'all' ? (
+          <YAxis
+            key="rtt-right"
+            yAxisId="rtt"
+            orientation="right"
+            width={54}
+            tickFormatter={(v) => `${v} ms`}
+            tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+            stroke="var(--border)"
+          />
+        ) : null}
+        {chart === 'rtt' ? (
+          <YAxis
+            key="rtt-left"
+            yAxisId="rtt"
+            orientation="left"
+            width={54}
+            tickFormatter={(v) => `${v} ms`}
+            tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+            stroke="var(--border)"
+          />
+        ) : null}
         <Tooltip
           cursor={{
             stroke: 'var(--muted-foreground)',
@@ -312,24 +464,68 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
           content={
             <ChartTooltipContent
               labelFormatter={(v) => clock(Number(v))}
-              valueFormatter={(value) =>
-                chart === 'rtt'
-                  ? `${value} ms`
-                  : formatBitrateValue(value, unit)
+              valueFormatter={(value, entry) =>
+                formatCaseReviewTooltipValue(value, entry, unit)
               }
             />
           }
         />
-        {chart === 'rtt' ? (
+        {chart === 'all' ? (
+          <>
+            <Line
+              yAxisId="bitrate"
+              dataKey="down"
+              name="Audio ↓"
+              stroke="#0284c7"
+              dot={false}
+              isAnimationActive={false}
+            />
+            <Line
+              yAxisId="bitrate"
+              dataKey="up"
+              name="Audio ↑"
+              stroke="#d97706"
+              dot={false}
+              isAnimationActive={false}
+            />
+            <Line
+              yAxisId="bitrate"
+              dataKey="videoDown"
+              name="Video ↓"
+              stroke="#059669"
+              dot={false}
+              isAnimationActive={false}
+            />
+            <Line
+              yAxisId="bitrate"
+              dataKey="videoUp"
+              name="Video ↑"
+              stroke="#9333ea"
+              dot={false}
+              isAnimationActive={false}
+            />
+            <Line
+              yAxisId="rtt"
+              dataKey="rtt"
+              name="ICE RTT"
+              stroke="#e11d48"
+              strokeDasharray="4 2"
+              dot={false}
+              isAnimationActive={false}
+            />
+          </>
+        ) : chart === 'rtt' ? (
           <Line
+            yAxisId="rtt"
             dataKey="rtt"
             name="ICE RTT"
-            stroke="#0284c7"
+            stroke="#e11d48"
             isAnimationActive={false}
           />
         ) : (
           <>
             <Line
+              yAxisId="bitrate"
               dataKey={video ? 'videoDown' : 'down'}
               name="down"
               stroke="#0284c7"
@@ -337,6 +533,7 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
               isAnimationActive={false}
             />
             <Line
+              yAxisId="bitrate"
               dataKey={video ? 'videoUp' : 'up'}
               name="up"
               stroke="#d97706"
@@ -358,8 +555,9 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         className={button}
         aria-label="Graph"
         value={chart}
-        onChange={(ev) => setChart(ev.target.value)}
+        onChange={(ev) => setChart(ev.target.value as ChartMode)}
       >
+        <option value="all">All</option>
         <option value="audio">Audio</option>
         <option value="video">Video</option>
         <option value="rtt">RTT</option>
@@ -483,15 +681,15 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         RTP does not confirm playback. Export excludes raw payloads, phone
         numbers and SIP identities.
       </p>
+      {live.bar}
       {(info?.samples.length ?? 0) > 1 ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <strong>
-              {chartTitle} ·{' '}
-              <span className="text-sky-600 dark:text-sky-400">↓ to app</span> /{' '}
-              <span className="text-amber-600 dark:text-amber-400">
-                ↑ to SIP
-              </span>
+            <strong className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span>{chartTitle}</span>
+              <MetricHelp name="RTP bitrate / ICE RTT" />
+              <span>·</span>
+              {chartLegend}
             </strong>
             <div className="flex flex-wrap items-center gap-2">
               {chartControls}
@@ -506,18 +704,7 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
             open={chartFullscreen}
             onOpenChange={setChartFullscreen}
             title={chartTitle}
-            description={
-              <span>
-                <span className="text-sky-600 dark:text-sky-400">
-                  ↓ to app (down)
-                </span>{' '}
-                /{' '}
-                <span className="text-amber-600 dark:text-amber-400">
-                  ↑ to SIP (up)
-                </span>
-                {' · Bangkok time · click any point to focus timeline'}
-              </span>
-            }
+            description={chartDescription}
             controls={chartControls}
           >
             {renderLineChart()}
@@ -527,6 +714,13 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         <p className="text-xs text-muted-foreground">
           Bitrate requires two comparable RTP samples.
         </p>
+      )}
+      {info && (
+        <RTPPathPanel
+          key={live.follow}
+          samples={info.samples}
+          onFocus={setFocus}
+        />
       )}
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <strong>Timeline</strong>
@@ -548,21 +742,66 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
           </button>
         )}
       </div>
-      <div className="max-h-52 overflow-auto text-xs">
-        {filtered.map((r, i) => (
-          <div
-            key={i}
-            className={
-              'grid grid-cols-[60px_76px_1fr] gap-2 border-t py-1.5 ' +
-              (r.alert ? 'text-amber-700 dark:text-amber-300' : '')
-            }
+      <div className="max-h-52 overflow-auto rounded-md border border-border/60 p-2 text-xs">
+        {filtered.length > 0 ? (
+          <Timeline
+            aria-label="Call analysis timeline"
+            className="gap-0 [--timeline-connector-thickness:1px] [--timeline-dot-size:0.625rem]"
           >
-            <time>{clock(r.time)}</time>
-            <b className="truncate">{r.source}</b>
-            <span className="break-words">{r.label}</span>
-          </div>
-        ))}
-        {!filtered.length && 'No events in view'}
+            {filtered.map((r, i) => (
+              <TimelineItem
+                key={`${r.time}-${r.source}-${r.label}-${i}`}
+                data-alert={r.alert ? 'true' : 'false'}
+                className={cn(
+                  'grid grid-cols-[58px_var(--timeline-dot-size)_1fr] items-stretch gap-x-2 rounded px-1.5 pb-0 text-xs',
+                  r.alert &&
+                    'bg-amber-500/10 text-amber-700 dark:text-amber-300',
+                )}
+              >
+                <TimelineTime
+                  dateTime={
+                    Number.isFinite(r.time)
+                      ? new Date(r.time).toISOString()
+                      : undefined
+                  }
+                  className={cn(
+                    'py-1 font-mono text-[11px] leading-4 tabular-nums',
+                    r.alert
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-muted-foreground',
+                  )}
+                >
+                  {clock(r.time)}
+                </TimelineTime>
+                <div className="relative flex justify-center py-1">
+                  <TimelineConnector className="start-[calc(var(--timeline-dot-size)/2-var(--timeline-connector-thickness)/2)] top-[calc(0.25rem+0.5rem)] h-full" />
+                  <TimelineDot
+                    data-alert={r.alert ? 'true' : 'false'}
+                    className={cn(
+                      'mt-[3px] border-[1.5px]',
+                      r.alert
+                        ? 'border-amber-500 bg-amber-500 dark:border-amber-400 dark:bg-amber-400'
+                        : 'border-border bg-muted-foreground/60',
+                    )}
+                  />
+                </div>
+                <TimelineContent className="flex min-w-0 flex-wrap items-baseline gap-1.5 py-1 leading-4">
+                  <Badge
+                    variant={r.alert ? 'warning' : 'outline'}
+                    className="h-4 px-1.5 text-[10px] font-medium"
+                  >
+                    {r.source}
+                  </Badge>
+                  <span className="min-w-0 break-words">{r.label}</span>
+                </TimelineContent>
+              </TimelineItem>
+            ))}
+          </Timeline>
+        ) : (
+          <p className="py-4 text-center text-muted-foreground">
+            No events in view
+          </p>
+        )}
       </div>
     </section>
   )

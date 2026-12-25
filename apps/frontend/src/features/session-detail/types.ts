@@ -1,5 +1,6 @@
 import type { Evidence } from '@/features/incidents/model'
 import type { ClientInfo } from '@/components/ClientBadge'
+
 export interface SessionEvent {
   id: number
   timestamp: string
@@ -104,6 +105,7 @@ export interface SessionOverview extends ClientInfo {
   audioProfile?: string
   videoProfile?: string
   videoRejected: boolean
+  liveSeconds?: number
   liveState?: string
   liveDurationSec?: number
 }

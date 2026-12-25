@@ -68,7 +68,7 @@ func videoRTXCodecParameters(payloadType, associatedPayloadType webrtc.PayloadTy
 }
 
 // videoRTCPFeedback is the H.264 feedback set advertised to the phone.
-// goog-remb is omitted: this gateway does not generate REMB. transport-cc is
+// REMB carries the bridged receiver ceiling alongside TWCC. transport-cc is
 // advertised only when the TWCC sender interceptor is installed with it.
 func videoRTCPFeedback(twccEnabled bool) []webrtc.RTCPFeedback {
 	feedback := []webrtc.RTCPFeedback{
@@ -77,7 +77,7 @@ func videoRTCPFeedback(twccEnabled bool) []webrtc.RTCPFeedback {
 		{Type: "ccm", Parameter: "fir"},
 	}
 	if twccEnabled {
-		feedback = append(feedback, webrtc.RTCPFeedback{Type: "transport-cc"})
+		feedback = append(feedback, webrtc.RTCPFeedback{Type: "transport-cc"}, webrtc.RTCPFeedback{Type: "goog-remb"})
 	}
 	return feedback
 }
@@ -154,7 +154,7 @@ func newGatewayWebRTCAPI(twccEnabled bool, sessionID string, ice config.WebRTCIC
 	return newGatewayWebRTCAPIWithMux(twccEnabled, sessionID, ice, nil)
 }
 
-func newGatewayWebRTCAPIWithMux(twccEnabled bool, sessionID string, ice config.WebRTCICEConfig, mux *iceMuxSet) (*webrtc.API, error) {
+func newGatewayWebRTCAPIWithMux(twccEnabled bool, sessionID string, ice config.WebRTCICEConfig, mux *iceMuxSet, delivery ...*downlinkTWCC) (*webrtc.API, error) {
 	mediaEngine, err := createCustomMediaEngineWithTWCC(twccEnabled)
 	if err != nil {
 		return nil, err
@@ -164,6 +164,9 @@ func newGatewayWebRTCAPIWithMux(twccEnabled bool, sessionID string, ice config.W
 		return nil, err
 	}
 	if twccEnabled {
+		if len(delivery) > 0 && delivery[0] != nil {
+			registry.Add(delivery[0])
+		}
 		if err := registerTransportCC(mediaEngine); err != nil {
 			return nil, err
 		}
@@ -745,4 +748,3 @@ func PreferWebRTCH264PacketizationModeForSession(s *Session, pc *webrtc.PeerConn
 	}
 	return effectiveMode, nil
 }
-

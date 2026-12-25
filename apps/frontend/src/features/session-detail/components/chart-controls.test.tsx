@@ -7,12 +7,22 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ReactNode } from 'react'
+import {
+  cloneElement,
+  isValidElement,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
 
 import type { Pulse } from '@/features/incidents/model'
 import type { SessionOverview, SessionStats } from '../types'
 
-import { CaseReview, bitrate } from './case-review'
+import {
+  CaseReview,
+  bitrate,
+  formatCaseReviewTooltipValue,
+} from './case-review'
 import {
   ChartTooltipContent,
   convertBitrate,
@@ -61,15 +71,60 @@ const mockFetchSessionEvents = vi.fn()
 const mockFetchSessionStats = vi.fn()
 const mockFetchClientDiagnosticSessionEvents = vi.fn()
 
+type RecordedLine = {
+  dataKey?: string | number
+  name?: string | number
+  yAxisId?: string | number
+  stroke?: string
+  strokeDasharray?: string | number
+}
+
+type RecordedYAxis = {
+  yAxisId?: string | number
+  orientation?: string
+  tickFormatter?: (value: unknown) => string
+}
+
+const recordedLines: Array<RecordedLine> = []
+const recordedYAxes: Array<RecordedYAxis> = []
+
 vi.mock('recharts', async () => {
   const actual = await vi.importActual<typeof import('recharts')>('recharts')
   return {
     ...actual,
     ResponsiveContainer: ({ children }: { children?: ReactNode }) => (
       <div data-testid="responsive-chart" style={{ width: 640, height: 320 }}>
-        {children}
+        {isValidElement(children)
+          ? cloneElement(
+              children as ReactElement<{ width?: number; height?: number }>,
+              { width: 640, height: 320 },
+            )
+          : children}
       </div>
     ),
+    YAxis: (props: ComponentProps<typeof actual.YAxis>) => {
+      recordedYAxes.push({
+        yAxisId: props.yAxisId,
+        orientation: props.orientation,
+        tickFormatter: props.tickFormatter as
+          | ((value: unknown) => string)
+          | undefined,
+      })
+      return <actual.YAxis {...props} />
+    },
+    Line: (props: ComponentProps<typeof actual.Line>) => {
+      recordedLines.push({
+        dataKey:
+          typeof props.dataKey === 'string' || typeof props.dataKey === 'number'
+            ? props.dataKey
+            : undefined,
+        name: props.name,
+        yAxisId: props.yAxisId,
+        stroke: props.stroke,
+        strokeDasharray: props.strokeDasharray,
+      })
+      return <actual.Line {...props} />
+    },
   }
 })
 
@@ -89,6 +144,8 @@ vi.mock(
 )
 
 beforeEach(() => {
+  recordedLines.length = 0
+  recordedYAxes.length = 0
   mockFetchSessionEvents.mockReset()
   mockFetchSessionStats.mockReset()
   mockFetchClientDiagnosticSessionEvents.mockReset()
@@ -136,6 +193,71 @@ describe('chart-controls helpers and tooltip', () => {
     expect(screen.getByText('17:03:21')).toBeTruthy()
     expect(screen.getByText('22.4 kbps')).toBeTruthy()
     expect(screen.getByText('45.3 kbps')).toBeTruthy()
+  })
+
+  it('formats audio/video bitrates and ICE RTT ms accurately in mixed tooltip', () => {
+    expect(
+      formatCaseReviewTooltipValue(120.5, { dataKey: 'down' }, 'kbps'),
+    ).toBe('120.5 kbps')
+    expect(
+      formatCaseReviewTooltipValue(1.25, { dataKey: 'videoDown' }, 'mbps'),
+    ).toBe('1.250 Mbps')
+    expect(formatCaseReviewTooltipValue(42, { dataKey: 'rtt' }, 'kbps')).toBe(
+      '42 ms',
+    )
+    expect(formatCaseReviewTooltipValue(42, { dataKey: 'rtt' }, 'mbps')).toBe(
+      '42 ms',
+    )
+
+    const { rerender } = render(
+      <ChartTooltipContent
+        active
+        label={1700000000000}
+        labelFormatter={() => '17:03:21'}
+        valueFormatter={(v, entry) =>
+          formatCaseReviewTooltipValue(v, entry, 'kbps')
+        }
+        payload={[
+          { name: 'Audio ↓', dataKey: 'down', value: 22.4, stroke: '#0284c7' },
+          {
+            name: 'Video ↓',
+            dataKey: 'videoDown',
+            value: 1000,
+            stroke: '#059669',
+          },
+          { name: 'ICE RTT', dataKey: 'rtt', value: 30, stroke: '#e11d48' },
+        ]}
+      />,
+    )
+
+    expect(screen.getByText('22.4 kbps')).toBeTruthy()
+    expect(screen.getByText('1000.0 kbps')).toBeTruthy()
+    expect(screen.getByText('30 ms')).toBeTruthy()
+
+    rerender(
+      <ChartTooltipContent
+        active
+        label={1700000000000}
+        labelFormatter={() => '17:03:21'}
+        valueFormatter={(v, entry) =>
+          formatCaseReviewTooltipValue(v, entry, 'mbps')
+        }
+        payload={[
+          { name: 'Audio ↓', dataKey: 'down', value: 0.022, stroke: '#0284c7' },
+          {
+            name: 'Video ↓',
+            dataKey: 'videoDown',
+            value: 1,
+            stroke: '#059669',
+          },
+          { name: 'ICE RTT', dataKey: 'rtt', value: 30, stroke: '#e11d48' },
+        ]}
+      />,
+    )
+
+    expect(screen.getByText('0.022 Mbps')).toBeTruthy()
+    expect(screen.getByText('1.000 Mbps')).toBeTruthy()
+    expect(screen.getByText('30 ms')).toBeTruthy()
   })
 })
 
@@ -185,7 +307,7 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
     })
   })
 
-  it('switches between kbps and Mbps and opens fullscreen chart dialog', async () => {
+  it('defaults to All mode with 5 series, dual Y-axes, unit toggle, and fullscreen dialog', async () => {
     mockFetchSessionStats.mockResolvedValue({
       items: sampleStats,
       total: sampleStats.length,
@@ -194,11 +316,76 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
     render(<CaseReview overview={overview} />)
 
     await waitFor(() =>
-      expect(screen.getByText(/RTP bitrate · kbps/)).toBeTruthy(),
+      expect(
+        screen.getByText('RTP bitrate · kbps · ICE RTT · ms'),
+      ).toBeTruthy(),
     )
 
+    const select = screen.getByLabelText('Graph') as HTMLSelectElement
+    expect(select.value).toBe('all')
+    expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      'all',
+      'audio',
+      'video',
+      'rtt',
+    ])
+
+    expect(screen.getByText('Audio ↓')).toBeTruthy()
+    expect(screen.getByText('Audio ↑')).toBeTruthy()
+    expect(screen.getByText('Video ↓')).toBeTruthy()
+    expect(screen.getByText('Video ↑')).toBeTruthy()
+    expect(screen.getByText('ICE RTT')).toBeTruthy()
+
+    const latestYAxes = recordedYAxes.slice(-2)
+    expect(latestYAxes).toHaveLength(2)
+    expect(latestYAxes[0]).toMatchObject({ yAxisId: 'bitrate' })
+    expect(latestYAxes[1]).toMatchObject({
+      yAxisId: 'rtt',
+      orientation: 'right',
+    })
+    expect(latestYAxes[1]?.tickFormatter?.(30)).toBe('30 ms')
+
+    const latestLines = recordedLines.slice(-5)
+    expect(latestLines).toEqual([
+      {
+        dataKey: 'down',
+        name: 'Audio ↓',
+        yAxisId: 'bitrate',
+        stroke: '#0284c7',
+        strokeDasharray: undefined,
+      },
+      {
+        dataKey: 'up',
+        name: 'Audio ↑',
+        yAxisId: 'bitrate',
+        stroke: '#d97706',
+        strokeDasharray: undefined,
+      },
+      {
+        dataKey: 'videoDown',
+        name: 'Video ↓',
+        yAxisId: 'bitrate',
+        stroke: '#059669',
+        strokeDasharray: undefined,
+      },
+      {
+        dataKey: 'videoUp',
+        name: 'Video ↑',
+        yAxisId: 'bitrate',
+        stroke: '#9333ea',
+        strokeDasharray: undefined,
+      },
+      {
+        dataKey: 'rtt',
+        name: 'ICE RTT',
+        yAxisId: 'rtt',
+        stroke: '#e11d48',
+        strokeDasharray: '4 2',
+      },
+    ])
+
     fireEvent.click(screen.getByRole('button', { name: 'Mbps' }))
-    expect(screen.getByText(/RTP bitrate · Mbps/)).toBeTruthy()
+    expect(screen.getByText('RTP bitrate · Mbps · ICE RTT · ms')).toBeTruthy()
 
     fireEvent.click(
       screen.getByRole('button', {
@@ -207,10 +394,93 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
     )
 
     const dialog = screen.getByRole('dialog')
-    expect(within(dialog).getByText('RTP bitrate · Mbps')).toBeTruthy()
+    expect(
+      within(dialog).getByText('RTP bitrate · Mbps · ICE RTT · ms'),
+    ).toBeTruthy()
+    expect(within(dialog).getByText('Audio ↓')).toBeTruthy()
+    expect(within(dialog).getByText('ICE RTT (ms)')).toBeTruthy()
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'kbps' }))
-    expect(within(dialog).getByText('RTP bitrate · kbps')).toBeTruthy()
+    expect(
+      within(dialog).getByText('RTP bitrate · kbps · ICE RTT · ms'),
+    ).toBeTruthy()
+
+    fireEvent.change(within(dialog).getByLabelText('Graph'), {
+      target: { value: 'rtt' },
+    })
+    expect(within(dialog).getByText('ICE RTT · ms')).toBeTruthy()
+    expect(
+      within(dialog).queryByRole('group', { name: 'Bitrate unit' }),
+    ).toBeNull()
+  })
+
+  it('switches cleanly between all, audio, video, and rtt modes', async () => {
+    mockFetchSessionStats.mockResolvedValue({
+      items: sampleStats,
+      total: sampleStats.length,
+    })
+
+    render(<CaseReview overview={overview} />)
+
+    await waitFor(() =>
+      expect(
+        screen.getByText('RTP bitrate · kbps · ICE RTT · ms'),
+      ).toBeTruthy(),
+    )
+
+    const select = screen.getByLabelText('Graph') as HTMLSelectElement
+
+    recordedLines.length = 0
+    recordedYAxes.length = 0
+    fireEvent.change(select, { target: { value: 'audio' } })
+    expect(screen.getByText('RTP bitrate · kbps')).toBeTruthy()
+    expect(screen.getByText('↓ to app')).toBeTruthy()
+    expect(screen.getByText('↑ to SIP')).toBeTruthy()
+    expect(screen.getByRole('group', { name: 'Bitrate unit' })).toBeTruthy()
+    expect(recordedYAxes).toHaveLength(1)
+    expect(recordedYAxes[0]).toMatchObject({ yAxisId: 'bitrate' })
+    expect(recordedLines.map((l) => [l.dataKey, l.yAxisId])).toEqual([
+      ['down', 'bitrate'],
+      ['up', 'bitrate'],
+    ])
+
+    recordedLines.length = 0
+    recordedYAxes.length = 0
+    fireEvent.change(select, { target: { value: 'video' } })
+    expect(screen.getByText('RTP bitrate · kbps')).toBeTruthy()
+    expect(screen.getByRole('group', { name: 'Bitrate unit' })).toBeTruthy()
+    expect(recordedYAxes).toHaveLength(1)
+    expect(recordedYAxes[0]).toMatchObject({ yAxisId: 'bitrate' })
+    expect(recordedLines.map((l) => [l.dataKey, l.yAxisId])).toEqual([
+      ['videoDown', 'bitrate'],
+      ['videoUp', 'bitrate'],
+    ])
+
+    recordedLines.length = 0
+    recordedYAxes.length = 0
+    fireEvent.change(select, { target: { value: 'rtt' } })
+    expect(screen.getByText('ICE RTT · ms')).toBeTruthy()
+    expect(screen.getByText('ICE RTT')).toBeTruthy()
+    expect(screen.queryByText('↓ to app')).toBeNull()
+    expect(screen.queryByText('↑ to SIP')).toBeNull()
+    expect(screen.queryByRole('group', { name: 'Bitrate unit' })).toBeNull()
+    expect(recordedYAxes).toHaveLength(1)
+    expect(recordedYAxes[0]).toMatchObject({
+      yAxisId: 'rtt',
+      orientation: 'left',
+    })
+    expect(recordedYAxes[0]?.tickFormatter?.(25)).toBe('25 ms')
+    expect(recordedLines.map((l) => [l.dataKey, l.yAxisId])).toEqual([
+      ['rtt', 'rtt'],
+    ])
+
+    recordedLines.length = 0
+    recordedYAxes.length = 0
+    fireEvent.change(select, { target: { value: 'all' } })
+    expect(screen.getByText('RTP bitrate · kbps · ICE RTT · ms')).toBeTruthy()
+    expect(screen.getByRole('group', { name: 'Bitrate unit' })).toBeTruthy()
+    expect(recordedYAxes).toHaveLength(2)
+    expect(recordedLines).toHaveLength(5)
   })
 })
 

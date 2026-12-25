@@ -26,6 +26,7 @@ import (
 
 // Server represents the HTTP/WebSocket API server
 type Server struct {
+	liveWatch     watchRegistry
 	wsHistory     []connectionRecord
 	MediaPolicies *policy.Cache
 	desktopLeases map[string]*desktopLease // protected by mu
@@ -404,6 +405,7 @@ func (s *Server) effectiveOfferICEHasTURN() bool {
 // Start starts the HTTP server with graceful shutdown support
 func (s *Server) Start(ctx context.Context) error {
 	s.startStatsCollector(ctx)
+	s.startBandwidth(ctx)
 	s.startChatImageStore(ctx)
 	router := s.newRouter()
 
@@ -451,6 +453,7 @@ func (s *Server) newRouter() *mux.Router {
 		fmt.Printf("Public WebSocket endpoint enabled: /ws-public\n")
 	}
 	if s.config.EnableAgentWS {
+		router.HandleFunc("/api/agent-video-profile", s.handleAgentVideoProfile).Methods("GET", "OPTIONS")
 		router.HandleFunc("/ws-agent", s.handleAgentWebSocket)
 		fmt.Printf("Agent WebSocket endpoint enabled: /ws-agent\n")
 	}
@@ -492,6 +495,8 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dtmf/{sessionId}", s.handleDTMF).Methods("POST", "OPTIONS")
 		api.HandleFunc("/switch", s.handleSwitch).Methods("POST", "OPTIONS")
 		api.HandleFunc("/sessions/history", s.handleListSessionHistory).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/{sessionId}/live", s.handleLiveWatch).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/{sessionId}/changes", s.handleWatchChanges).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/overview", s.handleGetSessionOverview).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/events", s.handleListSessionEvents).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/payloads", s.handleListSessionPayloads).Methods("GET", "OPTIONS")
@@ -510,6 +515,8 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dashboard/summary", s.handleDashboardSummary).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sip-servers", s.handleMedia).Methods("GET", "POST", "PUT", "OPTIONS")
 		api.HandleFunc("/sip-call-profile", s.handleCallProfile).Methods("GET", "OPTIONS")
+		api.HandleFunc("/config/bandwidth", s.handleBandwidth).Methods("GET", "PUT", "OPTIONS")
+		api.HandleFunc("/config/bandwidth/live", s.handleBandwidthLive).Methods("GET", "OPTIONS")
 		api.HandleFunc("/config/keyframes", s.handleKeyframes).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/config", s.handleGetConfig).Methods("GET", "OPTIONS")
 		api.HandleFunc("/client-diagnostics", s.handleClientDiagnostics).Methods("POST", "OPTIONS")

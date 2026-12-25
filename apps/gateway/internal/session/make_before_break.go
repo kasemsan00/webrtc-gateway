@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -108,6 +109,17 @@ func (s *Session) WriteAudioToWebRTC(data []byte) error {
 	}
 	if _, err := primary.Write(data); err != nil {
 		return err
+	}
+	if len(data) >= 12 && data[0]>>6 == 2 {
+		ts := binary.BigEndian.Uint32(data[4:])
+		ssrc := binary.BigEndian.Uint32(data[8:])
+		delta := ts - s.audioPaceTS
+		if ssrc == s.audioPaceSSRC && delta >= 240 && delta <= 2880 {
+			s.pacing.audioDue.Store(time.Now().Add(time.Duration(delta) * time.Second / 48000).UnixNano())
+		} else {
+			s.pacing.audioDue.Store(0)
+		}
+		s.audioPaceTS, s.audioPaceSSRC = ts, ssrc
 	}
 	s.noteAudioInRawRTP(len(data))
 	if legacy != nil && legacy != primary {

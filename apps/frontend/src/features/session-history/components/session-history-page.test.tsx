@@ -123,3 +123,31 @@ describe('SessionHistoryPage filters', () => {
     expect(arg.search(mockSearch)).toEqual({})
   })
 })
+
+describe('SessionHistoryPage live state', () => {
+  it('uses live evidence only for open calls and ignores stale recorded activity', async () => {
+    const createdAt = '2026-12-25T00:00:00Z'
+    const items = [
+      { liveState: 'active' },
+      { liveState: 'remote' },
+      { finalState: 'active' },
+      { endedAt: '2026-12-25T00:01:00Z', finalState: 'ended', liveState: 'active' },
+    ].map((row, index) => ({
+      sessionId: `session-${index}`,
+      createdAt,
+      updatedAt: createdAt,
+      finalState: 'new',
+      direction: 'outbound',
+      fromUri: '1001',
+      toUri: '1002',
+      endReason: '',
+      ...row,
+    }))
+    mockFetchSessionHistory.mockResolvedValue({ items, total: items.length })
+    render(<SessionHistoryPage />)
+    await screen.findByText('remote')
+    for (const state of ['active', 'unverified', 'ended']) {
+      expect(screen.getAllByText(state)).toHaveLength(1)
+    }
+  })
+})

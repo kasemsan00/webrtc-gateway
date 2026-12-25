@@ -246,6 +246,7 @@ func (s *Session) deliverUplinkVideo(pkt heldUplinkVideo) {
 	if !pkt.readAt.IsZero() {
 		s.insights.up.add(time.Since(pkt.readAt))
 	}
+	s.noteSIPWrite(true, pkt.data, &pkt.addr)
 	s.liveMedia.sipWritten.record(pkt.marker)
 	if !nonH264 {
 		s.observeUplinkParameterSets(pkt.data, payload, pkt.rtpTS, pkt.marker, keyframe, time.Now())

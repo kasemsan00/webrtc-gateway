@@ -1,5 +1,3 @@
-import { CaseReview } from './case-review'
-import { ClientBadge } from '@/components/ClientBadge'
 import {
   RiArrowLeftLine,
   RiArrowRightLine,
@@ -11,6 +9,8 @@ import {
 } from '@remixicon/react'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { CaseReview } from './case-review'
+import { LiveTab, useLiveTab } from './live-session'
 import { VideoHistoryPanel } from './video-history-panel'
 import type { ColumnDef } from '@tanstack/react-table'
 
@@ -24,6 +24,7 @@ import type {
 import type { CallTarget } from '@/features/active-sessions/components/call-control-dialogs'
 import type { Insight } from '@/features/session-detail/insights'
 import type { SessionDetailTab } from '@/lib/search-params'
+import { ClientBadge } from '@/components/ClientBadge'
 import { CallProfile } from '@/components/CallProfile'
 import { MediaRouteHelp } from '@/components/MediaRoute'
 
@@ -40,6 +41,15 @@ import {
 } from '@/components/ui/dialog'
 import { ServerPaginationControls } from '@/components/ui/server-pagination-controls'
 import { CopyButton, IdCell, copyText } from '@/components/ui/table-cells'
+import {
+  Timeline,
+  TimelineConnector,
+  TimelineContent,
+  TimelineDot,
+  TimelineItem,
+  TimelineTime,
+  TimelineTitle,
+} from '@/components/ui/timeline'
 import {
   DtmfDialog,
   HangupDialog,
@@ -373,15 +383,17 @@ function Detail() {
             onRefresh={() => void loadOverview()}
           />
         )}
-        {tab === 'events' && (
-          <EventsTab sessionId={sessionId} callStart={overview?.createdAt} />
-        )}
-        {tab === 'payloads' && <PayloadsTab sessionId={sessionId} />}
-        {tab === 'dialogs' && <DialogsTab sessionId={sessionId} />}
-        {tab === 'stats' && <StatsTab sessionId={sessionId} />}
-        {tab === 'client-diagnostics' && (
-          <ClientDiagnosticsTab sessionId={sessionId} />
-        )}
+        <LiveTab.Provider value={isLive && overview?.liveSeconds !== 0}>
+          {tab === 'events' && (
+            <EventsTab sessionId={sessionId} callStart={overview?.createdAt} />
+          )}
+          {tab === 'payloads' && <PayloadsTab sessionId={sessionId} />}
+          {tab === 'dialogs' && <DialogsTab sessionId={sessionId} />}
+          {tab === 'stats' && <StatsTab sessionId={sessionId} />}
+          {tab === 'client-diagnostics' && (
+            <ClientDiagnosticsTab sessionId={sessionId} />
+          )}
+        </LiveTab.Provider>
       </div>
 
       <HangupDialog
@@ -701,6 +713,15 @@ const SEVERITY_DOT: Record<ReturnType<typeof eventSeverity>, string> = {
   info: 'bg-sky-500',
 }
 
+const SEVERITY_DOT_RING: Record<ReturnType<typeof eventSeverity>, string> = {
+  error: 'border-rose-500 bg-rose-50 dark:border-rose-400 dark:bg-rose-950',
+  warning:
+    'border-amber-500 bg-amber-50 dark:border-amber-400 dark:bg-amber-950',
+  success:
+    'border-emerald-500 bg-emerald-50 dark:border-emerald-400 dark:bg-emerald-950',
+  info: 'border-sky-500/50 bg-background dark:border-sky-400/50',
+}
+
 function EventsTab({
   sessionId,
   callStart,
@@ -814,6 +835,13 @@ function EventsTab({
     [base],
   )
 
+  const changePage = useLiveTab(
+    list.reload,
+    list.refreshing,
+    list.page,
+    list.totalPages,
+    list.setPage,
+  )
   if (list.loading) return <LoadingState />
 
   return (
@@ -890,7 +918,7 @@ function EventsTab({
         totalPages={list.totalPages}
         total={list.total}
         pageSize={list.pageSize}
-        onPageChange={list.setPage}
+        onPageChange={changePage}
         onPageSizeChange={list.setPageSize}
         totalLabel="events"
       />
@@ -928,7 +956,7 @@ function EventsTab({
   )
 }
 
-function EventTimeline({
+export function EventTimeline({
   events,
   base,
   onView,
@@ -945,78 +973,110 @@ function EventTimeline({
     )
   }
   return (
-    <ol className="relative space-y-0.5 rounded-md border border-border p-2">
-      <li className="grid grid-cols-[80px_24px_1fr] gap-2 px-2 pb-1 text-[10px] uppercase tracking-wide text-muted-foreground">
+    <div className="rounded-md border border-border p-2">
+      <div className="grid grid-cols-[76px_20px_1fr] items-center gap-x-2.5 px-2 pb-1.5 text-[10px] uppercase tracking-wide text-muted-foreground">
         <span>Offset</span>
         <span />
         <span>
-          Event · <RiArrowRightLine className="inline size-3" /> sent by gateway
-          · <RiArrowLeftLine className="inline size-3" /> received from far end
+          Event ·{' '}
+          <RiArrowRightLine className="inline size-3 text-cyan-600 dark:text-cyan-400" />{' '}
+          sent by gateway ·{' '}
+          <RiArrowLeftLine className="inline size-3 text-violet-600 dark:text-violet-400" />{' '}
+          received from far end
         </span>
-      </li>
-      {events.map((event) => {
-        const severity = eventSeverity(event)
-        const direction = eventDirection(event.name)
-        const hasData = event.data && Object.keys(event.data).length > 0
-        return (
-          <li
-            key={event.id}
-            className={cn(
-              'grid grid-cols-[80px_24px_1fr] items-center gap-2 rounded px-2 py-1 text-xs',
-              SEVERITY_ROW[severity],
-            )}
-          >
-            <span
-              className="font-mono text-[10px] text-muted-foreground"
-              title={formatTimestamp(event.timestamp)}
-            >
-              {formatOffset(event.timestamp, base)}
-            </span>
-            <span className="flex items-center justify-center">
-              {direction === 'out' ? (
-                <RiArrowRightLine className="size-3.5 text-cyan-600 dark:text-cyan-400" />
-              ) : direction === 'in' ? (
-                <RiArrowLeftLine className="size-3.5 text-violet-600 dark:text-violet-400" />
-              ) : (
-                <span
-                  className={cn('size-2 rounded-full', SEVERITY_DOT[severity])}
-                />
+      </div>
+      <Timeline
+        aria-label="Session events timeline"
+        className="gap-0.5 [--timeline-connector-thickness:1px] [--timeline-dot-size:1.25rem]"
+      >
+        {events.map((event) => {
+          const severity = eventSeverity(event)
+          const direction = eventDirection(event.name)
+          const hasData = event.data && Object.keys(event.data).length > 0
+          return (
+            <TimelineItem
+              key={event.id}
+              data-severity={severity}
+              className={cn(
+                'grid grid-cols-[76px_var(--timeline-dot-size)_1fr] items-stretch gap-x-2.5 rounded px-2 pb-0 text-xs',
+                SEVERITY_ROW[severity],
               )}
-            </span>
-            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="font-medium" title={event.name}>
-                {humanizeEventName(event.name)}
-              </span>
-              {event.sipStatusCode ? (
-                <SIPStatusBadge statusCode={event.sipStatusCode} />
-              ) : null}
-              {event.state ? (
-                <span className="text-[10px] text-muted-foreground">
-                  state: {event.state}
-                </span>
-              ) : null}
-              <Badge variant="outline" className="text-[9px]">
-                {event.category}
-              </Badge>
-              {event.payloadId ? (
-                <span className="text-[10px] text-muted-foreground">
-                  payload #{event.payloadId}
-                </span>
-              ) : null}
-              {hasData ? (
-                <button
-                  type="button"
-                  className="text-[10px] text-cyan-700 hover:underline dark:text-cyan-400"
-                  onClick={() => onView(event)}
+            >
+              <TimelineTime
+                dateTime={event.timestamp}
+                title={formatTimestamp(event.timestamp)}
+                className="py-1 text-left font-mono text-[10px] leading-5 tabular-nums text-muted-foreground"
+              >
+                {formatOffset(event.timestamp, base) ||
+                  formatTimestamp(event.timestamp)}
+              </TimelineTime>
+              <div className="relative flex justify-center py-1">
+                <TimelineConnector className="start-[calc(var(--timeline-dot-size)/2-var(--timeline-connector-thickness)/2)] top-[calc(0.25rem+var(--timeline-dot-size)/2)] h-[calc(100%+0.125rem)]" />
+                <TimelineDot
+                  data-severity={severity}
+                  data-direction={direction ?? 'internal'}
+                  className={cn('border-[1.5px]', SEVERITY_DOT_RING[severity])}
                 >
-                  data
-                </button>
-              ) : null}
-            </span>
-          </li>
-        )
-      })}
-    </ol>
+                  {direction === 'out' ? (
+                    <RiArrowRightLine
+                      aria-label="Sent by gateway"
+                      className="size-3 text-cyan-600 dark:text-cyan-400"
+                    />
+                  ) : direction === 'in' ? (
+                    <RiArrowLeftLine
+                      aria-label="Received from far end"
+                      className="size-3 text-violet-600 dark:text-violet-400"
+                    />
+                  ) : (
+                    <span
+                      className={cn(
+                        'size-2 rounded-full',
+                        SEVERITY_DOT[severity],
+                      )}
+                    />
+                  )}
+                </TimelineDot>
+              </div>
+              <TimelineContent className="flex min-w-0 flex-wrap items-center gap-1.5 py-1">
+                <TimelineTitle
+                  asChild
+                  className="text-xs font-medium leading-5 text-foreground"
+                >
+                  <span title={event.name}>
+                    {humanizeEventName(event.name)}
+                  </span>
+                </TimelineTitle>
+                {event.sipStatusCode ? (
+                  <SIPStatusBadge statusCode={event.sipStatusCode} />
+                ) : null}
+                {event.state ? (
+                  <span className="text-[10px] text-muted-foreground">
+                    state: {event.state}
+                  </span>
+                ) : null}
+                <Badge variant="outline" className="text-[9px]">
+                  {event.category}
+                </Badge>
+                {event.payloadId ? (
+                  <span className="text-[10px] text-muted-foreground">
+                    payload #{event.payloadId}
+                  </span>
+                ) : null}
+                {hasData ? (
+                  <button
+                    type="button"
+                    className="text-[10px] text-cyan-700 hover:underline dark:text-cyan-400"
+                    onClick={() => onView(event)}
+                  >
+                    data
+                  </button>
+                ) : null}
+              </TimelineContent>
+            </TimelineItem>
+          )
+        })}
+      </Timeline>
+    </div>
   )
 }
 
@@ -1120,6 +1180,13 @@ function PayloadsTab({ sessionId }: { sessionId: string }) {
     [handleViewPayload, payloadLoading],
   )
 
+  const changePage = useLiveTab(
+    list.reload,
+    list.refreshing,
+    list.page,
+    list.totalPages,
+    list.setPage,
+  )
   if (list.loading) return <LoadingState />
 
   return (
@@ -1140,7 +1207,7 @@ function PayloadsTab({ sessionId }: { sessionId: string }) {
         totalPages={list.totalPages}
         total={list.total}
         pageSize={list.pageSize}
-        onPageChange={list.setPage}
+        onPageChange={changePage}
         onPageSizeChange={list.setPageSize}
         totalLabel="payloads"
       />
@@ -1300,6 +1367,13 @@ function DialogsTab({ sessionId }: { sessionId: string }) {
     [],
   )
 
+  const changePage = useLiveTab(
+    list.reload,
+    list.refreshing,
+    list.page,
+    list.totalPages,
+    list.setPage,
+  )
   if (list.loading) return <LoadingState />
 
   return (
@@ -1319,7 +1393,7 @@ function DialogsTab({ sessionId }: { sessionId: string }) {
         totalPages={list.totalPages}
         total={list.total}
         pageSize={list.pageSize}
-        onPageChange={list.setPage}
+        onPageChange={changePage}
         onPageSizeChange={list.setPageSize}
         totalLabel="snapshots"
       />
@@ -1498,6 +1572,13 @@ function StatsTab({ sessionId }: { sessionId: string }) {
     [],
   )
 
+  const changePage = useLiveTab(
+    list.reload,
+    list.refreshing,
+    list.page,
+    list.totalPages,
+    list.setPage,
+  )
   if (list.loading) return <LoadingState />
 
   return (
@@ -1519,7 +1600,7 @@ function StatsTab({ sessionId }: { sessionId: string }) {
         totalPages={list.totalPages}
         total={list.total}
         pageSize={list.pageSize}
-        onPageChange={list.setPage}
+        onPageChange={changePage}
         onPageSizeChange={list.setPageSize}
         totalLabel="samples"
       />

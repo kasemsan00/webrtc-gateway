@@ -45,7 +45,7 @@ type AuxVideo struct {
 	// primaryVideo marks a SIP 2nd m=video downlink (e.g. Asterisk ConfBridge
 	// SFU) that feeds the primary WebRTC camera VideoTrack rather than a
 	// separate screen-share track.
-	primaryVideo      bool
+	primaryVideo bool
 	// peerConfirmed is set once the far end reported it shows the stream.
 	peerConfirmed bool
 	// remoteHeld is set when an inbound SIP offer marks the auxiliary m-line
@@ -127,6 +127,7 @@ func (s *Session) OpenAuxVideo(rtpConn, rtcpConn *net.UDPConn, rtpPort, rtcpPort
 		payloadType:       DefaultSIPVideoPayloadType(s.GetSIPVideoCodec()),
 		packetizationMode: 1,
 	}
+	aux.history.budget.policy = s.bandwidth
 	aux.uplink.waitIDR = true
 	aux.reorder = NewVideoReorderBuffer(s.ID+"/aux", aux.writeDownlink)
 	aux.reorder.SetSkipHandler(func(skipped int, fromSeq, toSeq uint16) {

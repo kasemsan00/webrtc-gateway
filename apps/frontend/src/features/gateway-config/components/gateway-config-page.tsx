@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 
+import { BandwidthSettings } from './bandwidth-settings'
 import { KeyframeSettings } from './keyframe-settings'
 import type {
   ConfigValueType,
@@ -220,6 +221,7 @@ export function GatewayConfigPage() {
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <Header>
+        <BandwidthSettings />
         <div className="flex items-center gap-2">
           <Button
             variant="outline"

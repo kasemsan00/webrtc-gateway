@@ -170,6 +170,7 @@ type SIPConfig struct {
 	VideoTSRebase                        bool   // Rebase WebRTC→SIP video RTP timestamps per call (default: on)
 	VideoTSBase                          uint32 // First outbound WebRTC→SIP video timestamp per call (default: 5400000)
 	VideoSuppressEarlyMedia              bool   // Drop SIP video until the call is answered (default: false; SIP_VIDEO_FORWARD_EARLY_MEDIA=true)
+	BridgedABREnabled                    bool   // WEBRTC_BRIDGED_ABR_ENABLE
 	WebRTCTWCCEnabled                    bool   // Send transport-cc feedback to the phone (default: true; WEBRTC_TWCC_ENABLE)
 	SwitchVideoGateFailOpenMS            int    // Fail open a stalled same-stream gate after this many ms (default: 3000)
 	SwitchVideoGateFailOpenCapMS         int    // Fail open any stalled gate after this many ms (default: 5000)
@@ -372,6 +373,7 @@ func Load() (*Config, error) {
 			VideoTSRebase:                        envOnOff("SIP_VIDEO_TS_REBASE", true),
 			VideoTSBase:                          sipVideoTSBaseFromEnv(),
 			VideoSuppressEarlyMedia:              !getEnvAsBool("SIP_VIDEO_FORWARD_EARLY_MEDIA", true),
+			BridgedABREnabled:                    getEnvAsBool("WEBRTC_BRIDGED_ABR_ENABLE", true),
 			WebRTCTWCCEnabled:                    getEnvAsBool("WEBRTC_TWCC_ENABLE", true),
 			WebRTCICE:                            webrtcICEConfigFromEnv(),
 			SwitchVideoGateFailOpenMS:            getEnvAsInt("SIP_SWITCH_VIDEO_GATE_FAIL_OPEN_MS", 3000),

@@ -15,6 +15,7 @@ type SIPKeyframeINFOSender func(sess *Session, reason string)
 
 // Manager manages multiple concurrent sessions
 type Manager struct {
+	bandwidth       bandwidthStore
 	sessions        map[string]*Session
 	config          *config.Config
 	sipKeyframeINFO SIPKeyframeINFOSender
@@ -89,6 +90,11 @@ func (m *Manager) createAndRegisterSession(turnConfig config.TURNConfig, lazyPC 
 	id := generateShortID()
 
 	session := newBaseSession(id, cfg, turnConfig)
+	session.bandwidth = &m.bandwidth
+	session.path.disabled = cfg == nil || !cfg.DB.Enable
+	if cfg != nil && cfg.SIP.BridgedABREnabled {
+		session.listBridgeSessions = m.ListSessions
+	}
 	session.dtlsCerts = dtlsCerts
 	session.iceMux = iceMux
 	if !lazyPC {

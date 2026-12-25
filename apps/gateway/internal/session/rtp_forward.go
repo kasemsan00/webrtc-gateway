@@ -140,6 +140,11 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 		if err := packet.Unmarshal(buffer[:n]); err != nil {
 			continue
 		}
+		arrival := readAt
+		if arrival.IsZero() {
+			arrival = time.Now()
+		}
+		s.noteBrowserIngress(kind == "video", buffer[:n], arrival)
 		if kind == "video" && recent.duplicate(s, packet, "camera") {
 			continue
 		}
@@ -741,7 +746,11 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 			}
 		} else if destAddr != nil && conn != nil {
 			for _, w := range pendingWrites {
-				conn.WriteToUDP(w, destAddr)
+				if _, err := conn.WriteToUDP(w, destAddr); err == nil {
+					s.noteSIPWrite(false, w, destAddr)
+				} else {
+					s.liveMedia.sipWriteErrors.Add(1)
+				}
 			}
 		}
 
@@ -761,8 +770,13 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 
 			if videoForward {
 				s.sendUplinkVideoAt(conn, destAddr, outBuf, isKeyframe, packet.Header.Timestamp, packetCount, readAt)
-			} else if _, err = conn.WriteToUDP(outBuf, destAddr); err != nil && packetCount <= 5 {
-				fmt.Printf("[%s] Error forwarding %s to Asterisk: %v\n", s.ID, kind, err)
+			} else if _, err = conn.WriteToUDP(outBuf, destAddr); err == nil {
+				s.noteSIPWrite(false, outBuf, destAddr)
+			} else {
+				s.liveMedia.sipWriteErrors.Add(1)
+				if packetCount <= 5 {
+					fmt.Printf("[%s] Error forwarding %s to Asterisk: %v\n", s.ID, kind, err)
+				}
 			}
 		} else if packetCount == 1 {
 			fmt.Printf("[%s] ⚠️ Cannot forward %s: Asterisk endpoint not set yet\n", s.ID, kind)

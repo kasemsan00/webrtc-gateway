@@ -597,7 +597,8 @@ func TestPinnedVideoTrackWriteRetransmitEmitsRFC4588RTX(t *testing.T) {
 
 	// Simulate mid-call renegotiation moving RTX PT from 103 to 128.
 	track.SetPreferredRTXPayloadType(128)
-	sent, missing = sess.RetransmitVideoNACK([]rtcp.NackPair{{PacketID: 500}})
+	sent, misses := sess.repairVideo([]rtcp.NackPair{{PacketID: 500}}, time.Now().Add(80*time.Millisecond))
+	missing = len(misses)
 	if sent != 1 || missing != 0 {
 		t.Fatalf("second RetransmitVideoNACK=(%d,%d), want (1,0)", sent, missing)
 	}

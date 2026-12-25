@@ -292,8 +292,9 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	var lastDTMFEvent uint8 = 255 // Invalid value
 	var lastDTMFEnded bool = true
 
+	readAudio := newPathReader(conn, sess, false)
 	for {
-		n, remoteAddr, err := conn.ReadFromUDP(buffer)
+		n, remoteAddr, err := readAudio(buffer)
 		if err != nil {
 			if sess.GetState() == session.StateEnded {
 				return
@@ -316,6 +317,18 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				report = "sr"
 			}
 			sess.NoteInboundRTCP("audio", report)
+			if sess.PathEnabled() {
+				if packets, err := rtcp.Unmarshal(buffer[:n]); err == nil {
+					for _, pkt := range packets {
+						switch r := pkt.(type) {
+						case *rtcp.ReceiverReport:
+							sess.NoteSIPReports(false, r.Reports)
+						case *rtcp.SenderReport:
+							sess.NoteSIPReports(false, r.Reports)
+						}
+					}
+				}
+			}
 			continue
 		}
 
@@ -330,6 +343,7 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			continue
 		}
 
+		sess.NoteSIPIngress(false, buffer[:n], remoteAddr, time.Now())
 		// Learn symmetric RTP endpoint from actual RTP source (for NAT/symmetric RTP handling)
 		// This ensures RTP forwarding goes to the correct port even if it differs from SDP
 		packetCount++
@@ -482,9 +496,10 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 
 // videoUDPIngress carries a datagram into the SIP→WebRTC video path.
 type videoUDPIngress struct {
-	data []byte
-	addr *net.UDPAddr
-	via  string // "rtp" | "rtcp-rescue"
+	arrived time.Time
+	data    []byte
+	addr    *net.UDPAddr
+	via     string // "rtp" | "rtcp-rescue"
 }
 
 func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
@@ -531,30 +546,26 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 
 	fmt.Printf("[%s] Video RTP handler started, VideoTrack is nil: %v\n", sess.ID, !sess.HasVideoTrack())
 
-	udpPackets := make(chan videoUDPIngress, 128)
+	udpPackets := newVideoQueue(128)
 	udpErr := make(chan error, 1)
 	go func() {
+		readVideo := newPathReader(conn, sess, true)
 		readBuf := make([]byte, s.rtpConfig.BufferSize)
 		for {
-			n, remoteAddr, err := conn.ReadFromUDP(readBuf)
+			n, remoteAddr, err := readVideo(readBuf)
 			if err != nil {
 				udpErr <- err
 				return
 			}
 			pkt := videoUDPIngress{
-				data: append([]byte(nil), readBuf[:n]...),
-				addr: cloneUDPAddr(remoteAddr),
-				via:  "rtp",
+				data:    append([]byte(nil), readBuf[:n]...),
+				addr:    cloneUDPAddr(remoteAddr),
+				via:     "rtp",
+				arrived: time.Now(),
 			}
-			select {
-			case udpPackets <- pkt:
-			default:
-				// Prefer newest media over stalling the UDP reader.
-				select {
-				case <-udpPackets:
-				default:
-				}
-				udpPackets <- pkt
+			sess.NoteSIPIngress(true, pkt.data, remoteAddr, pkt.arrived)
+			if udpPackets.push(pkt, sess.VideoAUNormalizeEnabled && !sess.IsNonH264Video()) {
+				sess.NoteVideoEviction(1)
 			}
 		}
 	}()
@@ -722,7 +733,19 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			}
 			fmt.Printf("[%s] Error reading video RTP packet: %v\n", sess.ID, err)
 			return
-		case ingress = <-udpPackets:
+		case <-udpPackets.ready:
+			var ok bool
+			var dropped int
+			ingress, ok, dropped = udpPackets.pop(sess.DropLatePacedVideo)
+			if ok {
+				sess.NoteQueueRead(int(udpPackets.depth.Load()), ingress.arrived)
+			}
+			if dropped > 0 {
+				sess.NoteVideoEviction(dropped)
+			}
+			if !ok {
+				continue
+			}
 		case ingress = <-rescue:
 		case <-idrReplayNotify:
 			continue
@@ -1166,6 +1189,7 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 		case *rtcp.ReceiverReport:
 			sawSIPVideoReport = true
 			sess.NoteInboundRTCP("video", "rr")
+			sess.NoteSIPReports(true, p.Reports)
 			sess.NoteSIPVideoReceiverReport(p)
 			if rtcpCount <= 3 {
 				fmt.Printf("[%s] Received RR from Linphone (SSRC=%d)\n", sess.ID, p.SSRC)
@@ -1174,6 +1198,7 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 		case *rtcp.SenderReport:
 			sawSIPVideoReport = true
 			sess.NoteInboundRTCP("video", "sr")
+			sess.NoteSIPReports(true, p.Reports)
 			if rtcpCount <= 3 {
 				fmt.Printf("[%s] Received SR from Linphone (SSRC=%d)\n", sess.ID, p.SSRC)
 			}
@@ -1531,12 +1556,14 @@ func (s *Server) handleAudioRTCPPacketsForSession(conn *net.UDPConn, sess *sessi
 			switch p := pkt.(type) {
 			case *rtcp.ReceiverReport:
 				sess.NoteInboundRTCP("audio", "rr")
+				sess.NoteSIPReports(false, p.Reports)
 				if rtcpCount <= 3 {
 					fmt.Printf("[%s] 📊 Received audio RR from SIP (SSRC=%d, dedicated port)\n", sess.ID, p.SSRC)
 				}
 
 			case *rtcp.SenderReport:
 				sess.NoteInboundRTCP("audio", "sr")
+				sess.NoteSIPReports(false, p.Reports)
 				if rtcpCount <= 3 {
 					fmt.Printf("[%s] 📊 Received audio SR from SIP (SSRC=%d, dedicated port)\n", sess.ID, p.SSRC)
 				}
@@ -1572,6 +1599,7 @@ func (s *Server) handleVideoRTCPPacketsForSession(conn *net.UDPConn, sess *sessi
 
 		// RTP misdelivered to the RTCP port must not be treated as RTCP (drops keyframes).
 		if isLikelyRTPPacket(buffer[:n]) {
+			sess.NoteSIPIngress(true, buffer[:n], remoteAddr, time.Now())
 			rescueCount++
 			pkt := videoUDPIngress{
 				data: append([]byte(nil), buffer[:n]...),

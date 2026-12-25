@@ -281,6 +281,19 @@ func TestVideoForwardEarlyMediaDefaultsOn(t *testing.T) {
 	}
 }
 
+func TestBridgedABRSwitch(t *testing.T) {
+	for _, value := range []string{"", "false"} {
+		t.Setenv("WEBRTC_BRIDGED_ABR_ENABLE", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SIP.BridgedABREnabled != (value == "") {
+			t.Fatalf("unexpected bridged ABR setting for %q", value)
+		}
+	}
+}
+
 func TestWebRTCTWCCDefaultsOn(t *testing.T) {
 	t.Setenv("WEBRTC_TWCC_ENABLE", "")
 

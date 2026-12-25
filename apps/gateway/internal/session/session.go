@@ -55,18 +55,20 @@ func generateSSRC() uint32 {
 
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
-	incident            incidentState
-	clientInfo          ClientInfo
-	pinnedRTP           string
-	directAVPMux        bool
-	k2VideoRecovery     atomic.Bool
-	fastDialDestination string
-	fastDialCommitted   bool
-	initialTrickle      chan webrtc.ICECandidateInit
-	ID                  string                 `json:"id"`
-	PeerConnection      *webrtc.PeerConnection `json:"-"`
-	AudioTrack          AudioEgressTrack       `json:"-"`
-	VideoTrack          VideoEgressTrack       `json:"-"`
+	path                       mediaPath
+	audioPaceTS, audioPaceSSRC uint32 // under audioEgressMu
+	incident                   incidentState
+	clientInfo                 ClientInfo
+	pinnedRTP                  string
+	directAVPMux               bool
+	k2VideoRecovery            atomic.Bool
+	fastDialDestination        string
+	fastDialCommitted          bool
+	initialTrickle             chan webrtc.ICECandidateInit
+	ID                         string                 `json:"id"`
+	PeerConnection             *webrtc.PeerConnection `json:"-"`
+	AudioTrack                 AudioEgressTrack       `json:"-"`
+	VideoTrack                 VideoEgressTrack       `json:"-"`
 	// Make-before-break @switch: the previous WebRTC PC stays up until the
 	// replacement ICE-connects so the client keeps last-frame video and audio.
 	legacyPeerConnection *webrtc.PeerConnection `json:"-"`
@@ -529,6 +531,15 @@ type Session struct {
 	ctx                context.Context             `json:"-"`
 	cancel             context.CancelFunc          `json:"-"`
 	videoRTPHistoryMu  sync.RWMutex
+	bandwidth          *bandwidthStore
+	pacing             videoPacing
+	listBridgeSessions func() []*Session
+	downlinkRate       downlinkController
+	agentRate          agentCeiling
+	videoNACKBytes     uint64
+	videoRepair        repairBudget
+	videoRetries       []packetRetry
+	videoOriginalBytes uint64
 	liveMedia          liveMediaMetrics
 	pcInitMu           sync.Mutex // lock order: pcInitMu before mu
 	mu                 sync.RWMutex
@@ -883,7 +894,11 @@ func (s *Session) initPeerConnectionLocked() error {
 	// Build ICE servers configuration
 	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
 
-	api, err := newGatewayWebRTCAPIWithMux(twccEnabled, id, iceCfg, iceMux)
+	var delivery *downlinkTWCC
+	if twccEnabled {
+		delivery = &downlinkTWCC{}
+	}
+	api, err := newGatewayWebRTCAPIWithMux(twccEnabled, id, iceCfg, iceMux, delivery)
 	if err != nil {
 		return fmt.Errorf("failed to create WebRTC API: %w", err)
 	}
@@ -948,6 +963,9 @@ func (s *Session) initPeerConnectionLocked() error {
 		return nil
 	}
 	s.PeerConnection = peerConnection
+	s.pacing.audio.Store(nil)
+	s.pacing.delivery.Store(delivery)
+	s.pacing.audioDue.Store(0)
 	s.AudioTrack = audioTrack
 	s.VideoTrack = videoTrack
 	s.UpdatedAt = time.Now()
@@ -955,7 +973,7 @@ func (s *Session) initPeerConnectionLocked() error {
 
 	// Read browser RTCP for our tracks (PLI/FIR/NACK on video). Shared with
 	// replacement PeerConnections (browser_rtcp.go).
-	go s.drainSenderRTCP(audioSender)
+	go s.drainSenderRTCP(audioSender, peerConnection)
 	go s.readVideoSenderRTCP(videoSender)
 
 	return nil

@@ -7,6 +7,9 @@ import "strings"
 func (s *Session) SetHeld(held bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.Held != held {
+		s.path.reset()
+	}
 	s.Held = held
 }
 
@@ -24,6 +27,7 @@ func (s *Session) SetRemoteHeld(held bool) bool {
 	if s.RemoteHeld == held {
 		return false
 	}
+	s.path.reset()
 	s.RemoteHeld = held
 	return true
 }

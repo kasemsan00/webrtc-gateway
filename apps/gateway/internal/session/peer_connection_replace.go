@@ -70,7 +70,11 @@ func (s *Session) createReplacementPeerConnection(
 	}
 
 	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
-	api, err := newGatewayWebRTCAPIWithMux(s.WebRTCTWCCEnabled, s.ID, s.WebRTCICE, iceMux)
+	var delivery *downlinkTWCC
+	if s.WebRTCTWCCEnabled {
+		delivery = &downlinkTWCC{}
+	}
+	api, err := newGatewayWebRTCAPIWithMux(s.WebRTCTWCCEnabled, s.ID, s.WebRTCICE, iceMux, delivery)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WebRTC API: %w", err)
 	}
@@ -110,13 +114,17 @@ func (s *Session) createReplacementPeerConnection(
 		s.armMakeBeforeBreakLocked(oldPC, oldAudio, oldVideo)
 		fmt.Printf("[%s] switch_renegotiate_make_before_break_armed\n", s.ID)
 	}
+	s.path.reset()
+	s.pacing.audio.Store(nil)
+	s.pacing.delivery.Store(delivery)
+	s.pacing.audioDue.Store(0)
 	s.AudioTrack = audioTrack
 	s.VideoTrack = videoTrack
 	s.mu.Unlock()
 
 	// Same browser RTCP handling as the first PeerConnection: PLI/FIR use the
 	// browser-pli/browser-fir triggers and NACKs are retransmitted from cache.
-	go s.drainSenderRTCP(audioSender)
+	go s.drainSenderRTCP(audioSender, newPC)
 	go s.readVideoSenderRTCP(videoSender)
 
 	if debugTURN {

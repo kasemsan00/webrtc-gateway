@@ -140,6 +140,7 @@ func (s *Server) recordProfile(sess *session.Session, body string, sent *sip.Req
 	if d.Actual == "direct" && d.Video == "RTP/AVP" && primaryVideoMux(body) {
 		sess.UseDirectAVPMux()
 	}
+	sess.SetPathRoute(d.Actual, d.Requested)
 	s.MediaPolicies.Record(d)
 }
 

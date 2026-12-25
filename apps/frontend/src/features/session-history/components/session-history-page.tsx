@@ -310,7 +310,9 @@ export function SessionHistoryPage() {
         cell: ({ row }) => (
           <StateBadge
             state={
-              row.original.endedAt ? row.original.finalState : 'unverified'
+              row.original.endedAt
+                ? row.original.finalState
+                : row.original.liveState || 'unverified'
             }
           />
         ),

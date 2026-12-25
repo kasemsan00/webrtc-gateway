@@ -11,6 +11,7 @@ export interface SessionHistory extends ClientInfo {
   fromUri: string
   toUri: string
   sipCallId: string
+  liveState?: string
   finalState: string
   endReason: string
   authMode?: string

@@ -61,12 +61,16 @@ func runStatsCollector(ctx context.Context, interval time.Duration, collect func
 }
 
 func (s *Server) collectSessionStats(timestamp time.Time, sessions []*session.Session) {
+	var step time.Duration
+	if s.runtimeConfig != nil && s.sessionMgr != nil {
+		step = s.statsCollectionInterval() * time.Duration(s.sessionMgr.Bandwidth().PathEvery)
+	}
 	for _, active := range sessions {
 		snapshot := active.Observability()
 		if s.logStore == nil || (s.runtimeConfig != nil && !s.runtimeConfig.DB.Enable) {
 			continue
 		}
-		s.logStore.RecordStats(&logstore.StatsRecord{
+		record := &logstore.StatsRecord{
 			Timestamp: timestamp.UTC(), SessionID: snapshot.SessionID,
 			PLISent: snapshot.PLISent, PLIResponse: snapshot.PLIResponse,
 			AudioRTCPRR: snapshot.AudioRTCPRR, AudioRTCPSR: snapshot.AudioRTCPSR,
@@ -77,6 +81,10 @@ func (s *Server) collectSessionStats(timestamp time.Time, sessions []*session.Se
 				"videoQuality":      active.VideoQualityCounters(),
 				"mediaForwardReady": snapshot.MediaForwardOK, "videoRecoveryActive": snapshot.VideoRecoveryOn,
 			},
-		})
+		}
+		if path := active.SamplePath(timestamp, step); path != nil {
+			record.Data["rtpPath"] = path
+		}
+		s.logStore.RecordStats(record)
 	}
 }

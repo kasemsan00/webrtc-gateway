@@ -103,6 +103,7 @@ func (s *Session) PrepareAndActivateSwitchVideoTarget(queue, agent string, now t
 		reason = "debounce-disabled"
 	}
 
+	s.path.reset()
 	s.SwitchGeneration++
 	s.SwitchTargetQueue = queue
 	s.SwitchTargetAgent = agent

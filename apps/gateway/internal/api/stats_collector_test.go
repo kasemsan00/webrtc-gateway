@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -72,5 +73,37 @@ func TestRunStatsCollectorStopsOnCancellation(t *testing.T) {
 	case <-stopped:
 	case <-time.After(250 * time.Millisecond):
 		t.Fatal("collector did not stop after cancellation")
+	}
+}
+
+func TestPathSampleCollector(t *testing.T) {
+	cfg := &config.Config{DB: config.DBConfig{Enable: true, StatsIntervalMS: 5000}}
+	m := session.NewManager(cfg)
+	defer m.Close()
+	a, err := m.CreateIncomingSession(config.TURNConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	store := &recordingStatsStore{}
+	server := &Server{logStore: store, runtimeConfig: cfg, sessionMgr: m}
+	now := time.Now()
+	policy := session.DefaultBandwidth()
+	policy.PathEvery = 2
+	policy.Revision = 1
+	m.PublishBandwidth(policy)
+	a.NoteSIPIngress(false, []byte{128, 111, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1}, &net.UDPAddr{IP: net.IPv4(10, 0, 0, 4), Port: 9998}, now)
+	for i, want := range []bool{true, false, true, false} {
+		if i == 3 {
+			policy.PathEvery = 0
+			policy.Revision++
+			m.PublishBandwidth(policy)
+		}
+		server.collectSessionStats(now.Add(time.Duration(i)*5*time.Second), []*session.Session{a})
+		data := store.records[i].Data
+		path, ok := data["rtpPath"].(*session.PathSnapshot)
+		if ok != want || data["pulse"] == nil || (ok && (path.StepMS != 10000 || path.RX[0][0] != 13)) {
+			t.Fatalf("tick %d %+v", i, path)
+		}
 	}
 }

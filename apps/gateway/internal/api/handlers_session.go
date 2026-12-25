@@ -15,6 +15,7 @@ import (
 // SessionHistoryResponse represents a call session entry for REST responses
 type SessionHistoryResponse struct {
 	session.ClientInfo
+	LiveState   string         `json:"liveState,omitempty"`
 	Evidence    map[string]any `json:"evidence,omitempty"`
 	Media       *sessionMedia  `json:"media,omitempty"`
 	SessionID   string         `json:"sessionId"`
@@ -131,6 +132,7 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 		})
 	}
 
+	s.populateHistoryStates(r.Context(), items)
 	s.respondJSON(w, http.StatusOK, SessionHistoryListResponse{
 		Items:    items,
 		Total:    result.Total,
@@ -167,6 +169,7 @@ type SessionOverviewResponse struct {
 	AudioProfile    string         `json:"audioProfile,omitempty"`
 	VideoProfile    string         `json:"videoProfile,omitempty"`
 	VideoRejected   bool           `json:"videoRejected"`
+	LiveSeconds     *int           `json:"liveSeconds,omitempty"`
 	LiveState       string         `json:"liveState,omitempty"`
 	LiveDurationSec int64          `json:"liveDurationSec,omitempty"`
 }
@@ -217,10 +220,20 @@ func (s *Server) handleGetSessionOverview(w http.ResponseWriter, r *http.Request
 	overview := overviewFromRecord(record)
 	if s.sessionMgr != nil {
 		if active, ok := s.sessionMgr.GetSession(sessionID); ok {
+			seconds := s.sessionMgr.Bandwidth().LiveSeconds
+			overview.LiveSeconds = &seconds
 			active.AddCallEvidence(overview.Evidence)
 			overview.ClientInfo = active.ClientInfo()
 			overview.LiveState = string(active.GetState())
 			overview.LiveDurationSec = int64(time.Since(active.CreatedAt).Seconds())
+		} else if record.EndedAt == nil {
+			rows := []SessionHistoryResponse{{SessionID: sessionID}}
+			s.populateHistoryStates(r.Context(), rows)
+			if rows[0].LiveState != "" {
+				overview.LiveState = rows[0].LiveState
+				seconds := s.sessionMgr.Bandwidth().LiveSeconds
+				overview.LiveSeconds = &seconds
+			}
 		}
 	}
 	s.respondJSON(w, http.StatusOK, overview)

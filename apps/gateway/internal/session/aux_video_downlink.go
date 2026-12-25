@@ -17,6 +17,8 @@ const auxRTPHistorySize = 512
 // a browser NACK can be answered without asking the SIP side. Guarded by
 // AuxVideo.mu.
 type auxRTPHistory struct {
+	budget  repairBudget
+	retries [auxRTPHistorySize]packetRetry
 	packets [auxRTPHistorySize][]byte
 	seqs    [auxRTPHistorySize]uint16
 }
@@ -25,6 +27,7 @@ func (h *auxRTPHistory) store(seq uint16, data []byte) {
 	index := int(seq) % auxRTPHistorySize
 	h.packets[index] = append(h.packets[index][:0], data...)
 	h.seqs[index] = seq
+	h.retries[index] = h.budget.record(len(data), time.Now())
 }
 
 func (h *auxRTPHistory) get(seq uint16) []byte {
@@ -209,12 +212,20 @@ func (a *AuxVideo) HandleBrowserRTCP(packets []rtcp.Packet) {
 
 func (a *AuxVideo) handleBrowserNACK(nacks []rtcp.NackPair) {
 	var missing []uint16
-	for _, pair := range nacks {
+	for _, pair := range nacks[:min(len(nacks), maxNACKPairs)] {
 		for _, seq := range pair.PacketList() {
 			a.mu.Lock()
-			data := a.history.get(seq)
+			h := &a.history
+			i := int(seq) % auxRTPHistorySize
+			if h.seqs[i] == seq && len(h.packets[i]) > 0 && !h.budget.allow(&h.retries[i], len(h.packets[i]), time.Now()) {
+				a.mu.Unlock()
+				continue
+			}
+			data := h.get(seq)
 			a.mu.Unlock()
-			if data == nil || !a.retransmit(data) {
+			if data != nil {
+				a.retransmit(data)
+			} else {
 				missing = append(missing, seq)
 			}
 		}
