@@ -1,8 +1,10 @@
 package sip
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,7 +224,7 @@ func (s *Server) bindRTPPortQuad() (port int, audioConn, audioRTCPConn, videoCon
 }
 
 // startRTPListenerForSession starts audio and video RTP listeners for a session
-func (s *Server) startRTPListenerForSession(sess *session.Session) (int, error) {
+func (s *Server) startRTPListenerForSession(sess *session.Session, options queueHandoffOptions) (int, error) {
 	port, audioConn, audioRTCPConn, videoConn, videoRTCPConn, err := s.bindRTPPortQuad()
 	if err != nil {
 		return 0, err
@@ -243,8 +245,8 @@ func (s *Server) startRTPListenerForSession(sess *session.Session) (int, error) 
 	videoRTPRescue := make(chan videoUDPIngress, 128)
 
 	// Start forwarding RTP to session's tracks
-	go s.handleAudioRTPPacketsForSession(audioConn, sess)
-	go s.handleVideoRTPPacketsForSession(videoConn, sess, videoRTPRescue)
+	go s.handleAudioRTPPacketsForSession(audioConn, sess, options.paceAudio)
+	go s.handleVideoRTPPacketsForSession(videoConn, sess, videoRTPRescue, options)
 
 	// Start forwarding RTCP (dedicated ports) to session handlers
 	go s.handleAudioRTCPPacketsForSession(audioRTCPConn, sess)
@@ -275,7 +277,7 @@ func logAudioWriteError(sessionID string, consecutive int, err error) {
 }
 
 // handleAudioRTPPacketsForSession reads audio RTP packets and writes them to a session's audio track
-func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *session.Session) {
+func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *session.Session, queueHandoff bool) {
 	buffer := make([]byte, s.rtpConfig.BufferSize)
 	packetCount := 0
 
@@ -292,9 +294,50 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	var lastDTMFEvent uint8 = 255 // Invalid value
 	var lastDTMFEnded bool = true
 
+	send := func(outBuf []byte) bool {
+		if err := sess.WriteAudioToWebRTC(outBuf); err != nil {
+			// A transient error (e.g. no track while the PeerConnection is
+			// replaced on resume) must not kill SIP->WebRTC audio for the
+			// rest of the call. Only a finished session stops the loop.
+			if sess.GetState() == session.StateEnded {
+				return false
+			}
+			audioWriteErrors++
+			logAudioWriteError(sess.ID, audioWriteErrors, err)
+			return true
+		}
+		audioWriteErrors = 0
+		if sess.TryMarkRemoteAudioReady() {
+			s.notifyRemoteMediaReady(sess, "audio")
+		}
+		return true
+	}
+
+	var prompt *promptAudio
+	var deadline time.Time
+	if queueHandoff {
+		prompt = newPromptAudio()
+	}
 	readAudio := newPathReader(conn, sess, false)
 	for {
+		if prompt != nil && (prompt.ring != nil || !deadline.IsZero()) {
+			if data := prompt.pop(time.Now()); data != nil {
+				if !send(data) {
+					return
+				}
+				continue
+			}
+			if next := prompt.deadline(); !next.Equal(deadline) {
+				if err := conn.SetReadDeadline(next); err != nil {
+					return
+				}
+				deadline = next
+			}
+		}
 		n, remoteAddr, err := readAudio(buffer)
+		if err != nil && !deadline.IsZero() && errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
 		if err != nil {
 			if sess.GetState() == session.StateEnded {
 				return
@@ -473,20 +516,22 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 			}
 
-			if err := sess.WriteAudioToWebRTC(outBuf); err != nil {
-				// A transient error (e.g. no track while the PeerConnection is
-				// replaced on resume) must not kill SIP->WebRTC audio for the
-				// rest of the call. Only a finished session stops the loop.
-				if sess.GetState() == session.StateEnded {
+			if prompt != nil && prompt.ring != nil {
+				r := prompt.ring
+				if !prompt.forward(outBuf, outPacket, time.Now(), send) {
 					return
 				}
-				audioWriteErrors++
-				logAudioWriteError(sess.ID, audioWriteErrors, err)
+				if prompt.ring == nil {
+					fmt.Printf("[%s] queue_handoff_audio first_ts=%d paced=%d hold=%t pending_at_switch=%d\n",
+						sess.ID, r.firstTS, r.sent, r.hold, r.size)
+				}
 				continue
 			}
-			audioWriteErrors = 0
-			if sess.TryMarkRemoteAudioReady() {
-				s.notifyRemoteMediaReady(sess, "audio")
+			if prompt != nil {
+				prompt.mapLive(outBuf, outPacket)
+			}
+			if !send(outBuf) {
+				return
 			}
 		} else if packetCount == 1 {
 			fmt.Printf("[%s] WARNING: AudioTrack is nil, cannot forward audio RTP!\n", sess.ID)
@@ -522,7 +567,7 @@ func isLikelyRTPPacket(data []byte) bool {
 }
 
 // handleVideoRTPPacketsForSession reads video RTP packets and writes them to a session's video track
-func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *session.Session, rescue <-chan videoUDPIngress) {
+func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *session.Session, rescue <-chan videoUDPIngress, queueHandoff queueHandoffOptions) {
 	buffer := make([]byte, s.rtpConfig.BufferSize)
 	packetCount := 0
 	rtcpCount := 0
@@ -547,6 +592,10 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	fmt.Printf("[%s] Video RTP handler started, VideoTrack is nil: %v\n", sess.ID, !sess.HasVideoTrack())
 
 	udpPackets := newVideoQueue(128)
+	if queueHandoff.stretchVideo || queueHandoff.continuous {
+		udpPackets.prompt = &promptVideo{continuous: queueHandoff.continuous,
+			timing: promptTiming{report: sess.NoteQueueClock, live: sess.QueueAgentLive}}
+	}
 	udpErr := make(chan error, 1)
 	go func() {
 		readVideo := newPathReader(conn, sess, true)

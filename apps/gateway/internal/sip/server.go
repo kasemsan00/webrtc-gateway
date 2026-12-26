@@ -87,6 +87,7 @@ type Server struct {
 	sipServer       *sipgo.Server
 	sipClient       *sipgo.Client
 	sipUserAgent    *sipgo.UserAgent
+	queueNumbers    atomic.Pointer[QueuePolicy]
 	config          config.SIPConfig
 	rtpConfig       config.RTPConfig
 	turnConfig      config.TURNConfig // For creating sessions for incoming calls

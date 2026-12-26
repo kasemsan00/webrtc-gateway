@@ -22,7 +22,7 @@ func TestAudioRTPLoop_CountsMuxedRTCP(t *testing.T) {
 	sess := &session.Session{ID: "audio-rtcp-mux"}
 	done := make(chan struct{})
 	go func() {
-		srv.handleAudioRTPPacketsForSession(conn, sess)
+		srv.handleAudioRTPPacketsForSession(conn, sess, false)
 		close(done)
 	}()
 

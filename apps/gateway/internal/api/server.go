@@ -406,6 +406,7 @@ func (s *Server) effectiveOfferICEHasTURN() bool {
 // Start starts the HTTP server with graceful shutdown support
 func (s *Server) Start(ctx context.Context) error {
 	s.startStatsCollector(ctx)
+	s.startQueueNumbers(ctx)
 	s.startBandwidth(ctx)
 	s.startRouteSummaries(ctx)
 	s.startChatImageStore(ctx)
@@ -518,6 +519,7 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/media-inventory", s.handleInventory).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/sip-servers", s.handleMedia).Methods("GET", "POST", "PUT", "OPTIONS")
 		api.HandleFunc("/sip-call-profile", s.handleCallProfile).Methods("GET", "OPTIONS")
+		api.HandleFunc("/config/queue-numbers", s.handleQueueNumbers).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/config/bandwidth", s.handleBandwidth).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/config/bandwidth/live", s.handleBandwidthLive).Methods("GET", "OPTIONS")
 		api.HandleFunc("/config/keyframes", s.handleKeyframes).Methods("GET", "PUT", "OPTIONS")

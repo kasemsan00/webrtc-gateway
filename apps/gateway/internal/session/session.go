@@ -55,6 +55,7 @@ func generateSSRC() uint32 {
 
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
+	queueVideo                 atomic.Pointer[queueTrace]
 	path                       mediaPath
 	audioPaceTS, audioPaceSSRC uint32 // under audioEgressMu
 	incident                   incidentState
