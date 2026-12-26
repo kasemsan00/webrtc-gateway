@@ -1,0 +1,4 @@
+run,mode,caller_session,agent_session,start_bkk,ring_until_answer_or_cancel_ms,clip_frames,handoff_ms,call_concealed_ms,client_video_loss,client_audio_loss,agent_end
+fastP1,AVP,tSeQxsgDIk4u,P9OSB9XrZ7qC,14:44:08.453,0,32,100,0.0,0,0,sip_bye_received
+cancel15P1,AVP,WtLyKg2W8jBC,NeVNkhJeTqOc,14:45:14.658,5456,161,,0.0,0,0,sip_cancel_received
+fastF1,AVPF,cN8EwUQDWnRn,rU0EUn8dIilC,14:50:14.849,0,31,84,0.0,0,0,sip_bye_received

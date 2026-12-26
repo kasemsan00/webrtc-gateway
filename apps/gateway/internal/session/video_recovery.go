@@ -82,6 +82,40 @@ func (s *Session) StopVideoRecoveryBurstIfActive(reason string) {
 	s.endVideoRecoveryBurst(now, reason)
 }
 
+func isStartupVideoRecoveryBurstReason(reason string) bool {
+	switch reason {
+	case "initial-call", "sip-200-ok", "sip-accept-ok":
+		return true
+	default:
+		return false
+	}
+}
+
+// StopStartupVideoRecoveryBurstIfActive ends an active startup recovery burst
+// window (initial-call, sip-200-ok, sip-accept-ok) once startup keyframe
+// recovery settles. Active switch, resume, or reconnect recovery windows are
+// left untouched so their own completion and RTP-stability checks remain
+// authoritative.
+func (s *Session) StopStartupVideoRecoveryBurstIfActive(reason string) bool {
+	if s == nil {
+		return false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.VideoRecoveryBurstUntil.IsZero() {
+		return false
+	}
+	if s.isSwitchVideoRecoveryActiveLocked(now) {
+		return false
+	}
+	if !isStartupVideoRecoveryBurstReason(s.VideoRecoveryBurstLastReason) {
+		return false
+	}
+	return s.endVideoRecoveryBurst(now, reason)
+}
+
 func (s *Session) getVideoRecoveryPolicy(now time.Time, interval, stale, firStale time.Duration) (time.Duration, time.Duration, time.Duration, bool) {
 	if !s.VideoRecoveryBurstEnabled || s.VideoRecoveryBurstUntil.IsZero() {
 		return interval, stale, firStale, false
@@ -142,6 +176,9 @@ type KeyframeWatchdogInput struct {
 	BurstActive  bool
 	GateActive   bool
 	HealthyIDR   bool
+	// BrowserNeedsKeyframe is true while the client decoder has asked for a
+	// keyframe recently (browser PLI/FIR or WS request_keyframe).
+	BrowserNeedsKeyframe bool
 }
 
 // DecideKeyframeWatchdog chooses PLI/FIR only when video has actually stalled.
@@ -149,6 +186,9 @@ type KeyframeWatchdogInput struct {
 // (2wEu56CA9cGy: Linphone GOP ~6s, stale=4s forced an IDR every ~6s for the
 // whole call and n1669 stuttered). Do not treat RTP as healthy during an
 // active switch gate or before a full post-switch GOP (Al8uLPjnbirH).
+// RTP flowing is also not healthy when no keyframe was ever seen or when the
+// client keeps asking for one: 1mtLasLjXLNu (9999) got a single return IDR
+// the phone never decoded, and the watchdog skipped for 50s+ as rtp-flowing.
 func DecideKeyframeWatchdog(in KeyframeWatchdogInput) KeyframeWatchdogDecision {
 	keyframeAge := in.Now.Sub(in.LastKeyframe)
 	if in.LastKeyframe.IsZero() {
@@ -159,7 +199,8 @@ func DecideKeyframeWatchdog(in KeyframeWatchdogInput) KeyframeWatchdogDecision {
 	}
 
 	rtpFlowing := !in.LastRTP.IsZero() && in.Now.Sub(in.LastRTP) < in.Stale
-	if !in.BurstActive && !in.GateActive && in.HealthyIDR && rtpFlowing {
+	if !in.BurstActive && !in.GateActive && in.HealthyIDR && rtpFlowing &&
+		!in.LastKeyframe.IsZero() && !in.BrowserNeedsKeyframe {
 		return KeyframeWatchdogDecision{Action: KeyframeWatchdogNone, Reason: "rtp-flowing"}
 	}
 
@@ -178,11 +219,3 @@ func DecideKeyframeWatchdog(in KeyframeWatchdogInput) KeyframeWatchdogDecision {
 	return KeyframeWatchdogDecision{Action: KeyframeWatchdogPLI, Reason: "keyframe-stale"}
 }
 
-// IsVideoRecoveryBurstActive reports whether the temporary startup/recovery window is active.
-func (s *Session) IsVideoRecoveryBurstActive() bool {
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _, _, active := s.getVideoRecoveryPolicy(now, s.VideoRecoveryBurstInterval, s.VideoRecoveryBurstStale, s.VideoRecoveryBurstFIRStale)
-	return active
-}

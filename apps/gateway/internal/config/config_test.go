@@ -23,30 +23,6 @@ func TestNormalizeSwitchVideoTransitionMode(t *testing.T) {
 	}
 }
 
-func TestMidCallRenegotiationConfigDefault(t *testing.T) {
-	t.Setenv("SIP_MIDCALL_RENEGOTIATION_ENABLE", "")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if !cfg.SIP.MidCallRenegotiationEnable {
-		t.Fatalf("expected SIP mid-call renegotiation to be enabled by default")
-	}
-}
-
-func TestMidCallRenegotiationConfigCanBeDisabled(t *testing.T) {
-	t.Setenv("SIP_MIDCALL_RENEGOTIATION_ENABLE", "false")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.SIP.MidCallRenegotiationEnable {
-		t.Fatalf("expected SIP mid-call renegotiation to be disabled by env")
-	}
-}
-
 func TestTrunkPNAppIDConfigDefault(t *testing.T) {
 	t.Setenv("PUSH_TRUNK_PN_APP_ID", "")
 
@@ -305,6 +281,19 @@ func TestVideoForwardEarlyMediaDefaultsOn(t *testing.T) {
 	}
 }
 
+func TestBridgedABRSwitch(t *testing.T) {
+	for _, value := range []string{"", "false"} {
+		t.Setenv("WEBRTC_BRIDGED_ABR_ENABLE", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SIP.BridgedABREnabled != (value == "") {
+			t.Fatalf("unexpected bridged ABR setting for %q", value)
+		}
+	}
+}
+
 func TestWebRTCTWCCDefaultsOn(t *testing.T) {
 	t.Setenv("WEBRTC_TWCC_ENABLE", "")
 
@@ -517,5 +506,167 @@ func TestSIPVideoTSRebaseConfig(t *testing.T) {
 	t.Setenv("SIP_VIDEO_TS_BASE", "2147483647")
 	if cfg, err = Load(); err != nil || cfg.SIP.VideoTSBase != 2147483647 {
 		t.Fatalf("max base -> %d err=%v", cfg.SIP.VideoTSBase, err)
+	}
+}
+
+func TestDBMaxConnsConfig(t *testing.T) {
+	t.Setenv("DB_MAX_CONNS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DB.MaxConns != DefaultDBMaxConns {
+		t.Fatalf("default DB.MaxConns = %d, want %d", cfg.DB.MaxConns, DefaultDBMaxConns)
+	}
+
+	t.Setenv("DB_MAX_CONNS", "40")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DB.MaxConns != 40 {
+		t.Fatalf("DB.MaxConns = %d, want 40", cfg.DB.MaxConns)
+	}
+
+	for _, low := range []string{"0", "-5", "1", "3"} {
+		t.Setenv("DB_MAX_CONNS", low)
+		cfg, err = Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.DB.MaxConns != MinDBMaxConns {
+			t.Fatalf("DB_MAX_CONNS=%q -> %d, want clamp %d", low, cfg.DB.MaxConns, MinDBMaxConns)
+		}
+	}
+
+	t.Setenv("DB_MAX_CONNS", "500")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DB.MaxConns != MaxDBMaxConns {
+		t.Fatalf("DB_MAX_CONNS=500 -> %d, want clamp %d", cfg.DB.MaxConns, MaxDBMaxConns)
+	}
+}
+
+func TestOfferVideoPrimeMSConfig(t *testing.T) {
+	t.Setenv("SIP_OFFER_VIDEO_PRIME_MS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SIP.OfferVideoPrimeMS != DefaultOfferVideoPrimeMS {
+		t.Fatalf("default SIP.OfferVideoPrimeMS = %d, want %d", cfg.SIP.OfferVideoPrimeMS, DefaultOfferVideoPrimeMS)
+	}
+
+	t.Setenv("SIP_OFFER_VIDEO_PRIME_MS", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SIP.OfferVideoPrimeMS != 0 {
+		t.Fatalf("SIP_OFFER_VIDEO_PRIME_MS=0 -> %d, want 0", cfg.SIP.OfferVideoPrimeMS)
+	}
+
+	t.Setenv("SIP_OFFER_VIDEO_PRIME_MS", "450")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SIP.OfferVideoPrimeMS != 450 {
+		t.Fatalf("SIP_OFFER_VIDEO_PRIME_MS=450 -> %d, want 450", cfg.SIP.OfferVideoPrimeMS)
+	}
+
+	t.Setenv("SIP_OFFER_VIDEO_PRIME_MS", "-25")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SIP.OfferVideoPrimeMS != 0 {
+		t.Fatalf("SIP_OFFER_VIDEO_PRIME_MS=-25 -> %d, want clamp 0", cfg.SIP.OfferVideoPrimeMS)
+	}
+}
+
+func TestOfferICEGatherTimeoutMSConfig(t *testing.T) {
+	t.Setenv("WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.API.OfferICEGatherTimeoutMS != DefaultOfferICEGatherTimeoutMS {
+		t.Fatalf("default API.OfferICEGatherTimeoutMS = %d, want %d", cfg.API.OfferICEGatherTimeoutMS, DefaultOfferICEGatherTimeoutMS)
+	}
+
+	t.Setenv("WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS", "2200")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.API.OfferICEGatherTimeoutMS != 2200 {
+		t.Fatalf("WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS=2200 -> %d, want 2200", cfg.API.OfferICEGatherTimeoutMS)
+	}
+
+	for _, bad := range []string{"0", "-100"} {
+		t.Setenv("WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS", bad)
+		cfg, err = Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.API.OfferICEGatherTimeoutMS != DefaultOfferICEGatherTimeoutMS {
+			t.Fatalf("WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS=%q -> %d, want default %d", bad, cfg.API.OfferICEGatherTimeoutMS, DefaultOfferICEGatherTimeoutMS)
+		}
+	}
+}
+
+func TestGatewaySingleInstanceConfig(t *testing.T) {
+	if (GatewayConfig{}).SingleInstance {
+		t.Fatalf("expected zero-value GatewayConfig.SingleInstance to be false")
+	}
+
+	t.Setenv("GATEWAY_SINGLE_INSTANCE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Gateway.SingleInstance {
+		t.Fatalf("default Gateway.SingleInstance = false, want true")
+	}
+
+	t.Setenv("GATEWAY_SINGLE_INSTANCE", "false")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Gateway.SingleInstance {
+		t.Fatalf("GATEWAY_SINGLE_INSTANCE=false -> true, want false")
+	}
+
+	t.Setenv("GATEWAY_SINGLE_INSTANCE", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Gateway.SingleInstance {
+		t.Fatalf("GATEWAY_SINGLE_INSTANCE=true -> false, want true")
+	}
+}
+
+func TestSIPAutoLocalIPConfig(t *testing.T) {
+	t.Setenv("SIP_AUTO_LOCAL_IP", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SIP.AutoLocalIP {
+		t.Fatalf("default SIP.AutoLocalIP = true, want false")
+	}
+
+	t.Setenv("SIP_AUTO_LOCAL_IP", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.SIP.AutoLocalIP {
+		t.Fatalf("SIP_AUTO_LOCAL_IP=true -> false, want true")
 	}
 }

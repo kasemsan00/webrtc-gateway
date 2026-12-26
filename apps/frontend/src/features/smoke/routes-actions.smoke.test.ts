@@ -20,6 +20,7 @@ describe('gateway smoke route and action contracts', () => {
     expect(routeTreeContent.includes("'/sessions/$sessionId'")).toBe(true)
     expect(routeTreeContent.includes("'/logs'")).toBe(true)
     expect(routeTreeContent.includes("'/client-diagnostics'")).toBe(true)
+    expect(routeTreeContent.includes("'/multi-stream-test'")).toBe(true)
     expect(routeTreeContent.includes("'/settings'")).toBe(true)
   })
 
@@ -67,7 +68,7 @@ describe('gateway smoke route and action contracts', () => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ style: 'message' }),
+        body: JSON.stringify({ style: 'message', channel: 'device' }),
       },
     )
 
@@ -107,6 +108,8 @@ describe('gateway smoke route and action contracts', () => {
       sections: {},
     })
     await fetchGatewayConfig()
-    expect(fetchJsonMock).toHaveBeenCalledWith('http://gateway.local/api/config')
+    expect(fetchJsonMock).toHaveBeenCalledWith(
+      'http://gateway.local/api/config',
+    )
   })
 })

@@ -9,18 +9,29 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 
 	"webrtc-sip-gateway/internal/telemetry"
 	"webrtc-sip-gateway/internal/translator/pb"
 )
 
+const (
+	defaultConnectTimeout   = 5 * time.Second
+	defaultKeepaliveTime    = 30 * time.Second
+	defaultKeepaliveTimeout = 10 * time.Second
+)
+
 type Client struct {
-	conn   *grpc.ClientConn
-	client pb.SpeechTranslatorClient
-	cfg    Config
-	mu     sync.RWMutex
-	closed bool
+	conn           *grpc.ClientConn
+	client         pb.SpeechTranslatorClient
+	cfg            Config
+	dialOpts       []grpc.DialOption
+	connectTimeout time.Duration
+	mu             sync.RWMutex
+	closeCh        chan struct{}
+	closed         bool
 }
 
 type Config struct {
@@ -35,43 +46,130 @@ func NewClient(cfg Config) *Client {
 	return &Client{cfg: cfg}
 }
 
-func (c *Client) Connect(ctx context.Context) (err error) {
-	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "translator")
-	defer func() { telemetry.EndDependency(ctx, span, "translator", started, err) }()
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func translatorKeepaliveParams() keepalive.ClientParameters {
+	return keepalive.ClientParameters{
+		Time:                defaultKeepaliveTime,
+		Timeout:             defaultKeepaliveTimeout,
+		PermitWithoutStream: true,
+	}
+}
 
+func translatorDialOptions(extra ...grpc.DialOption) []grpc.DialOption {
+	opts := make([]grpc.DialOption, 0, 2+len(extra))
+	opts = append(opts,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithKeepaliveParams(translatorKeepaliveParams()),
+	)
+	opts = append(opts, extra...)
+	return opts
+}
+
+func waitForConnReady(ctx context.Context, conn *grpc.ClientConn) error {
+	for {
+		state := conn.GetState()
+		switch state {
+		case connectivity.Ready:
+			return nil
+		case connectivity.Shutdown:
+			return fmt.Errorf("connection shut down before becoming ready")
+		case connectivity.Idle:
+			conn.Connect()
+		}
+		if !conn.WaitForStateChange(ctx, state) {
+			return fmt.Errorf("translator connection not ready (last state: %s): %w", conn.GetState(), ctx.Err())
+		}
+	}
+}
+
+func (c *Client) Connect(ctx context.Context) (err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	started := time.Now()
+	defer func() { telemetry.LogDependency(ctx, "translator", started, err) }()
+
+	c.mu.Lock()
 	if c.closed {
+		c.mu.Unlock()
 		return fmt.Errorf("client is closed")
 	}
+	if c.closeCh == nil {
+		c.closeCh = make(chan struct{})
+	}
+	closeCh := c.closeCh
+	addr := c.cfg.Addr
+	dialOpts := append([]grpc.DialOption(nil), c.dialOpts...)
+	timeout := c.connectTimeout
+	c.mu.Unlock()
 
-	conn, err := grpc.DialContext(ctx, c.cfg.Addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithBlock(),
-		grpc.WithTimeout(5*time.Second),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to dial translator at %s: %w", c.cfg.Addr, err)
+	if strings.TrimSpace(addr) == "" {
+		return fmt.Errorf("failed to dial translator: empty address")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("failed to dial translator at %s: %w", addr, err)
+	}
+	if timeout <= 0 {
+		timeout = defaultConnectTimeout
 	}
 
+	conn, err := grpc.NewClient(addr, translatorDialOptions(dialOpts...)...)
+	if err != nil {
+		return fmt.Errorf("failed to dial translator at %s: %w", addr, err)
+	}
+
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	stopCloseWatch := make(chan struct{})
+	defer close(stopCloseWatch)
+	go func() {
+		select {
+		case <-closeCh:
+			cancel()
+		case <-stopCloseWatch:
+		}
+	}()
+
+	if err := waitForConnReady(connectCtx, conn); err != nil {
+		_ = conn.Close()
+		c.mu.RLock()
+		closed := c.closed
+		c.mu.RUnlock()
+		if closed {
+			return fmt.Errorf("client is closed")
+		}
+		return fmt.Errorf("failed to dial translator at %s: %w", addr, err)
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return fmt.Errorf("client is closed")
+	}
+	prevConn := c.conn
 	c.conn = conn
 	c.client = pb.NewSpeechTranslatorClient(conn)
+	c.mu.Unlock()
+
+	if prevConn != nil {
+		_ = prevConn.Close()
+	}
 	return nil
 }
 
 func (c *Client) TranslateStream(ctx context.Context) (stream pb.SpeechTranslator_TranslateClient, err error) {
 	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "translator")
-	defer func() { telemetry.EndDependency(ctx, span, "translator", started, err) }()
+	defer func() { telemetry.LogDependency(ctx, "translator", started, err) }()
 	c.mu.RLock()
-	defer c.mu.RUnlock()
+	client := c.client
+	c.mu.RUnlock()
 
-	if c.client == nil {
+	if client == nil {
 		return nil, fmt.Errorf("translator client not connected")
 	}
 
-	stream, err = c.client.Translate(ctx)
+	stream, err = client.Translate(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create translate stream: %w", err)
 	}
@@ -80,8 +178,7 @@ func (c *Client) TranslateStream(ctx context.Context) (stream pb.SpeechTranslato
 
 func (c *Client) CheckHealth(ctx context.Context) (err error) {
 	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "translator")
-	defer func() { telemetry.EndDependency(ctx, span, "translator", started, err) }()
+	defer func() { telemetry.LogDependency(ctx, "translator", started, err) }()
 	c.mu.RLock()
 	conn := c.conn
 	c.mu.RUnlock()
@@ -94,8 +191,7 @@ func (c *Client) CheckHealth(ctx context.Context) (err error) {
 
 func (c *Client) Send(ctx context.Context, audioData []byte) (result *pb.TranslationResult, err error) {
 	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "translator")
-	defer func() { telemetry.EndDependency(ctx, span, "translator", started, err) }()
+	defer func() { telemetry.LogDependency(ctx, "translator", started, err) }()
 	stream, err := c.TranslateStream(ctx)
 	if err != nil {
 		return nil, err
@@ -129,8 +225,7 @@ func (c *Client) Send(ctx context.Context, audioData []byte) (result *pb.Transla
 
 func (c *Client) SynthesizeText(ctx context.Context, lang, text, voiceName string) (audioResult []byte, err error) {
 	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "translator")
-	defer func() { telemetry.EndDependency(ctx, span, "translator", started, err) }()
+	defer func() { telemetry.LogDependency(ctx, "translator", started, err) }()
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, nil
@@ -250,14 +345,23 @@ func (c *Client) Config() Config {
 
 func (c *Client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
 	c.closed = true
-	if c.conn != nil {
-		return c.conn.Close()
+	conn := c.conn
+	c.conn = nil
+	c.client = nil
+	closeCh := c.closeCh
+	c.closeCh = nil
+	c.mu.Unlock()
+
+	if closeCh != nil {
+		close(closeCh)
+	}
+	if conn != nil {
+		return conn.Close()
 	}
 	return nil
 }

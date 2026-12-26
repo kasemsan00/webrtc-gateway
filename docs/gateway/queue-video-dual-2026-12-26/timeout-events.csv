@@ -1,0 +1,11 @@
+run,agent_session,build,pbx,timeout_utc,cancel_utc,cancel_minus_timeout_us,canceled_tx_warning_utc,inbound_rejected_event_utc,recorded_end_utc,reviewed_end_utc,reviewed_state,reviewed_end_reason,reviewed_decision,method,ack_utc,recorded_answered_at,reviewed_answered_at,removed_false_answer
+controlIdle1545P8,60t0IvFcM4CW,h,15,,2026-12-26 10:07:26.104964+00,,,,2026-12-26 10:07:26.105492+00,2026-12-26 10:07:26.105492+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle2245P8,NZ1Q32YcCgUE,h,22,2026-12-26 10:27:00.582677+00,2026-12-26 10:27:00.582734+00,57,,2026-12-26 10:27:00.582925+00,,2026-12-26 10:27:00.582734+00,ended,sip_rejected,no_answer,manual_lab_repair,,,,False
+controlIdle2245P9,DwrUH9W1iOmY,j,22,,2026-12-26 10:35:16.302058+00,,,,2026-12-26 10:35:16.302526+00,2026-12-26 10:35:16.302526+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle22b45P9,xIwF103RcPzE,j,22,,2026-12-26 10:37:33.675589+00,,,,2026-12-26 10:37:33.676243+00,2026-12-26 10:37:33.676243+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle22c45P9,YwT3Q5fqsyNM,j,22,,2026-12-26 10:38:59.136371+00,,,,2026-12-26 10:38:59.137232+00,2026-12-26 10:38:59.137232+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle1545P9,0uCusObU00LC,l,15,2026-12-26 11:10:43.888259+00,2026-12-26 11:10:43.888413+00,154,2026-12-26 11:10:43.888567+00,,2026-12-26 11:10:43.889003+00,2026-12-26 11:10:43.889003+00,ended,sip_rejected,no_answer,automatic,2026-12-26 11:10:43.889089+00,2026-12-26T11:10:43.889132914Z,,True
+controlIdle22L45P9,f7pIHiF02SOy,l,22,,2026-12-26 11:29:57.889738+00,,,,2026-12-26 11:29:57.890404+00,2026-12-26 11:29:57.890404+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle15M45P9,f0qsucTVqSnQ,m,15,,2026-12-26 11:32:41.275013+00,,,,2026-12-26 11:32:41.275505+00,2026-12-26 11:32:41.275505+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle15bM45P9,YJtyeF7yuOY1,m,15,,2026-12-26 11:38:27.905277+00,,,,2026-12-26 11:38:27.905823+00,2026-12-26 11:38:27.905823+00,ended,sip_cancel_received,,automatic,,,,False
+controlIdle22M45P9,H1awcZthEFkb,m,22,2026-12-26 11:40:09.922535+00,2026-12-26 11:40:09.922573+00,38,2026-12-26 11:40:09.92281+00,,2026-12-26 11:40:09.923285+00,2026-12-26 11:40:09.923285+00,ended,sip_rejected,no_answer,automatic,2026-12-26 11:40:09.923606+00,,,False

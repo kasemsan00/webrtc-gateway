@@ -15,6 +15,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 
+import { BandwidthSettings } from './bandwidth-settings'
+import { KeyframeSettings } from './keyframe-settings'
 import type {
   ConfigValueType,
   GatewayConfigResponse,
@@ -57,7 +59,6 @@ const PREFERRED_SUBSYSTEM_ORDER = [
   'sessionDir',
   'push',
   'translator',
-  'observability',
 ]
 
 function ConfigValueCell({
@@ -220,6 +221,7 @@ export function GatewayConfigPage() {
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <Header>
+        <BandwidthSettings />
         <div className="flex items-center gap-2">
           <Button
             variant="outline"
@@ -242,12 +244,13 @@ export function GatewayConfigPage() {
 
       <main className="flex flex-1 flex-col overflow-hidden p-3 sm:p-4">
         <div className="flex flex-col gap-3 min-h-0 flex-1">
+          <KeyframeSettings />
           {/* Top Developer Bar: Title, Metadata, Export Actions */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline" className="h-5 gap-1 px-1.5 text-[10px]">
                 <RiSettings3Line className="size-3" />
-                read-only
+                Environment · read-only
               </Badge>
 
               {config ? (

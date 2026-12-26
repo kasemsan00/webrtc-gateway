@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"webrtc-sip-gateway/internal/session"
 	"webrtc-sip-gateway/internal/telemetry"
@@ -15,17 +16,12 @@ import (
 func (s *Server) handleWSMessage(client *WSClient, message []byte) {
 	var msg WSMessage
 	if err := json.Unmarshal(message, &msg); err != nil {
-		telemetry.RecordWebSocketMessage(context.Background(), "other", "failure")
 		s.sendWSError(client, "", "Invalid message format")
 		return
 	}
-	ctx, span := telemetry.StartWebSocketSpan(context.Background(), msg.Type)
-	telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: msg.SessionID})
 	outcome, spanReason := "success", "none"
 	defer func() {
-		telemetry.RecordWebSocketMessage(ctx, msg.Type, outcome)
-		telemetry.EndSpan(span, outcome, spanReason, 0)
-		_ = telemetry.Log(ctx, telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "websocket", Name: "websocket.message.completed", Outcome: outcome, Reason: spanReason, Correlation: telemetry.Correlation{SessionID: msg.SessionID}})
+		_ = telemetry.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "websocket", Name: "websocket.message.completed", Outcome: outcome, Reason: spanReason, Correlation: telemetry.Correlation{SessionID: msg.SessionID}})
 	}()
 
 	if client != nil && client.agentDeviceOnly {
@@ -52,6 +48,12 @@ func (s *Server) handleWSMessage(client *WSClient, message []byte) {
 	}
 
 	switch msg.Type {
+	case "video_metrics":
+		if client != nil && (client.agentOnly || client.agentDeviceOnly) && msg.ClientVideo != nil && s.clientOwnsSession(client, msg.SessionID) {
+			if sess, ok := s.sessionMgr.GetSession(msg.SessionID); ok {
+				sess.RecordClientVideo(*msg.ClientVideo, time.Now())
+			}
+		}
 	case "offer":
 		s.handleWSoffer(client, msg)
 	case "ice":
@@ -80,6 +82,10 @@ func (s *Server) handleWSMessage(client *WSClient, message []byte) {
 		s.handleWSRenegotiateAnswer(client, msg)
 	case "hold", "unhold":
 		s.handleWSHold(client, msg)
+	case "stream_update":
+		s.handleWSStreamUpdate(client, msg)
+	case "transfer":
+		s.handleWSTransfer(client, msg)
 	case "trunk_resolve":
 		s.handleWSTrunkResolve(client, msg)
 	case "trunk_push_token":
@@ -118,13 +124,10 @@ func (s *Server) allowAgentDeviceWSMessage(client *WSClient, msg WSMessage) (boo
 			return true, ""
 		}
 		return s.agentClientCanAccessSession(client, msg)
-	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "renegotiate_answer", "hold", "unhold":
+	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "video_metrics", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
 		return s.agentClientCanAccessSession(client, msg)
 	case "resume":
-		if strings.TrimSpace(msg.SessionID) == "" {
-			return false, "Session ID required"
-		}
-		return true, ""
+		return s.agentDeviceCanResume(client, msg)
 	case "agent_register", "trunk_push_token", "trunk_resolve", "translate", "translate_stop":
 		return false, fmt.Sprintf("Message type %q is not allowed on agent-device WebSocket", msg.Type)
 	default:
@@ -141,9 +144,11 @@ func (s *Server) allowAgentWSMessage(client *WSClient, msg WSMessage) (bool, str
 			return true, ""
 		}
 		return s.agentClientCanAccessSession(client, msg)
-	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "renegotiate_answer", "hold", "unhold":
+	case "call", "ice", "hangup", "accept", "reject", "dtmf", "send_message", "request_keyframe", "request-keyframe", "video_metrics", "renegotiate_answer", "hold", "unhold", "transfer", "stream_update":
 		return s.agentClientCanAccessSession(client, msg)
-	case "trunk_push_token", "trunk_resolve", "resume":
+	case "resume":
+		return s.desktopCanResume(client, msg)
+	case "trunk_push_token", "trunk_resolve":
 		return false, fmt.Sprintf("Message type %q is not allowed on agent WebSocket", msg.Type)
 	default:
 		return false, fmt.Sprintf("Message type %q is not allowed on agent WebSocket", msg.Type)

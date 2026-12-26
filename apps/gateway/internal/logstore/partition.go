@@ -31,6 +31,9 @@ func (s *logStore) partitionMaintenanceWorker() {
 
 // maintainPartitions creates future partitions and drops old ones
 func (s *logStore) maintainPartitions() {
+	if s.pool == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
@@ -146,6 +149,8 @@ func (s *logStore) GetPartitionInfo(ctx context.Context, tableName string) ([]Pa
 	if s.pool == nil {
 		return nil, fmt.Errorf("database pool not initialized")
 	}
+	ctx, cancel := withDefaultTimeout(ctx, defaultDBQueryTimeout)
+	defer cancel()
 
 	query := `
 		SELECT

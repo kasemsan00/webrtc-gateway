@@ -1,4 +1,4 @@
-import type { ActiveSession } from '../types'
+import type { ActiveSession, SessionLiveDiagnostics } from '../types'
 import { fetchJson, resolveGatewayApiBaseUrl } from '@/lib/http-client'
 import { subscribeAuthenticatedSse } from '@/lib/sse-subscriber'
 
@@ -12,6 +12,14 @@ const API_BASE = resolveGatewayApiBaseUrl()
 
 export async function fetchActiveSessions(): Promise<Array<ActiveSession>> {
   return fetchJson<Array<ActiveSession>>(`${API_BASE}/sessions`)
+}
+
+export async function fetchSessionLiveDiagnostics(
+  sessionId: string,
+): Promise<SessionLiveDiagnostics> {
+  return fetchJson<SessionLiveDiagnostics>(
+    `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/diagnostics`,
+  )
 }
 
 export function subscribeSessionEvents(

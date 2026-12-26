@@ -2,7 +2,6 @@ package session
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -36,32 +35,21 @@ const (
 	// SIP PLI/FIR toward the phone. A fresh uplink IDR or a recent request
 	// suppresses the next one. Switch and decoder kicks use force and bypass this.
 	sipOriginatedBrowserKeyframeMinInterval = 2 * time.Second
+	// While the client decoder asks for a keyframe and the last SIP→WebRTC
+	// keyframe is missing or older than browserFIRStale, the browser's own
+	// encoder is asked for an IDR too (loopback far ends such as Asterisk
+	// Echo on 9999 only return what we send). Bounded per recovery episode
+	// so a client that never decodes does not get a permanent IDR storm.
+	returnRecoveryUplinkKickInterval = 2 * time.Second
+	returnRecoveryUplinkKickMax      = 10
+	// returnRecoveryRequestWindow is how long one client keyframe request
+	// keeps return recovery active. Clients repeat PLI every ~200ms while
+	// they cannot decode.
+	returnRecoveryRequestWindow = 2 * time.Second
+	// returnRecoveryEpisodeIdle without client requests ends an episode and
+	// re-arms the uplink kick cap.
+	returnRecoveryEpisodeIdle = 5 * time.Second
 )
-
-// shouldSendPLIToAsterisk gates PLI forwarding to avoid flooding.
-// In force mode (browser request), only the minimum interval is enforced.
-func (s *Session) shouldSendPLIToAsterisk(now time.Time, force bool) bool {
-	s.mu.RLock()
-	lastKeyframe := s.LastKeyframe
-	lastPLISent := s.LastSipPLISent
-	s.mu.RUnlock()
-
-	minInterval := pliMinInterval
-	if force {
-		minInterval = pliForceMinInterval
-	}
-
-	if !lastPLISent.IsZero() && now.Sub(lastPLISent) < minInterval {
-		return false
-	}
-	if force {
-		return true
-	}
-	if lastKeyframe.IsZero() {
-		return true
-	}
-	return now.Sub(lastKeyframe) > pliKeyframeGrace
-}
 
 // SendPLIToAsterisk sends a Picture Loss Indication to Asterisk as Compound RTCP (RR + PLI)
 // RTCP is sent to RTP port + 1 as per RFC 3550, with fallback to RTP port (for rtcp-mux)
@@ -80,6 +68,14 @@ func (s *Session) SendPLIToAsteriskForced(trigger string) {
 // Returns action: "none" | "pli" | "fir" | "both".
 func (s *Session) SendBrowserRecoveryToAsterisk(trigger string) string {
 	now := time.Now()
+	s.noteClientKeyframeRequest(trigger, now)
+
+	if aux := s.AuxVideo(); aux != nil && aux.IsPrimaryVideo() && aux.HasDownlink() {
+		if aux.RequestKeyframeFromSIP(trigger) {
+			return "pli"
+		}
+		return "none"
+	}
 
 	if isBrowserRecoveryTrigger(trigger) && trigger != "switch" {
 		if s.RequestSIPVideoIDRReplay(trigger) {
@@ -96,6 +92,8 @@ func (s *Session) SendBrowserRecoveryToAsterisk(trigger string) string {
 			return "replay"
 		}
 	}
+
+	s.maybeKickUplinkForReturnRecovery(trigger, now)
 
 	s.mu.Lock()
 	lastKeyframe := s.LastKeyframe
@@ -198,12 +196,6 @@ func (s *Session) clearPendingBrowserKeyframeRequestLocked() {
 	s.PendingBrowserKeyframeRequest = false
 	s.PendingBrowserKeyframeRequestAt = time.Time{}
 	s.PendingBrowserKeyframeRequestEpoch = 0
-}
-
-func (s *Session) ClearPendingBrowserKeyframeRequest() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.clearPendingBrowserKeyframeRequestLocked()
 }
 
 // FlushPendingBrowserKeyframeRequest sends SIP-directed recovery if a client
@@ -333,13 +325,6 @@ func (s *Session) HasUplinkKeyframe() bool {
 	return !s.LastUplinkKeyframe.IsZero()
 }
 
-// HasRecentUplinkKeyframe reports whether an uplink IDR was forwarded within maxAge.
-func (s *Session) HasRecentUplinkKeyframe(maxAge time.Duration) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return !s.LastUplinkKeyframe.IsZero() && time.Since(s.LastUplinkKeyframe) <= maxAge
-}
-
 // HasUplinkKeyframeSince reports whether an uplink IDR was forwarded at or after t.
 func (s *Session) HasUplinkKeyframeSince(t time.Time) bool {
 	s.mu.RLock()
@@ -371,12 +356,15 @@ func (s *Session) TryKickUplinkKeyframeForSwitch(reason string, now time.Time) b
 }
 
 // decoderJoinPLIFollowUp is the guarded PLI retry after the initial FIR+PLI.
-// A pre-learn IDR gets one retry after the forced-PLI cap so the browser is
-// not asked again while that cap would drop the packet. Other kicks keep
-// the short burst.
+// A pre-learn IDR gets up to three retries spaced by the forced-PLI cap, so
+// the browser is not asked again while that cap would drop the packet. One
+// retry was not enough: Android 9999 echo stayed black for 60s when the
+// kick and its single follow-up produced no post-learn IDR. Every retry
+// stops once an IDR from after the kick is forwarded. Other kicks keep the
+// short burst.
 func decoderJoinPLIFollowUp(preLearnIDRIgnored bool) (attempts int, gap time.Duration) {
 	if preLearnIDRIgnored {
-		return 1, webrtcPLIOverallMinInterval
+		return 3, webrtcPLIOverallMinInterval
 	}
 	return 3, 300 * time.Millisecond
 }
@@ -443,6 +431,203 @@ func (s *Session) KickUplinkKeyframeForSIPDecoder(reason string) bool {
 		}
 	}()
 	return true
+}
+
+// isClientDecoderRecoveryTrigger is a keyframe request from the client
+// decoder (SIP→WebRTC direction is not decodable).
+func isClientDecoderRecoveryTrigger(trigger string) bool {
+	switch trigger {
+	case "browser-pli", "browser-fir", "ws-request_keyframe":
+		return true
+	default:
+		return false
+	}
+}
+
+// noteClientKeyframeRequest records a client decoder keyframe request. A
+// request after returnRecoveryEpisodeIdle of silence starts a new recovery
+// episode and re-arms the return-recovery uplink kick cap.
+func (s *Session) noteClientKeyframeRequest(trigger string, now time.Time) {
+	if s == nil || !isClientDecoderRecoveryTrigger(trigger) {
+		return
+	}
+	s.mu.Lock()
+	last := s.lastClientKeyframeRequestAt
+	if last.IsZero() || now.Sub(last) >= returnRecoveryEpisodeIdle {
+		s.clientKeyframeEpisodeAt = now
+		s.returnRecoveryUplinkKicks = 0
+	}
+	s.lastClientKeyframeRequestAt = now
+	s.mu.Unlock()
+}
+
+// clientKeyframeWaitLocked reports whether the client decoder is still
+// asking for a keyframe (a request within returnRecoveryRequestWindow) and
+// how long it has asked without a SIP→WebRTC keyframe: since the later of
+// the episode start and the last return keyframe. A keyframe that arrived
+// and still left the client asking (1mtLasLjXLNu) counts as unanswered once
+// this grows. The caller holds s.mu.
+func (s *Session) clientKeyframeWaitLocked(now time.Time) (waiting bool, unanswered time.Duration) {
+	last := s.lastClientKeyframeRequestAt
+	if last.IsZero() || now.Sub(last) > returnRecoveryRequestWindow {
+		return false, 0
+	}
+	since := s.clientKeyframeEpisodeAt
+	if s.LastKeyframe.After(since) {
+		since = s.LastKeyframe
+	}
+	if since.IsZero() || now.Before(since) {
+		return true, 0
+	}
+	return true, now.Sub(since)
+}
+
+// returnRecoveryActiveLocked is true while the client has asked for a
+// keyframe for at least browserFIRStale without one arriving (or after the
+// last one arrived). The caller holds s.mu.
+func (s *Session) returnRecoveryActiveLocked(now time.Time) bool {
+	waiting, unanswered := s.clientKeyframeWaitLocked(now)
+	return waiting && unanswered >= browserFIRStale
+}
+
+// BrowserNeedsReturnKeyframe reports returnRecoveryActiveLocked for the
+// keyframe watchdog.
+func (s *Session) BrowserNeedsReturnKeyframe(now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.returnRecoveryActiveLocked(now)
+}
+
+// maybeKickUplinkForReturnRecovery asks the browser encoder for an IDR when
+// the client decoder requests a keyframe and the SIP→WebRTC leg has not
+// given it a usable one: none this call, or the client is still asking
+// returnRecoveryUplinkKickInterval after the last one (1mtLasLjXLNu: one
+// return IDR, never decoded). A loopback far end (Asterisk Echo on 9999,
+// callback tests) only returns what we send, so SIP INFO/RTCP alone left
+// Android black until its encoder emitted an IDR. Bounded: at most one kick
+// per returnRecoveryUplinkKickInterval and returnRecoveryUplinkKickMax per
+// recovery episode, skipped while an uplink IDR is in flight or one was
+// forwarded within the interval (it is still on its way back). Returns true
+// when FIR+PLI were sent.
+func (s *Session) maybeKickUplinkForReturnRecovery(trigger string, now time.Time) bool {
+	if s == nil || !isClientDecoderRecoveryTrigger(trigger) {
+		return false
+	}
+	sent, _ := s.tryReturnRecoveryUplinkKick(trigger, now)
+	return sent
+}
+
+// returnKeyframeThisCallLocked is the last SIP→WebRTC keyframe of the
+// current call. LastKeyframe survives ResetMediaState, so a keyframe from
+// before this call's first remote video SSRC learn does not count (SIP video
+// RTP, and so every return keyframe of this call, arrives after the learn).
+// The caller holds s.mu.
+func (s *Session) returnKeyframeThisCallLocked() time.Time {
+	if !s.remoteVideoSSRCLearnedAt.IsZero() && s.LastKeyframe.Before(s.remoteVideoSSRCLearnedAt) {
+		return time.Time{}
+	}
+	return s.LastKeyframe
+}
+
+// tryReturnRecoveryUplinkKick runs decideReturnRecoveryUplinkKick and, when
+// allowed, sends the browser a forced FIR + PLI that bypasses the 1s forced
+// PLI cap (a decoder-join kick at SSRC learn would otherwise swallow the
+// learn+500ms kick). Returns the skip reason when nothing was sent.
+func (s *Session) tryReturnRecoveryUplinkKick(trigger string, now time.Time) (bool, string) {
+	s.mu.Lock()
+	_, unanswered := s.clientKeyframeWaitLocked(now)
+	returnKeyframeAt := s.returnKeyframeThisCallLocked()
+	skip := decideReturnRecoveryUplinkKick(returnRecoveryUplinkKickInput{
+		ReturnKeyframeAt: returnKeyframeAt,
+		Unanswered:       unanswered,
+		RemoteVideoSSRC:  s.RemoteVideoSSRC,
+		UplinkIDRFlight:  s.uplinkIDRInFlight,
+		LastUplinkIDR:    s.LastUplinkKeyframe,
+		LastKickAt:       s.returnRecoveryUplinkKickAt,
+		Kicks:            s.returnRecoveryUplinkKicks,
+		Now:              now,
+	})
+	if skip != "" {
+		s.mu.Unlock()
+		return false, skip
+	}
+	s.returnRecoveryUplinkKickAt = now
+	s.returnRecoveryUplinkKicks++
+	attempt := s.returnRecoveryUplinkKicks
+	id := s.ID
+	s.mu.Unlock()
+	keyframeAge := "none"
+	if !returnKeyframeAt.IsZero() {
+		keyframeAge = now.Sub(returnKeyframeAt).Round(time.Millisecond).String()
+	}
+	fmt.Printf("[%s] 📈 uplink_keyframe_kick reason=return-recovery trigger=%s attempt=%d/%d keyframeAge=%s unanswered=%s\n",
+		id, trigger, attempt, returnRecoveryUplinkKickMax, keyframeAge, unanswered.Round(time.Millisecond))
+	s.sendWebRTCFeedbackWithForce("fir", true, nil)
+	s.sendBrowserPLIPastForcedCap()
+	return true, ""
+}
+
+// sendBrowserPLIPastForcedCap writes one forced browser PLI even when another
+// forced PLI went out within webrtcPLIOverallMinInterval. Callers bound their
+// own rate.
+func (s *Session) sendBrowserPLIPastForcedCap() bool {
+	s.mu.Lock()
+	snapshot := s.prepareWebRTCFeedbackLockedWithBypass("pli", true, true, nil)
+	id := s.ID
+	s.mu.Unlock()
+	if !snapshot.authorized || !snapshot.ready || snapshot.throttled {
+		return false
+	}
+	if !sendPreparedWebRTCFeedback(id, snapshot) {
+		return false
+	}
+	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
+	return true
+}
+
+type returnRecoveryUplinkKickInput struct {
+	ReturnKeyframeAt time.Time
+	Unanswered       time.Duration
+	RemoteVideoSSRC  uint32
+	UplinkIDRFlight  bool
+	LastUplinkIDR    time.Time
+	LastKickAt       time.Time
+	Kicks            int
+	Now              time.Time
+}
+
+// decideReturnRecoveryUplinkKick is the fake-clock gate for return-recovery
+// uplink kicks. Empty means send. Before the first return keyframe of the
+// call (KVt9sOuRsPuy: Echo reflects only a phone IDR sent after it started
+// echoing; the 2s idr-fresh window held the first useful kick to learn+2.2s)
+// kicks are spaced returnPathKickInterval apart and only wait
+// returnPathKickIDRFresh after a forwarded uplink IDR. Once a return keyframe
+// exists, the 2s interval and idr-fresh window apply as before.
+func decideReturnRecoveryUplinkKick(in returnRecoveryUplinkKickInput) string {
+	interval := returnRecoveryUplinkKickInterval
+	idrFresh := returnRecoveryUplinkKickInterval
+	if in.ReturnKeyframeAt.IsZero() {
+		interval = returnPathKickInterval
+		idrFresh = returnPathKickIDRFresh
+	}
+	switch {
+	case !in.ReturnKeyframeAt.IsZero() && in.Unanswered < returnRecoveryUplinkKickInterval:
+		return "return-keyframe-answered"
+	case in.RemoteVideoSSRC == 0:
+		return "no-sip-video"
+	case in.Kicks >= returnRecoveryUplinkKickMax:
+		return "max"
+	case in.UplinkIDRFlight:
+		return "idr-in-flight"
+	case !in.LastKickAt.IsZero() && in.Now.Sub(in.LastKickAt) < interval:
+		return "rate-limit"
+	case !in.LastUplinkIDR.IsZero() && in.Now.Sub(in.LastUplinkIDR) < idrFresh:
+		return "idr-fresh"
+	}
+	return ""
 }
 
 // ShouldStopStartupBrowserPLI is true once an uplink IDR is in flight or a
@@ -605,31 +790,6 @@ func (s *Session) ShouldContinueSwitchFeedbackBurst(generation int, mediaEpoch u
 		return false
 	}
 	return !s.SwitchFeedbackBurstSatisfied
-}
-
-// SendNACKToWebRTC forwards a NACK (Negative Acknowledgement) to the WebRTC browser
-// requesting retransmission of lost packets
-func (s *Session) SendNACKToWebRTC(mediaSSRC uint32, nacks []rtcp.NackPair) {
-	if s.PeerConnection == nil {
-		fmt.Printf("[%s] Cannot forward NACK: PeerConnection is nil\n", s.ID)
-		return
-	}
-
-	// Create NACK packet to send to browser
-	nack := &rtcp.TransportLayerNack{
-		MediaSSRC: mediaSSRC,
-		Nacks:     nacks,
-	}
-
-	// Write RTCP NACK to the WebRTC peer connection
-	if err := s.PeerConnection.WriteRTCP([]rtcp.Packet{nack}); err != nil {
-		if strings.Contains(err.Error(), "read/write on closed pipe") {
-			return
-		}
-		fmt.Printf("[%s] Error sending NACK to browser: %v\n", s.ID, err)
-	} else {
-		fmt.Printf("[%s] 🔄 Forwarded NACK to WebRTC browser (MediaSSRC=%d, Nacks=%v)\n", s.ID, mediaSSRC, nacks)
-	}
 }
 
 // SendNACKToAsterisk sends a NACK to Asterisk requesting retransmission of lost packets

@@ -3,12 +3,12 @@ package sip
 import (
 	"context"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
+	"webrtc-sip-gateway/internal/policy"
 
 	"github.com/emiago/sipgo"
 	sipgoSip "github.com/emiago/sipgo/sip"
-	"github.com/pion/webrtc/v4"
 
 	"webrtc-sip-gateway/internal/config"
 	"webrtc-sip-gateway/internal/logstore"
@@ -22,6 +22,11 @@ type StateNotifier interface {
 
 // MidCallRenegotiationNotifier notifies clients about WebRTC-assisted
 // renegotiation needed after an accepted SIP mid-call offer.
+// RemoteHoldNotifier is told when the SIP far end holds or resumes a call.
+type RemoteHoldNotifier interface {
+	NotifyRemoteHold(sessionID string, held bool)
+}
+
 type MidCallRenegotiationNotifier interface {
 	NotifyMidCallRenegotiation(sessionID string, renegotiation session.MidCallRenegotiationSnapshot, validation session.MidCallSDPValidation)
 }
@@ -70,43 +75,63 @@ type DTMFNotifier interface {
 	NotifyDTMF(sessionID, digit string)
 }
 
+// DefaultOfferVideoPrimeTimeout bounds how long outbound MakeCall waits for
+// WebRTC H.264 SPS/PPS before sending SIP INVITE when not already cached from
+// SDP. Set to 0 via SetOfferVideoPrimeTimeout(0) to skip blocking entirely and
+// rely on in-band SPS+PPS+IDR injection.
+const DefaultOfferVideoPrimeTimeout = 300 * time.Millisecond
+
 // Server represents a SIP server
 type Server struct {
-	sipServer                  *sipgo.Server
-	sipClient                  *sipgo.Client
-	sipUserAgent               *sipgo.UserAgent
-	config                     config.SIPConfig
-	rtpConfig                  config.RTPConfig
-	turnConfig                 config.TURNConfig // For creating sessions for incoming calls
-	audioTrack                 *webrtc.TrackLocalStaticRTP
-	unicastAddress             string
-	publicAddress              string // Public IP address for NAT traversal
-	sipPort                    int
-	sessionMgr                 SessionManager // For finding sessions by Call-ID
-	sessionCreator             SessionCreator // For creating sessions for incoming calls
-	stateNotifier              StateNotifier  // For notifying WebSocket clients
-	midCallNotifier            MidCallRenegotiationNotifier
-	remoteMediaNotifier        RemoteMediaNotifier
-	switchRenegotiationStarter SwitchVideoRenegotiationStarter
-	incomingNotifier           IncomingCallNotifier // For notifying incoming calls
-	messageNotifier            MessageNotifier      // For notifying incoming SIP messages
-	dtmfNotifier               DTMFNotifier         // For notifying received DTMF
-	logStore                   logstore.LogStore
-	logFullSIP                 bool
-	// Registration fields
-	mu sync.RWMutex
+	MediaPolicies   *policy.Cache
+	sipServer       *sipgo.Server
+	sipClient       *sipgo.Client
+	sipUserAgent    *sipgo.UserAgent
+	config          config.SIPConfig
+	rtpConfig       config.RTPConfig
+	turnConfig      config.TURNConfig // For creating sessions for incoming calls
+	unicastAddress  string
+	publicAddress   string // Public IP address for NAT traversal
+	sipPort         int
+	sessionMgr      SessionManager // For finding sessions by Call-ID
+	sessionCreator  SessionCreator // For creating sessions for incoming calls
+	stateNotifier   StateNotifier  // For notifying WebSocket clients
+	midCallNotifier MidCallRenegotiationNotifier
+	// Auxiliary (screen) video negotiation (aux_stream.go). inDialogInvite
+	// and glareBackoff are nil in production; tests set them to stand in for
+	// the SIP peer and to skip the RFC 3261 glare wait.
+	auxRejects     auxRejectCache
+	inDialogInvite inDialogInviteFunc
+	glareBackoff   func(sess *session.Session) time.Duration
+	// screenConfirmTimeout overrides how long a sharing leg waits for the
+	// far end to confirm; zero means the default.
+	screenConfirmTimeout time.Duration
+	// screenKeyframeFollowupDelay overrides the post-confirm PLI follow-up delay; zero means 500ms.
+	screenKeyframeFollowupDelay time.Duration
+	remoteMediaNotifier         RemoteMediaNotifier
+	switchRenegotiationStarter  SwitchVideoRenegotiationStarter
+	incomingNotifier            IncomingCallNotifier // For notifying incoming calls
+	messageNotifier             MessageNotifier      // For notifying incoming SIP messages
+	dtmfNotifier                DTMFNotifier         // For notifying received DTMF
+	logStore                    logstore.LogStore
+	logFullSIP                  bool
 	// SIP Public & Trunk management
 	publicRegistry *PublicAccountRegistry
 	trunkManager   *TrunkManager
 	// Static registration state (ensures single refresh goroutine)
 	regState *registrationState
+	// Outbound video priming wait budget (0 disables blocking wait).
+	offerVideoPrimeTimeoutNS  atomic.Int64
+	offerVideoPrimeTimeoutSet atomic.Bool
+	// Lock-free round-robin slot cursor for O(1) RTP port allocation.
+	rtpPortCursor atomic.Uint64
 	// switchHandlerTestHook is nil in production. Tests use it to pause a
 	// handler after atomic acceptance and observe stale-token cancellation.
 	switchHandlerTestHook func(stage string, decision session.SwitchTargetDecision)
 }
 
 // NewServer creates a new SIP server
-func NewServer(cfg config.SIPConfig, rtpCfg config.RTPConfig, audioTrack *webrtc.TrackLocalStaticRTP, unicastAddress string, sipPort int) (*Server, error) {
+func NewServer(cfg config.SIPConfig, rtpCfg config.RTPConfig, unicastAddress string, sipPort int) (*Server, error) {
 	var server *Server
 	sipUserAgent, err := sipgo.NewUA(
 		sipgo.WithUserAgentTransactionLayerOptions(
@@ -115,6 +140,7 @@ func NewServer(cfg config.SIPConfig, rtpCfg config.RTPConfig, audioTrack *webrtc
 					server.handleUnhandledSIPResponse(res)
 				}
 			}),
+			sipgoSip.WithTransactionLayerTerminateOnConnClose(),
 		),
 	)
 	if err != nil {
@@ -141,7 +167,6 @@ func NewServer(cfg config.SIPConfig, rtpCfg config.RTPConfig, audioTrack *webrtc
 		sipUserAgent:   sipUserAgent,
 		config:         cfg,
 		rtpConfig:      rtpCfg,
-		audioTrack:     audioTrack,
 		unicastAddress: unicastAddress,
 		publicAddress:  publicAddr,
 		sipPort:        sipPort,
@@ -157,6 +182,28 @@ func NewServer(cfg config.SIPConfig, rtpCfg config.RTPConfig, audioTrack *webrtc
 // SetSessionManager sets the session manager for the server
 func (s *Server) SetSessionManager(mgr SessionManager) {
 	s.sessionMgr = mgr
+}
+
+// SetOfferVideoPrimeTimeout configures how long outbound calls wait for
+// WebRTC SPS/PPS before sending SIP INVITE. Passing <= 0 disables waiting.
+func (s *Server) SetOfferVideoPrimeTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	s.offerVideoPrimeTimeoutNS.Store(int64(d))
+	s.offerVideoPrimeTimeoutSet.Store(true)
+}
+
+// OfferVideoPrimeTimeout returns the active outbound video prime timeout,
+// defaulting to DefaultOfferVideoPrimeTimeout (300ms) when unset.
+func (s *Server) OfferVideoPrimeTimeout() time.Duration {
+	if s == nil || !s.offerVideoPrimeTimeoutSet.Load() {
+		return DefaultOfferVideoPrimeTimeout
+	}
+	return time.Duration(s.offerVideoPrimeTimeoutNS.Load())
 }
 
 // SetStateNotifier sets the state notifier for the server
@@ -177,6 +224,13 @@ func (s *Server) notifyRemoteMediaReady(sess *session.Session, kind string) {
 		return
 	}
 	s.remoteMediaNotifier.NotifyRemoteMedia(sess.ID, kind, "remote", "receiving")
+}
+
+func (s *Server) notifyRemoteMediaStopped(sess *session.Session, kind string) {
+	if sess == nil || s.remoteMediaNotifier == nil {
+		return
+	}
+	s.remoteMediaNotifier.NotifyRemoteMedia(sess.ID, kind, "remote", "stopped")
 }
 
 func (s *Server) SetSwitchVideoRenegotiationStarter(starter SwitchVideoRenegotiationStarter) {
@@ -251,6 +305,31 @@ func (s *Server) GetUserAgent() *sipgo.UserAgent {
 
 // GetPublicAddress returns the public address
 func (s *Server) GetPublicAddress() string {
+	return s.publicAddress
+}
+
+// advertiseIPForPeer returns the local or public advertise IP for peerHostOrAddr.
+func (s *Server) advertiseIPForPeer(peerHostOrAddr string) string {
+	if s == nil {
+		return ""
+	}
+	return resolveAdvertiseIP(s.publicAddress, s.config.AutoLocalIP, peerHostOrAddr)
+}
+
+// advertiseIPForSession returns the advertise IP pinned for sess, falling back
+// to peer-based resolution from the session's SIP domain and then s.publicAddress.
+func (s *Server) advertiseIPForSession(sess *session.Session) string {
+	if s == nil {
+		return ""
+	}
+	if sess != nil {
+		if ip := sess.GetSIPAdvertiseIP(); ip != "" {
+			return ip
+		}
+		if _, _, _, domain, _, _, _ := sess.GetSIPAuthContext(); domain != "" {
+			return s.advertiseIPForPeer(domain)
+		}
+	}
 	return s.publicAddress
 }
 

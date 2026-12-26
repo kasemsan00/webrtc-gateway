@@ -107,15 +107,20 @@ type ClientDiagnosticListResult struct {
 
 // SessionListParams defines query parameters for listing call sessions with pagination, search, and filtering.
 type SessionListParams struct {
-	Page          int        // 1-based page number (default 1)
-	PageSize      int        // Items per page (default 20, max 100)
-	SessionID     string     // Filter by exact session ID
-	Direction     string     // Filter by direction: "inbound" or "outbound"
-	Search        string     // Search by from_uri, to_uri, session_id, or sip_call_id (ILIKE)
-	State         string     // Filter by final_state
-	EndReason     string     // Filter by end_reason
-	CreatedAfter  *time.Time // Filter sessions created after this time
-	CreatedBefore *time.Time // Filter sessions created before this time
+	// LiveRoutes is an internal snapshot of authorized local active sessions.
+	// Missing IDs (including remote gateways) fall back to the database.
+	LiveRoutes                                                                                                                            map[string]string
+	Platform, Outcome, Trunk, Issue, Codec, Instance, GatewayVersion, ClientVersion, SIPCode, SIPServer, MinSeconds, MaxSeconds, ICERoute string
+	MediaRoute                                                                                                                            string
+	Page                                                                                                                                  int        // 1-based page number (default 1)
+	PageSize                                                                                                                              int        // Items per page (default 20, max 100)
+	SessionID                                                                                                                             string     // Filter by exact session ID
+	Direction                                                                                                                             string     // Filter by direction: "inbound" or "outbound"
+	Search                                                                                                                                string     // Search by from_uri, to_uri, session_id, or sip_call_id (ILIKE)
+	State                                                                                                                                 string     // Filter by final_state
+	EndReason                                                                                                                             string     // Filter by end_reason
+	CreatedAfter                                                                                                                          *time.Time // Filter sessions created after this time
+	CreatedBefore                                                                                                                         *time.Time // Filter sessions created before this time
 }
 
 // SessionListResult contains paginated session list results.
@@ -347,6 +352,8 @@ type DashboardTerminalTrunkCount struct {
 
 // DashboardSummaryResult contains aggregate metrics for dashboard charts.
 type DashboardSummaryResult struct {
+	Results               []DashboardTerminalOutcomeCount
+	Clients               []ClientCount
 	TotalSessions         int                       `json:"totalSessions"`
 	SessionDirectoryCount int                       `json:"sessionDirectoryCount"`
 	AvgDurationSec        float64                   `json:"avgDurationSec"`

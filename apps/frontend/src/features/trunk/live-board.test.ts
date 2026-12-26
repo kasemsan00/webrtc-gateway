@@ -5,6 +5,7 @@ import {
   callTimerSec,
   collectNonTrunkCalls,
   deriveTrunkLiveStatus,
+  formatCallCodecs,
   formatCallDuration,
   isActiveLiveRow,
   matchesLiveFilter,
@@ -144,6 +145,20 @@ describe('toLiveCall', () => {
   it('drops ended sessions', () => {
     expect(toLiveCall(makeSession({ state: 'ended' }))).toBeNull()
   })
+
+  it('carries trimmed audio and video codecs and formats them', () => {
+    const call = toLiveCall(
+      makeSession({ audioCodec: ' Opus ', videoCodec: ' H264 ' }),
+    )
+    expect(call?.audioCodec).toBe('Opus')
+    expect(call?.videoCodec).toBe('H264')
+    expect(formatCallCodecs(call?.videoCodec, call?.audioCodec)).toBe(
+      'H264 + Opus',
+    )
+    expect(formatCallCodecs('', 'Opus')).toBe('Opus')
+    expect(formatCallCodecs('H264', '')).toBe('H264')
+    expect(formatCallCodecs('', '')).toBe('')
+  })
 })
 
 describe('deriveTrunkLiveStatus', () => {
@@ -229,6 +244,7 @@ describe('buildTrunkLiveRows', () => {
       incoming: 0,
       talking: 1,
       reconnecting: 0,
+      screenSharing: 0,
       offline: 1,
       appsConnected: 1,
     })

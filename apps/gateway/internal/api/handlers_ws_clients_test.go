@@ -87,3 +87,52 @@ func TestWSClientSIPAccountRESTAndSSE(t *testing.T) {
 		})
 	}
 }
+
+func TestWSClientDevicePlatformRESTAndSSE(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		platform string
+	}{
+		{name: "ios", platform: "ios"},
+		{name: "android", platform: "android"},
+		{name: "unknown omitted", platform: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newAPIHandlerTestServer(t, nil, nil, nil)
+			client := &WSClient{
+				clientID:       "client-platform",
+				ConnectedAt:    time.Now(),
+				devicePlatform: tc.platform,
+			}
+			srv.wsConnections[client] = struct{}{}
+
+			rr := doRequest(t, srv.handleListWSClients, http.MethodGet, "/api/ws-clients", "", nil)
+			responses := assertJSONDecode[[]WSClientResponse](t, rr, http.StatusOK)
+			if len(responses) != 1 {
+				t.Fatalf("expected one connection: %+v", responses)
+			}
+			if responses[0].DevicePlatform != tc.platform {
+				t.Fatalf("expected REST devicePlatform=%q, got %q", tc.platform, responses[0].DevicePlatform)
+			}
+			if tc.platform == "" && strings.Contains(rr.Body.String(), "devicePlatform") {
+				t.Fatalf("empty devicePlatform should be omitted: %s", rr.Body.String())
+			}
+
+			streamID, events := srv.subscribeWSClientStream()
+			defer srv.unsubscribeWSClientStream(streamID)
+			srv.notifyWSClientChanged("updated", client)
+			select {
+			case payload := <-events:
+				var event WSClientStreamEvent
+				if err := json.Unmarshal(payload, &event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Client == nil || event.Client.DevicePlatform != tc.platform {
+					t.Fatalf("expected SSE devicePlatform=%q, got %+v", tc.platform, event.Client)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("SSE client update missing")
+			}
+		})
+	}
+}

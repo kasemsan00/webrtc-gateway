@@ -67,6 +67,7 @@ export function normalizeTrunk(raw: unknown): Trunk {
     port: num(r.port),
     username: str(r.username),
     transport: str(r.transport),
+    rtpProfile: str(r.rtpProfile),
     enabled: bool(r.enabled),
     isDefault: bool(r.isDefault),
     activeCallCount: Math.max(0, num(r.activeCallCount)),
@@ -115,6 +116,11 @@ export function normalizeSession(raw: unknown): ActiveSession {
     translatorSrcLang: str(r.translatorSrcLang),
     translatorTgtLang: str(r.translatorTgtLang),
     translatorTtsVoice: str(r.translatorTtsVoice),
+    screenShareActive: bool(r.screenShareActive),
+    screenShareDirection: str(r.screenShareDirection),
+    screenShareConfirmed: bool(r.screenShareConfirmed),
+    audioCodec: str(r.audioCodec),
+    videoCodec: str(r.videoCodec),
   }
 }
 
@@ -136,8 +142,14 @@ export function normalizeWSClient(raw: unknown): WSClient {
     publicOnly: bool(r.publicOnly),
     agentOnly: bool(r.agentOnly),
     multiCall: bool(r.multiCall),
+    multiVideo: bool(r.multiVideo),
     activeCalls: num(r.activeCalls),
     presenceMode: str(r.presenceMode),
+    devicePlatform: str(r.devicePlatform),
+    clientPlatform: str(r.clientPlatform) || str(r.devicePlatform),
+    clientInferred: bool(r.clientInferred),
+    clientVersion: str(r.clientVersion),
+    clientOS: str(r.clientOS),
     agentTrunkRefCount: num(r.agentTrunkRefCount),
   }
 }

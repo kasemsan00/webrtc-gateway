@@ -15,42 +15,126 @@ type SIPKeyframeINFOSender func(sess *Session, reason string)
 
 // Manager manages multiple concurrent sessions
 type Manager struct {
+	bandwidth       bandwidthStore
 	sessions        map[string]*Session
 	config          *config.Config
 	sipKeyframeINFO SIPKeyframeINFOSender
+	iceEnded        ICEEndedHandler
+	dtlsCerts       *dtlsCertCache
+	iceMux          *iceMuxSet
 	mu              sync.RWMutex
+}
+
+// SetICEEndedHandler is called from main once the API can end calls toward
+// SIP. New sessions inherit it.
+func (m *Manager) SetICEEndedHandler(fn ICEEndedHandler) {
+	m.mu.Lock()
+	m.iceEnded = fn
+	m.mu.Unlock()
 }
 
 // NewManager creates a new session manager
 func NewManager(cfg *config.Config) *Manager {
+	var iceCfg config.WebRTCICEConfig
+	if cfg != nil {
+		iceCfg = cfg.SIP.WebRTCICE
+	}
 	return &Manager{
-		sessions: make(map[string]*Session),
-		config:   cfg,
+		sessions:  make(map[string]*Session),
+		config:    cfg,
+		dtlsCerts: newDTLSCertCache(),
+		iceMux:    initManagerICEMuxes(iceCfg),
 	}
 }
 
-// CreateSession creates a new session with a WebRTC peer connection
-func (m *Manager) CreateSession(turnConfig config.TURNConfig) (*Session, error) {
+// Close releases Manager-owned shared resources such as optional ICE UDP/TCP
+// multiplexers. Safe to call multiple times.
+func (m *Manager) Close() error {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	mux := m.iceMux
+	m.iceMux = nil
+	m.mu.Unlock()
+	if mux != nil {
+		return mux.Close()
+	}
+	return nil
+}
+
+// CreateSession creates a new session with a WebRTC peer connection.
+// NewSession (Pion API + DTLS cert + tracks) runs outside m.mu.Lock so
+// concurrent call setups do not serialize on the manager mutex.
+func (m *Manager) CreateSession(turnConfig config.TURNConfig) (*Session, error) {
+	return m.createAndRegisterSession(turnConfig, false)
+}
+
+// CreateIncomingSession creates a lazy session for an incoming SIP call without
+// allocating a Pion PeerConnection, DTLS certificate, ICE agent, or media tracks.
+// Call sess.EnsurePeerConnection() when a WebSocket/REST offer actually arrives.
+func (m *Manager) CreateIncomingSession(turnConfig config.TURNConfig) (*Session, error) {
+	return m.createAndRegisterSession(turnConfig, true)
+}
+
+func (m *Manager) createAndRegisterSession(turnConfig config.TURNConfig, lazyPC bool) (*Session, error) {
+	m.mu.RLock()
+	cfg := m.config
+	info := m.sipKeyframeINFO
+	iceEnded := m.iceEnded
+	dtlsCerts := m.dtlsCerts
+	iceMux := m.iceMux
+	m.mu.RUnlock()
 
 	// Generate session ID (12 characters, base62)
 	id := generateShortID()
 
-	session, err := NewSession(id, m.config, turnConfig)
-	if err != nil {
-		return nil, err
+	session := newBaseSession(id, cfg, turnConfig)
+	session.bandwidth = &m.bandwidth
+	session.path.disabled = cfg == nil || !cfg.DB.Enable
+	if cfg != nil && cfg.SIP.BridgedABREnabled {
+		session.listBridgeSessions = m.ListSessions
 	}
-	if m.sipKeyframeINFO != nil {
-		info := m.sipKeyframeINFO
+	session.dtlsCerts = dtlsCerts
+	session.iceMux = iceMux
+	if !lazyPC {
+		if err := session.EnsurePeerConnection(); err != nil {
+			session.Close()
+			return nil, err
+		}
+	}
+	if info != nil {
 		session.SetSIPKeyframeINFOSender(func(reason string) {
 			info(session, reason)
 		})
 	}
+	if iceEnded != nil {
+		session.SetICEEndedHandler(iceEnded)
+	}
 
+	m.mu.Lock()
+	if _, exists := m.sessions[id]; exists {
+		m.mu.Unlock()
+		session.Close()
+		return nil, fmt.Errorf("session ID collision: %s", id)
+	}
+	if info == nil && m.sipKeyframeINFO != nil {
+		latestInfo := m.sipKeyframeINFO
+		session.SetSIPKeyframeINFOSender(func(reason string) {
+			latestInfo(session, reason)
+		})
+	}
+	if iceEnded == nil && m.iceEnded != nil {
+		session.SetICEEndedHandler(m.iceEnded)
+	}
 	m.sessions[id] = session
-	fmt.Printf("[%s] Created new session\n", id)
+	m.mu.Unlock()
 
+	if lazyPC {
+		fmt.Printf("[%s] Created new incoming session (lazy PeerConnection)\n", id)
+	} else {
+		fmt.Printf("[%s] Created new session\n", id)
+	}
 	return session, nil
 }
 
@@ -62,10 +146,11 @@ func (m *Manager) SetSIPKeyframeINFOSender(fn SIPKeyframeINFOSender) {
 	m.mu.Unlock()
 }
 
-// CreateSessionForIncoming creates a new session for incoming SIP calls
-// This is an alias for CreateSession used by the SIP server
+// CreateSessionForIncoming creates a new session for incoming SIP calls.
+// Delegates to CreateIncomingSession so incoming INVITEs defer PeerConnection
+// allocation until a client actually sends a WebRTC offer.
 func (m *Manager) CreateSessionForIncoming(turnConfig config.TURNConfig) (*Session, error) {
-	return m.CreateSession(turnConfig)
+	return m.CreateIncomingSession(turnConfig)
 }
 
 // GetSession retrieves a session by ID

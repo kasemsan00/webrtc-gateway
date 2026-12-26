@@ -1,8 +1,13 @@
+import { TrunkClients, Readiness } from './trunk-clients'
 import {
+  RiAndroidFill,
+  RiAppleFill,
   RiArrowLeftLine,
   RiArrowLeftRightLine,
   RiArrowRightLine,
+  RiCastFill,
   RiCheckboxCircleFill,
+  RiComputerLine,
   RiCustomerService2Line,
   RiErrorWarningFill,
   RiForbidLine,
@@ -14,9 +19,19 @@ import {
   RiUserVoiceFill,
   RiWifiOffLine,
 } from '@remixicon/react'
-import { AnimatePresence, motion } from 'motion/react'
+import {
+  AnimatePresence,
+  LayoutGroup,
+  MotionConfig,
+  motion,
+} from 'motion/react'
 import { useMemo, useState } from 'react'
-import type { ComponentType, ReactNode } from 'react'
+import type { ComponentType, ReactNode, Ref } from 'react'
+
+import {
+  CallLiveMetricsPanel,
+  LiveToggleButton,
+} from '@/features/trunk/components/call-live-metrics'
 
 import type { ActiveSession } from '@/features/active-sessions/types'
 import type { Trunk } from '@/features/trunk/types'
@@ -27,6 +42,7 @@ import type {
   LiveFilter,
   LiveSummary,
   OperatorKind,
+  ScreenShareMode,
   TrunkLiveRow,
   TrunkLiveStatus,
 } from '@/features/trunk/live-board'
@@ -34,6 +50,7 @@ import {
   buildTrunkLiveRows,
   callTimerSec,
   collectNonTrunkCalls,
+  formatCallCodecs,
   formatCallDuration,
   isActiveLiveRow,
   matchesLiveFilter,
@@ -42,6 +59,7 @@ import {
 } from '@/features/trunk/live-board'
 import { resolveWSClientPresenceLabel } from '@/features/ws-clients/types'
 import { useNow } from '@/features/trunk/use-trunk-live-data'
+import { formatThaiDateTime } from '@/lib/date-time'
 import { cn } from '@/lib/utils'
 
 type Tone =
@@ -141,7 +159,7 @@ const STATUS_META: Record<
   dialing: { tone: 'dialing', label: 'Dialing out', icon: RiPhoneFill },
   incoming: { tone: 'incoming', label: 'Incoming call', icon: RiPhoneFill },
   busy: { tone: 'talking', label: 'In call', icon: RiUserVoiceFill },
-  online: { tone: 'online', label: 'Online', icon: RiCheckboxCircleFill },
+  online: { tone: 'online', label: 'Registered', icon: RiCheckboxCircleFill },
   error: { tone: 'error', label: 'Register failed', icon: RiErrorWarningFill },
   offline: { tone: 'offline', label: 'Offline', icon: RiWifiOffLine },
   disabled: { tone: 'offline', label: 'Disabled', icon: RiForbidLine },
@@ -191,7 +209,7 @@ const TILES: Array<{
   {
     filter: 'online',
     tone: 'online',
-    label: 'Online',
+    label: 'Registered',
     icon: RiCheckboxCircleFill,
     value: (summary) => summary.online,
     suffix: (summary) => `/ ${summary.trunks}`,
@@ -214,10 +232,19 @@ const TILES: Array<{
     label: 'In call',
     icon: RiUserVoiceFill,
     value: (summary) => summary.talking,
-    hint: (summary) =>
-      summary.reconnecting > 0
-        ? `${summary.talking - summary.reconnecting} talking · ${summary.reconnecting} reconnecting`
-        : 'Connected calls',
+    hint: (summary) => {
+      const parts: Array<string> = []
+      if (summary.reconnecting > 0) {
+        parts.push(
+          `${summary.talking - summary.reconnecting} talking`,
+          `${summary.reconnecting} reconnecting`,
+        )
+      }
+      if (summary.screenSharing > 0) {
+        parts.push(`${summary.screenSharing} screen share`)
+      }
+      return parts.length > 0 ? parts.join(' · ') : 'Connected calls'
+    },
   },
   {
     filter: 'offline',
@@ -292,7 +319,7 @@ function SummaryTiles({
 }
 
 const LEGEND: Array<{ tone: Tone; label: string }> = [
-  { tone: 'online', label: 'Online' },
+  { tone: 'online', label: 'Registered' },
   { tone: 'dialing', label: 'Dialing out' },
   { tone: 'incoming', label: 'Incoming' },
   { tone: 'talking', label: 'In call' },
@@ -363,31 +390,270 @@ function StatusBadge({ status }: { status: TrunkLiveStatus }) {
   )
 }
 
+function MultiStreamChip({ active }: { active: boolean }) {
+  if (!active) return null
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded-full border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-xs font-medium whitespace-nowrap text-indigo-700 dark:text-indigo-300"
+      title="Connected client enabled multi-stream (screen share)"
+      data-multi-stream="enabled"
+    >
+      <RiComputerLine className="size-3.5" aria-hidden />
+      Multi-stream
+    </span>
+  )
+}
+
+function CodecBadge({
+  videoCodec,
+  audioCodec,
+}: {
+  videoCodec?: string
+  audioCodec?: string
+}) {
+  const label = formatCallCodecs(videoCodec, audioCodec)
+  if (!label) return null
+  return (
+    <span
+      className="inline-flex items-center rounded-full border border-border/80 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-muted-foreground"
+      data-call-codecs={label}
+      title={`Negotiated codecs: ${label}`}
+    >
+      {label}
+    </span>
+  )
+}
+
+function ScreenShareBadge({
+  mode,
+  confirmed,
+}: {
+  mode: ScreenShareMode | null
+  confirmed?: boolean
+}) {
+  if (!mode) return null
+  const label =
+    mode === 'both'
+      ? 'Dual screen'
+      : mode === 'receiving'
+        ? 'Viewing screen'
+        : confirmed
+          ? 'Sharing screen'
+          : 'Sharing screen…'
+  const toneClass =
+    mode === 'both'
+      ? 'border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300'
+      : mode === 'receiving'
+        ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+        : 'border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300'
+  const dotClass =
+    mode === 'both'
+      ? 'bg-fuchsia-500'
+      : mode === 'receiving'
+        ? 'bg-sky-500'
+        : 'bg-indigo-500'
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-semibold whitespace-nowrap',
+        toneClass,
+      )}
+      data-screen-share={mode}
+      title={
+        mode === 'both'
+          ? 'Both sides are sharing screens simultaneously'
+          : mode === 'receiving'
+            ? 'Receiving remote screen share'
+            : confirmed
+              ? 'Sharing screen (confirmed by remote side)'
+              : 'Sharing screen (awaiting remote confirmation)'
+      }
+    >
+      <span className="relative flex size-2 shrink-0" aria-hidden>
+        <span
+          className={cn(
+            'absolute inline-flex size-full animate-ping rounded-full opacity-60 motion-reduce:animate-none',
+            dotClass,
+          )}
+        />
+        <span
+          className={cn('relative inline-flex size-2 rounded-full', dotClass)}
+        />
+      </span>
+      <RiCastFill className="size-3.5" aria-hidden />
+      {label}
+    </span>
+  )
+}
+
+type ClientPlatform = 'ios' | 'android' | 'unknown'
+
+function normalizeClientPlatform(platform?: string): ClientPlatform {
+  const value = platform?.trim().toLowerCase()
+  if (value === 'ios') return 'ios'
+  if (value === 'android') return 'android'
+  return 'unknown'
+}
+
+const CLIENT_PLATFORM_META: Record<
+  ClientPlatform,
+  { label: string; icon: IconType; iconClassName?: string }
+> = {
+  ios: {
+    label: 'iOS',
+    icon: RiAppleFill,
+    iconClassName: 'text-foreground',
+  },
+  android: {
+    label: 'Android',
+    icon: RiAndroidFill,
+    iconClassName: 'text-emerald-600 dark:text-emerald-400',
+  },
+  unknown: {
+    label: 'app',
+    icon: RiSmartphoneLine,
+  },
+}
+
 function ConnectedChip({ row }: { row: TrunkLiveRow }) {
-  const { clients } = row
-  if (clients.length === 0) return null
-  const agents = clients.filter(
+  const { clients, trunk } = row
+  if (clients.length === 0) {
+    const rawPlatform = trunk.lastOnlinePlatform?.trim() ?? ''
+    const lastOnlineAt = trunk.lastOnlineAt?.trim() ?? ''
+    if (!rawPlatform && !lastOnlineAt) return null
+
+    const platform = normalizeClientPlatform(rawPlatform)
+    const meta = CLIENT_PLATFORM_META[platform]
+    const Icon = meta.icon
+    const platformName =
+      platform === 'unknown' ? rawPlatform || 'Unknown' : meta.label
+    const tooltip = [
+      `Last used: ${platformName}`,
+      lastOnlineAt ? formatThaiDateTime(lastOnlineAt) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-dashed px-2 py-0.5 text-xs whitespace-nowrap text-muted-foreground/80"
+        title={tooltip}
+        data-client-presence="last-used"
+        data-client-platform={platform}
+      >
+        <span>Last used</span>
+        <Icon
+          className={cn('size-3.5 shrink-0', meta.iconClassName)}
+          aria-hidden
+        />
+        {platform !== 'unknown' ? <span>{meta.label}</span> : null}
+      </span>
+    )
+  }
+
+  const agentClients = clients.filter(
     (client) => resolveWSClientPresenceLabel(client) === 'agent',
-  ).length
-  const apps = clients.length - agents
-  const label = [
-    agents > 0 ? `${agents} agent${agents === 1 ? '' : 's'}` : '',
-    apps > 0 ? `${apps} app${apps === 1 ? '' : 's'}` : '',
-  ]
-    .filter(Boolean)
-    .join(' + ')
+  )
+  const appClients = clients.filter(
+    (client) => resolveWSClientPresenceLabel(client) !== 'agent',
+  )
+
+  const resolveAppPlatform = (client: WSClient): ClientPlatform => {
+    const direct = normalizeClientPlatform(client.devicePlatform)
+    if (direct !== 'unknown') return direct
+    if (appClients.length === 1) {
+      return normalizeClientPlatform(trunk.lastOnlinePlatform)
+    }
+    return 'unknown'
+  }
+
+  const appCounts: Record<ClientPlatform, number> = {
+    ios: 0,
+    android: 0,
+    unknown: 0,
+  }
+  for (const client of appClients) {
+    appCounts[resolveAppPlatform(client)] += 1
+  }
+
+  const segments: Array<{
+    key: string
+    icon: IconType
+    iconClassName?: string
+    text: string
+    platform?: ClientPlatform
+  }> = []
+
+  if (agentClients.length > 0) {
+    segments.push({
+      key: 'agent',
+      icon: RiCustomerService2Line,
+      text: `${agentClients.length} agent${agentClients.length === 1 ? '' : 's'}`,
+    })
+  }
+  if (appCounts.ios > 0) {
+    segments.push({
+      key: 'ios',
+      icon: CLIENT_PLATFORM_META.ios.icon,
+      iconClassName: CLIENT_PLATFORM_META.ios.iconClassName,
+      text: `${appCounts.ios} iOS`,
+      platform: 'ios',
+    })
+  }
+  if (appCounts.android > 0) {
+    segments.push({
+      key: 'android',
+      icon: CLIENT_PLATFORM_META.android.icon,
+      iconClassName: CLIENT_PLATFORM_META.android.iconClassName,
+      text: `${appCounts.android} Android`,
+      platform: 'android',
+    })
+  }
+  if (appCounts.unknown > 0) {
+    segments.push({
+      key: 'unknown',
+      icon: CLIENT_PLATFORM_META.unknown.icon,
+      text: `${appCounts.unknown} app${appCounts.unknown === 1 ? '' : 's'}`,
+      platform: 'unknown',
+    })
+  }
+
+  const tooltip = clients
+    .map((client) => {
+      const presence = resolveWSClientPresenceLabel(client)
+      const platform = presence === 'agent' ? null : resolveAppPlatform(client)
+      const platformText =
+        platform && platform !== 'unknown'
+          ? ` (${CLIENT_PLATFORM_META[platform].label})`
+          : ''
+      return `${presence}${platformText}${client.sipUsername ? ` · ${client.sipUsername}` : ''}`
+    })
+    .join('\n')
+
   return (
     <span
       className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs whitespace-nowrap text-muted-foreground"
-      title={clients
-        .map(
-          (client) =>
-            `${resolveWSClientPresenceLabel(client)}${client.sipUsername ? ` · ${client.sipUsername}` : ''}`,
-        )
-        .join('\n')}
+      title={tooltip}
+      data-client-presence="online"
     >
-      <RiSmartphoneLine className="size-3.5" aria-hidden />
-      {label} online
+      {segments.map((segment, index) => {
+        const Icon = segment.icon
+        return (
+          <span
+            key={segment.key}
+            className="inline-flex items-center gap-1"
+            data-client-platform={segment.platform}
+          >
+            {index > 0 ? <span aria-hidden>+</span> : null}
+            <Icon
+              className={cn('size-3.5 shrink-0', segment.iconClassName)}
+              aria-hidden
+            />
+            <span>{segment.text}</span>
+          </span>
+        )
+      })}
+      <span>online</span>
     </span>
   )
 }
@@ -398,14 +664,27 @@ function ConnectedChip({ row }: { row: TrunkLiveRow }) {
 
 function OperatorNode({ operator }: { operator: CallOperator | null }) {
   const meta = OPERATOR_META[operator?.kind ?? 'line']
-  const Icon = meta.icon
+  const platformMeta =
+    operator?.platform && operator.kind !== 'agent'
+      ? CLIENT_PLATFORM_META[operator.platform]
+      : null
+  const Icon = platformMeta?.icon ?? meta.icon
+  const caption =
+    operator?.kind === 'app' && platformMeta ? platformMeta.label : meta.label
   return (
     <div className="flex min-w-0 items-center gap-2.5">
-      <span className="hidden size-9 shrink-0 items-center justify-center rounded-full border bg-muted/50 text-muted-foreground sm:flex">
-        <Icon className="size-4.5" aria-hidden />
+      <span
+        className="hidden size-9 shrink-0 items-center justify-center rounded-full border bg-muted/50 text-muted-foreground sm:flex"
+        data-operator-platform={operator?.platform}
+        title={platformMeta ? platformMeta.label : meta.label}
+      >
+        <Icon
+          className={cn('size-4.5', platformMeta?.iconClassName)}
+          aria-hidden
+        />
       </span>
       <div className="min-w-0">
-        <p className="text-xs text-muted-foreground">{meta.label}</p>
+        <p className="text-xs text-muted-foreground">{caption}</p>
         <p
           className="truncate text-base leading-tight font-bold sm:text-lg"
           title={operator?.label}
@@ -503,15 +782,22 @@ function LinkCell({
   tone,
   flowing,
   reverse,
+  className,
   children,
 }: {
   tone: Tone
   flowing: 'dashed' | 'solid' | 'static'
   reverse?: boolean
+  className?: string
   children: ReactNode
 }) {
   return (
-    <div className="relative order-last col-span-3 flex min-h-9 items-center md:order-none md:col-span-1">
+    <div
+      className={cn(
+        'relative order-last col-span-3 flex min-h-9 items-center md:order-none md:col-span-1',
+        className,
+      )}
+    >
       <LinkLine tone={tone} flowing={flowing} reverse={reverse} />
       <span
         className={cn(
@@ -526,6 +812,16 @@ function LinkCell({
   )
 }
 
+const LAYOUT_TRANSITION = {
+  duration: 0.24,
+  ease: [0.22, 1, 0.36, 1] as const,
+}
+
+const EXIT_TRANSITION = {
+  duration: 0.16,
+  ease: 'easeIn' as const,
+}
+
 /** operator · link · remote on desktop; operator ↔ remote, then link, on mobile. */
 const CALL_GRID =
   'grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 md:grid-cols-[minmax(0,14rem)_minmax(9rem,1fr)_minmax(0,15rem)]'
@@ -534,10 +830,16 @@ function CallFlow({
   call,
   now,
   fetchedAt,
+  liveOpen,
+  onToggleLive,
+  ref,
 }: {
   call: LiveCall
   now: number
   fetchedAt: number
+  liveOpen: boolean
+  onToggleLive: (sessionId: string) => void
+  ref?: Ref<HTMLDivElement>
 }) {
   const tone: Tone = call.phase
   const ringing = call.phase === 'dialing' || call.phase === 'incoming'
@@ -547,40 +849,84 @@ function CallFlow({
   const MobileGlyph = ringing ? Arrow : RiArrowLeftRightLine
 
   return (
-    <div className={CALL_GRID} aria-label={describeCall(call)}>
-      <OperatorNode operator={call.operator} />
-      <LinkCell
-        tone={tone}
-        flowing={ringing || call.phase === 'reconnecting' ? 'dashed' : 'solid'}
-        reverse={inbound}
-      >
-        {inbound ? <Arrow className="size-4" aria-hidden /> : null}
-        {callPhaseLabel(call)}
-        <span className="font-mono tabular-nums">{elapsed}</span>
-        {!inbound ? <Arrow className="size-4" aria-hidden /> : null}
-      </LinkCell>
-      <MobileGlyph
-        className={cn('size-5 md:hidden', TONE[tone].text)}
-        aria-hidden
-      />
-      <RemoteNode
-        label={call.remote.label}
-        caption={[inbound ? 'Caller' : 'Destination', call.remote.detail]
-          .filter(Boolean)
-          .join(' · ')}
-        ringing={ringing}
-      />
-    </div>
+    <motion.div
+      ref={ref}
+      layout="position"
+      initial={{ opacity: 0, y: 4 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 4, transition: EXIT_TRANSITION }}
+      transition={LAYOUT_TRANSITION}
+      className="flex flex-col"
+    >
+      <div className={CALL_GRID} aria-label={describeCall(call)}>
+        <OperatorNode operator={call.operator} />
+        <div className="order-last col-span-3 flex flex-col gap-1 md:order-none md:col-span-1">
+          <LinkCell
+            tone={tone}
+            flowing={
+              ringing || call.phase === 'reconnecting' ? 'dashed' : 'solid'
+            }
+            reverse={inbound}
+            className="order-none col-span-1 w-full"
+          >
+            {inbound ? <Arrow className="size-4" aria-hidden /> : null}
+            {callPhaseLabel(call)}
+            <span className="font-mono tabular-nums">{elapsed}</span>
+            {!inbound ? <Arrow className="size-4" aria-hidden /> : null}
+          </LinkCell>
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <CodecBadge
+              videoCodec={call.videoCodec}
+              audioCodec={call.audioCodec}
+            />
+            <ScreenShareBadge
+              mode={call.screenShare}
+              confirmed={call.screenShareConfirmed}
+            />
+            <LiveToggleButton
+              active={liveOpen}
+              onClick={() => onToggleLive(call.sessionId)}
+            />
+          </div>
+        </div>
+        <MobileGlyph
+          className={cn('size-5 md:hidden', TONE[tone].text)}
+          aria-hidden
+        />
+        <RemoteNode
+          label={call.remote.label}
+          caption={[inbound ? 'Caller' : 'Destination', call.remote.detail]
+            .filter(Boolean)
+            .join(' · ')}
+          ringing={ringing}
+        />
+      </div>
+      <CallLiveMetricsPanel sessionId={call.sessionId} enabled={liveOpen} />
+    </motion.div>
   )
 }
 
-function FallbackCallFlow({ row }: { row: TrunkLiveRow }) {
+function FallbackCallFlow({
+  row,
+  ref,
+}: {
+  row: TrunkLiveRow
+  ref?: Ref<HTMLDivElement>
+}) {
   const inUseBy = (row.trunk.inUseBy ?? row.trunk.in_use_by ?? '').trim()
   const operator: CallOperator = inUseBy
     ? { kind: 'user', label: inUseBy }
     : { kind: 'line', label: row.trunk.username }
   return (
-    <div className={CALL_GRID}>
+    <motion.div
+      ref={ref}
+      layout="position"
+      initial={{ opacity: 0, y: 4 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 4, transition: EXIT_TRANSITION }}
+      transition={LAYOUT_TRANSITION}
+      className={CALL_GRID}
+    >
       <OperatorNode operator={operator} />
       <LinkCell tone="talking" flowing="static">
         On call
@@ -597,7 +943,7 @@ function FallbackCallFlow({ row }: { row: TrunkLiveRow }) {
         }
         caption="On another gateway instance"
       />
-    </div>
+    </motion.div>
   )
 }
 
@@ -608,21 +954,28 @@ function ActiveLane({
   row,
   now,
   fetchedAt,
+  liveSessionIds,
+  onToggleLive,
   actions,
+  ref,
 }: {
   row: TrunkLiveRow
   now: number
   fetchedAt: number
+  liveSessionIds: ReadonlySet<string>
+  onToggleLive: (sessionId: string) => void
   actions?: ReactNode
+  ref?: Ref<HTMLLIElement>
 }) {
   const meta = STATUS_META[row.status]
   return (
     <motion.li
-      layout
+      ref={ref}
+      layout="position"
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.2 }}
+      exit={{ opacity: 0, y: 6, transition: EXIT_TRANSITION }}
+      transition={LAYOUT_TRANSITION}
       className={cn(LANE_GRID, TONE[meta.tone].accent)}
     >
       <div className="flex min-w-0 items-start justify-between gap-2 md:flex-col md:items-stretch">
@@ -640,27 +993,40 @@ function ActiveLane({
             className="truncate pl-4.5 font-mono text-xs text-muted-foreground"
             title={`${row.trunk.username}@${row.trunk.domain}:${row.trunk.port}`}
           >
-            {row.trunk.username}@{row.trunk.domain}
+            {row.trunk.username}@{row.trunk.domain} {row.trunk.rtpProfile}
           </p>
+          {row.clients.some(
+            (c) =>
+              c.clientPlatform &&
+              !['ios', 'android'].includes(c.clientPlatform),
+          ) && <TrunkClients clients={row.clients} />}
+          <Readiness trunk={row.trunk} clients={row.clients} />
         </div>
-        <div className="flex shrink-0 items-center gap-1 md:justify-between md:pl-4.5">
-          <StatusBadge status={row.status} />
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 md:justify-between md:pl-4.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StatusBadge status={row.status} />
+            <MultiStreamChip active={row.multiVideoReady} />
+          </div>
           {actions}
         </div>
       </div>
-      <div className="flex min-w-0 flex-col gap-3 md:border-l md:pl-5">
-        {row.calls.length > 0 ? (
-          row.calls.map((call) => (
-            <CallFlow
-              key={call.sessionId}
-              call={call}
-              now={now}
-              fetchedAt={fetchedAt}
-            />
-          ))
-        ) : (
-          <FallbackCallFlow row={row} />
-        )}
+      <div className="relative flex min-w-0 flex-col gap-3 md:border-l md:pl-5">
+        <AnimatePresence initial={false} mode="popLayout">
+          {row.calls.length > 0 ? (
+            row.calls.map((call) => (
+              <CallFlow
+                key={call.sessionId}
+                call={call}
+                now={now}
+                fetchedAt={fetchedAt}
+                liveOpen={liveSessionIds.has(call.sessionId)}
+                onToggleLive={onToggleLive}
+              />
+            ))
+          ) : (
+            <FallbackCallFlow key="fallback" row={row} />
+          )}
+        </AnimatePresence>
       </div>
     </motion.li>
   )
@@ -670,24 +1036,47 @@ function DirectCallLane({
   call,
   now,
   fetchedAt,
+  liveOpen,
+  onToggleLive,
+  ref,
 }: {
   call: LiveCall
   now: number
   fetchedAt: number
+  liveOpen: boolean
+  onToggleLive: (sessionId: string) => void
+  ref?: Ref<HTMLLIElement>
 }) {
   return (
-    <li className={cn(LANE_GRID, TONE[call.phase].accent)}>
+    <motion.li
+      ref={ref}
+      layout="position"
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 6, transition: EXIT_TRANSITION }}
+      transition={LAYOUT_TRANSITION}
+      className={cn(LANE_GRID, TONE[call.phase].accent)}
+    >
       <div className="flex min-w-0 items-center gap-2">
         <StatusDot tone={call.phase} live />
         <div className="min-w-0">
           <p className="truncate text-sm font-semibold">Direct call</p>
-          <p className="truncate text-xs text-muted-foreground">No trunk</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <p className="truncate text-xs text-muted-foreground">No trunk</p>
+            <MultiStreamChip active={call.multiVideo} />
+          </div>
         </div>
       </div>
       <div className="min-w-0 md:border-l md:pl-5">
-        <CallFlow call={call} now={now} fetchedAt={fetchedAt} />
+        <CallFlow
+          call={call}
+          now={now}
+          fetchedAt={fetchedAt}
+          liveOpen={liveOpen}
+          onToggleLive={onToggleLive}
+        />
       </div>
-    </li>
+    </motion.li>
   )
 }
 
@@ -717,20 +1106,23 @@ function ErrorLine({ message }: { message: string }) {
 function CompactTrunkCard({
   row,
   actions,
+  ref,
 }: {
   row: TrunkLiveRow
   actions?: ReactNode
+  ref?: Ref<HTMLLIElement>
 }) {
   const { trunk, status } = row
   const meta = STATUS_META[status]
   const tone = TONE[meta.tone]
   return (
     <motion.li
-      layout
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.2 }}
+      ref={ref}
+      layout="position"
+      initial={{ opacity: 0, y: -6, scale: 0.97 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: -6, scale: 0.97, transition: EXIT_TRANSITION }}
+      transition={LAYOUT_TRANSITION}
       className={cn(
         'flex min-w-0 flex-col gap-1.5 rounded-xl border border-l-4 bg-card px-3 py-2.5',
         tone.accent,
@@ -754,19 +1146,25 @@ function CompactTrunkCard({
         className="truncate pl-4.5 font-mono text-xs text-muted-foreground"
         title={`${trunk.username}@${trunk.domain}:${trunk.port}`}
       >
-        {trunk.username}@{trunk.domain}
+        {trunk.username}@{trunk.domain} {trunk.rtpProfile}
       </p>
       <div className="flex flex-wrap items-center gap-1.5 pl-4.5">
         <span className={cn('text-xs font-semibold', tone.text)}>
           {meta.label}
         </span>
         <ConnectedChip row={row} />
+        {row.clients.some(
+          (c) =>
+            c.clientPlatform && !['ios', 'android'].includes(c.clientPlatform),
+        ) && <TrunkClients clients={row.clients} />}
+        <MultiStreamChip active={row.multiVideoReady} />
         {trunk.isDefault ? (
           <span className="rounded-full border px-1.5 text-[11px] text-muted-foreground">
             Default
           </span>
         ) : null}
       </div>
+      <Readiness trunk={trunk} clients={row.clients} />
       {status === 'error' && trunk.lastError ? (
         <ErrorLine message={trunk.lastError} />
       ) : null}
@@ -842,94 +1240,218 @@ export function TrunkLiveBoard({
       activeRows.some((row) => row.calls.length > 0),
   )
 
+  const [liveSessionIds, setLiveSessionIds] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const visibleSessionIds = useMemo(() => {
+    const ids: Array<string> = []
+    for (const row of activeRows) {
+      for (const call of row.calls) {
+        ids.push(call.sessionId)
+      }
+    }
+    for (const call of visibleOtherCalls) {
+      ids.push(call.sessionId)
+    }
+    return ids
+  }, [activeRows, visibleOtherCalls])
+
+  const allLiveOpen =
+    visibleSessionIds.length > 0 &&
+    visibleSessionIds.every((id) => liveSessionIds.has(id))
+
+  const toggleLiveSession = (sessionId: string) => {
+    setLiveSessionIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(sessionId)) {
+        next.delete(sessionId)
+      } else {
+        next.add(sessionId)
+      }
+      return next
+    })
+  }
+
+  const toggleLiveAll = () => {
+    setLiveSessionIds((prev) => {
+      if (allLiveOpen) {
+        const next = new Set(prev)
+        for (const id of visibleSessionIds) next.delete(id)
+        return next
+      }
+      return new Set([...prev, ...visibleSessionIds])
+    })
+  }
+
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <SummaryTiles
-        summary={summary}
-        filter={filter}
-        onFilterChange={onFilterChange}
-      />
-      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <Legend />
-        {liveWarning ? (
-          <span className="flex items-center gap-1 text-xs text-amber-700 dark:text-amber-300">
-            <RiErrorWarningFill className="size-3.5" aria-hidden />
-            {liveWarning}
-          </span>
-        ) : null}
-      </div>
+    <MotionConfig reducedMotion="user">
+      <LayoutGroup>
+        <div className="flex min-w-0 flex-col gap-4">
+          <SummaryTiles
+            summary={summary}
+            filter={filter}
+            onFilterChange={onFilterChange}
+          />
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <Legend />
+            {liveWarning ? (
+              <span className="flex items-center gap-1 text-xs text-amber-700 dark:text-amber-300">
+                <RiErrorWarningFill className="size-3.5" aria-hidden />
+                {liveWarning}
+              </span>
+            ) : null}
+          </div>
 
-      {showLiveSection ? (
-        <section className="flex flex-col gap-2" aria-label="Live calls">
-          <h2 className="text-sm font-semibold text-muted-foreground">
-            Live calls <span className="tabular-nums">({liveCount})</span>
-          </h2>
-          {liveCount === 0 ? (
-            <p className="rounded-xl border border-dashed px-4 py-4 text-sm text-muted-foreground">
-              No calls right now.
-            </p>
-          ) : (
-            <ul className="flex flex-col gap-2.5">
-              <AnimatePresence initial={false}>
-                {activeRows.map((row) => (
-                  <ActiveLane
-                    key={row.trunk.id}
-                    row={row}
-                    now={now}
-                    fetchedAt={sessionsFetchedAt}
-                    actions={renderActions?.(row)}
-                  />
-                ))}
-              </AnimatePresence>
-              {visibleOtherCalls.map((call) => (
-                <DirectCallLane
-                  key={call.sessionId}
-                  call={call}
-                  now={now}
-                  fetchedAt={sessionsFetchedAt}
-                />
-              ))}
-            </ul>
-          )}
-        </section>
-      ) : null}
+          <div className="relative flex min-w-0 flex-col gap-4">
+            <AnimatePresence initial={false} mode="popLayout">
+              {showLiveSection ? (
+                <motion.section
+                  key="live-section"
+                  layout="position"
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6, transition: EXIT_TRANSITION }}
+                  transition={LAYOUT_TRANSITION}
+                  className="flex flex-col gap-2"
+                  aria-label="Live calls"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-muted-foreground">
+                      Live calls{' '}
+                      <span className="tabular-nums">({liveCount})</span>
+                    </h2>
+                    {visibleSessionIds.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={toggleLiveAll}
+                        aria-pressed={allLiveOpen}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors',
+                          allLiveOpen
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {allLiveOpen ? 'Stop live all' : 'Live all'}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="relative">
+                    <AnimatePresence initial={false} mode="popLayout">
+                      {liveCount === 0 ? (
+                        <motion.p
+                          key="live-empty"
+                          layout="position"
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{
+                            opacity: 0,
+                            y: -4,
+                            transition: EXIT_TRANSITION,
+                          }}
+                          transition={LAYOUT_TRANSITION}
+                          className="rounded-xl border border-dashed px-4 py-4 text-sm text-muted-foreground"
+                        >
+                          No calls right now.
+                        </motion.p>
+                      ) : (
+                        <motion.ul
+                          key="live-list"
+                          layout="position"
+                          initial={{ opacity: 0, y: 6 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{
+                            opacity: 0,
+                            y: 6,
+                            transition: EXIT_TRANSITION,
+                          }}
+                          transition={LAYOUT_TRANSITION}
+                          className="relative flex flex-col gap-2.5"
+                        >
+                          <AnimatePresence initial={false} mode="popLayout">
+                            {activeRows.map((row) => (
+                              <ActiveLane
+                                key={`trunk-${row.trunk.id}`}
+                                row={row}
+                                now={now}
+                                fetchedAt={sessionsFetchedAt}
+                                liveSessionIds={liveSessionIds}
+                                onToggleLive={toggleLiveSession}
+                                actions={renderActions?.(row)}
+                              />
+                            ))}
+                            {visibleOtherCalls.map((call) => (
+                              <DirectCallLane
+                                key={`direct-${call.sessionId}`}
+                                call={call}
+                                now={now}
+                                fetchedAt={sessionsFetchedAt}
+                                liveOpen={liveSessionIds.has(call.sessionId)}
+                                onToggleLive={toggleLiveSession}
+                              />
+                            ))}
+                          </AnimatePresence>
+                        </motion.ul>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                </motion.section>
+              ) : null}
 
-      {idleRows.length > 0 ? (
-        <section
-          className="flex flex-col gap-2"
-          aria-label="Trunks not in a call"
-        >
-          <h2 className="text-sm font-semibold text-muted-foreground">
-            Not in a call{' '}
-            <span className="tabular-nums">({idleRows.length})</span>
-          </h2>
-          <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-            <AnimatePresence initial={false}>
-              {idleRows.map((row) => (
-                <CompactTrunkCard
-                  key={row.trunk.id}
-                  row={row}
-                  actions={renderActions?.(row)}
-                />
-              ))}
+              {idleRows.length > 0 ? (
+                <motion.section
+                  key="idle-section"
+                  layout="position"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 6, transition: EXIT_TRANSITION }}
+                  transition={LAYOUT_TRANSITION}
+                  className="flex flex-col gap-2"
+                  aria-label="Trunks not in a call"
+                >
+                  <h2 className="text-sm font-semibold text-muted-foreground">
+                    Not in a call{' '}
+                    <span className="tabular-nums">({idleRows.length})</span>
+                  </h2>
+                  <ul className="relative grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
+                    <AnimatePresence initial={false} mode="popLayout">
+                      {idleRows.map((row) => (
+                        <CompactTrunkCard
+                          key={row.trunk.id}
+                          row={row}
+                          actions={renderActions?.(row)}
+                        />
+                      ))}
+                    </AnimatePresence>
+                  </ul>
+                </motion.section>
+              ) : null}
+
+              {rows.length === 0 && !showLiveSection ? (
+                <motion.div
+                  key="filtered-empty"
+                  layout="position"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 6, transition: EXIT_TRANSITION }}
+                  transition={LAYOUT_TRANSITION}
+                  className="flex flex-col items-center gap-2 rounded-xl border border-dashed py-12 text-muted-foreground"
+                >
+                  <RiServerLine className="size-10 opacity-30" aria-hidden />
+                  <p className="text-sm">No trunks match this filter</p>
+                  <button
+                    type="button"
+                    className="text-sm font-medium text-primary underline-offset-4 hover:underline"
+                    onClick={() => onFilterChange('all')}
+                  >
+                    Show all trunks
+                  </button>
+                </motion.div>
+              ) : null}
             </AnimatePresence>
-          </ul>
-        </section>
-      ) : null}
-
-      {rows.length === 0 && !showLiveSection ? (
-        <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed py-12 text-muted-foreground">
-          <RiServerLine className="size-10 opacity-30" aria-hidden />
-          <p className="text-sm">No trunks match this filter</p>
-          <button
-            type="button"
-            className="text-sm font-medium text-primary underline-offset-4 hover:underline"
-            onClick={() => onFilterChange('all')}
-          >
-            Show all trunks
-          </button>
+          </div>
         </div>
-      ) : null}
-    </div>
+      </LayoutGroup>
+    </MotionConfig>
   )
 }

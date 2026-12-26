@@ -1,0 +1,23 @@
+UTC,PBX,from,dial,to,K2_mode,profile,audio,video,reported_route,reason,screen_sharer,min_voice_samples,min_camera_changes,screen_changes,camera_while_sharing,camera_restored,screen_max_gap_ms,result
+2026-12-22T08:19:11+00:00,PJSIP 22.10.1,sip:lab90001,9999,sip:9999,auto,AVP,RTP/AVP,RTP/AVP,relay,profile_mismatch,,23,54,,,,,PASS
+2026-12-22T08:19:17+00:00,PJSIP 22.10.1,sip:lab90001,14131,sip:00025,auto,AVP,RTP/AVP,RTP/AVP,relay,profile_mismatch,sip:lab90001,90,123,66,75,32,170,PASS
+2026-12-22T08:19:42+00:00,PJSIP 22.10.1,sip:00025,lab90001,sip:lab90001,auto,AVP,RTP/AVP,RTP/AVP,relay,profile_mismatch,sip:00025,89,121,69,75,29,167,PASS
+2026-12-22T08:20:02+00:00,PJSIP 22.10.1,sip:lab90001,9999,sip:9999,auto,AVPF,RTP/AVPF,RTP/AVPF,direct,loopback_rewritten,,23,55,,,,,PASS
+2026-12-22T08:20:09+00:00,PJSIP 22.10.1,sip:lab90001,14131,sip:00025,auto,AVPF,RTP/AVPF,RTP/AVPF,direct,loopback_rewritten,sip:lab90001,89,118,66,74,31,138,PASS
+2026-12-22T08:20:34+00:00,PJSIP 22.10.1,sip:00025,lab90001,sip:lab90001,auto,AVPF,RTP/AVPF,RTP/AVPF,direct,loopback_rewritten,sip:00025,90,123,71,77,29,139,PASS
+2026-12-22T08:20:52+00:00,PJSIP 22.10.1,sip:lab90001,9999,sip:9999,standard,AVPF,RTP/AVPF,RTP/AVPF,not reported,,,23,58,,,,,PASS
+2026-12-22T08:20:59+00:00,PJSIP 22.10.1,sip:lab90001,14131,sip:00025,standard,AVPF,RTP/AVPF,RTP/AVPF,not reported,,,26,37,,,,,PASS
+2026-12-22T08:21:17+00:00,PJSIP 22.10.1,sip:00025,lab90001,sip:lab90001,standard,AVPF,RTP/AVPF,RTP/AVPF,not reported,,,27,39,,,,,PASS
+2026-12-22T08:21:30+00:00,PJSIP 22.10.1,sip:lab90001,14131,sip:00025,auto,AVPF,RTP/AVPF,RTP/AVPF,direct,loopback_rewritten,sip:00025,90,123,67,95,37,131,PASS
+2026-12-22T08:21:55+00:00,PJSIP 22.10.1,sip:00025,lab90001,sip:lab90001,auto,AVPF,RTP/AVPF,RTP/AVPF,direct,loopback_rewritten,sip:lab90001,91,124,70,76,31,132,PASS
+2026-12-22T08:22:13+00:00,PJSIP 22.10.1,sip:lab90001,14131,sip:00025,auto,AVP,RTP/AVP,RTP/AVP,relay,profile_mismatch,sip:00025,89,120,67,75,30,136,PASS
+2026-12-22T08:22:39+00:00,PJSIP 22.10.1,sip:00025,lab90001,sip:lab90001,auto,AVP,RTP/AVP,RTP/AVP,relay,profile_mismatch,sip:lab90001,90,119,69,76,31,142,PASS
+2026-12-22T08:23:21+00:00,chan_sip 15.5.0,sip:lab90001,9999,sip:9999,auto,AVP,RTP/AVP,RTP/AVP,direct,loopback_rewritten,,23,56,,,,,PASS
+2026-12-22T08:23:28+00:00,chan_sip 15.5.0,sip:lab90001,14131,sip:00025,auto,AVP,RTP/AVP,RTP/AVP,direct,loopback_rewritten,,29,38,,,,,PASS
+2026-12-22T08:23:38+00:00,chan_sip 15.5.0,sip:00025,lab90001,sip:lab90001,auto,AVP,RTP/AVP,RTP/AVP,direct,loopback_rewritten,,26,37,,,,,PASS
+2026-12-22T08:23:50+00:00,chan_sip 15.5.0,sip:lab90001,9999,sip:9999,auto,AVPF,RTP/AVPF,RTP/AVPF,relay,profile_mismatch,,23,54,,,,,PASS
+2026-12-22T08:23:58+00:00,chan_sip 15.5.0,sip:lab90001,14131,sip:00025,auto,AVPF,RTP/AVPF,RTP/AVPF,relay,profile_mismatch,,26,37,,,,,PASS
+2026-12-22T08:24:09+00:00,chan_sip 15.5.0,sip:00025,lab90001,sip:lab90001,auto,AVPF,RTP/AVPF,RTP/AVPF,relay,profile_mismatch,,26,36,,,,,PASS
+2026-12-22T08:24:20+00:00,chan_sip 15.5.0,sip:lab90001,9999,sip:9999,relay,AVP,RTP/AVP,RTP/AVP,relay,policy,,23,55,,,,,PASS
+2026-12-22T08:24:27+00:00,chan_sip 15.5.0,sip:lab90001,14131,sip:00025,relay,AVP,RTP/AVP,RTP/AVP,relay,policy,,27,39,,,,,PASS
+2026-12-22T08:24:38+00:00,chan_sip 15.5.0,sip:00025,lab90001,sip:lab90001,relay,AVP,RTP/AVP,RTP/AVP,relay,policy,,27,40,,,,,PASS

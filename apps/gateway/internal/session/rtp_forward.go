@@ -59,10 +59,31 @@ func webRTCVideoPacketDebugLine(enabled bool, sessionID string, packetCount int,
 // forwardRTPToAsterisk forwards RTP packets from WebRTC track to Asterisk
 // This is extracted to be reusable for both initial connection and renegotiation
 func (s *Session) forwardRTPToAsterisk(track *webrtc.TrackRemote, kind string) {
-	s.forwardRTPToAsteriskFrom(trackRTPReader{track: track}, kind)
+	s.forwardRTPToAsteriskWithReceiver(track, nil, kind)
+}
+
+func (s *Session) forwardRTPToAsteriskWithReceiver(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, kind string) {
+	var redDecoder audioREDDecoder
+	trackMime := ""
+	if track != nil {
+		trackMime = track.Codec().MimeType
+	}
+	if kind == "audio" {
+		redPT, opusPT := extractAudioREDConfig(track, receiver)
+		redDecoder = newAudioREDDecoder(redPT, opusPT)
+	}
+	s.forwardRTPToAsteriskFromWithOptions(trackRTPReader{track: track}, kind, redDecoder, trackMime)
 }
 
 func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
+	s.forwardRTPToAsteriskFromWithOptions(track, kind, audioREDDecoder{}, "")
+}
+
+func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind string, redDecoder audioREDDecoder) {
+	s.forwardRTPToAsteriskFromWithOptions(track, kind, redDecoder, "")
+}
+
+func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind string, redDecoder audioREDDecoder, trackMime string) {
 	if kind == "video" {
 		defer s.flushUplinkPicture()
 	}
@@ -71,6 +92,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 	heldUntilIDR := 0
 	mode0Reassembler := h264Mode0Reassembler{}
 	uplinkAU := uplinkH264AU{}
+	var recent k2VideoHistory
 	mode0Reassembled := 0
 	mode0Dropped := 0
 	browserRTP := 0
@@ -92,6 +114,13 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 		}
 
 		packetCount++
+		var readAt time.Time
+		if kind == "video" {
+			readAt = time.Now()
+			if packetCount == 1 {
+				s.insights.firstTx.CompareAndSwap(0, readAt.UnixMilli())
+			}
+		}
 		if kind == "video" {
 			now := time.Now()
 			browserRTP++
@@ -111,8 +140,30 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 		if err := packet.Unmarshal(buffer[:n]); err != nil {
 			continue
 		}
+		arrival := readAt
+		if arrival.IsZero() {
+			arrival = time.Now()
+		}
+		s.noteBrowserIngress(kind == "video", buffer[:n], arrival)
+		if kind == "video" && recent.duplicate(s, packet, "camera") {
+			continue
+		}
+		s.noteUplinkRTP(kind, n, packet.Header.Marker, packet.Header.SequenceNumber, packet.Header.Timestamp)
 
-		if kind == "video" && s.GetSIPVideoPacketizationMode() == 0 {
+		videoCodec := VideoCodecH264
+		if kind == "video" {
+			if c := NormalizeVideoCodecName(trackMime); c != "" {
+				videoCodec = c
+			} else {
+				videoCodec = s.GetSIPVideoCodec()
+			}
+		}
+		isH264Video := kind == "video" && videoCodec == VideoCodecH264
+
+		if isH264Video && packetCount == 1 {
+			s.waitForFirstVideoDestination(100 * time.Millisecond)
+		}
+		if isH264Video && s.GetSIPVideoPacketizationMode() == 0 && !s.WebRTCMode0FallbackToMode1() {
 			decision := mode0Reassembler.push(packet)
 			packet = decision.packet
 			switch decision.result {
@@ -138,7 +189,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 			mode0Reassembler.reset()
 		}
 
-		// Check for SPS/PPS (must cache) or Keyframe (IDR) to inject SPS/PPS
+		// Check for SPS/PPS (H.264) or Keyframe (H.264 / VP8 / VP9)
 		isKeyframe := false
 		isSPS := false
 		isPPS := false
@@ -146,7 +197,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 		var nalType uint8
 		var fuStartBit uint8
 		var fuInnerNalType uint8
-		if kind == "video" && len(packet.Payload) > 0 {
+		if isH264Video && len(packet.Payload) > 0 {
 			nalType = packet.Payload[0] & 0x1F
 			// NAL types: 5 = IDR (keyframe), 7 = SPS, 8 = PPS, 24 = STAP-A, 28 = FU-A
 			if nalType == 7 {
@@ -183,7 +234,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 				// STAP-A (Single-Time Aggregation Packet Type A) - multiple NALs in one RTP packet
 				// Common in some WebRTC implementations (especially mobile browsers)
 				isSTAPA = true
-				if packetCount <= 20 {
+				if packetCount <= 3 || (s.debugVideoPackets && packetCount <= 20) {
 					fmt.Printf("[%s] 📦 STAP-A detected in packet #%d (%d bytes) - will de-aggregate\n", s.ID, packetCount, len(packet.Payload))
 				}
 			} else if nalType == 28 && len(packet.Payload) > 1 {
@@ -195,6 +246,8 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 					isKeyframe = true
 				}
 			}
+		} else if kind == "video" && !isH264Video && len(packet.Payload) > 0 {
+			isKeyframe = IsVideoKeyframe(videoCodec, packet.Payload)
 		}
 
 		// Forward to Asterisk
@@ -223,56 +276,154 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 			}
 
 			// Debug logging for first few packets
-			if packetCount <= 5 {
+			if packetCount <= 3 {
 				fmt.Printf("[%s] 🎵 Audio packet #%d: PT=%d, payload=%d bytes\n",
 					s.ID, packetCount, packet.Header.PayloadType, len(packet.Payload))
 			}
 
-			// S2S Translation: if translator is active, process audio through the pipeline
-			if s.TranslatorEnabled && s.Translator != nil {
-				s.mu.Unlock() // Release lock before potentially blocking translator call
-				translated, err := s.Translator.Process(packet)
-				s.mu.Lock()
+			// Unwrap RFC 2198 audio/red (if negotiated) into 1..N chronological
+			// Opus packets (recovered lost frames + primary frame).
+			audioPackets := redDecoder.Expand(s.ID, packet)
+			if len(audioPackets) == 0 {
+				s.mu.Unlock()
+				continue
+			}
 
-				if err != nil {
-					fmt.Printf("[%s] ⚠️ Translation error for packet #%d: %v (suppressing original audio)\n",
-						s.ID, packetCount, err)
-					dropPacket = true
-				} else if translated != nil {
-					// Use translated packet instead of original
-					packet = translated
-					if packetCount <= 5 {
-						fmt.Printf("[%s] 🎤 Translated audio packet #%d: %d bytes → %d bytes\n",
-							s.ID, packetCount, len(packet.Payload), len(translated.Payload))
+			var prepared []*rtp.Packet
+			for _, audioPkt := range audioPackets {
+				pkt := audioPkt
+				suppress := false
+				// S2S Translation: if translator is active, process audio through the pipeline
+				if s.TranslatorEnabled && s.Translator != nil {
+					s.mu.Unlock() // Release lock before potentially blocking translator call
+					translated, err := s.Translator.Process(pkt)
+					s.mu.Lock()
+
+					if err != nil {
+						fmt.Printf("[%s] ⚠️ Translation error for packet #%d: %v (suppressing original audio)\n",
+							s.ID, packetCount, err)
+						suppress = true
+					} else if translated != nil {
+						pkt = translated
+						if packetCount <= 5 {
+							fmt.Printf("[%s] 🎤 Translated audio packet #%d: %d bytes → %d bytes\n",
+								s.ID, packetCount, len(audioPkt.Payload), len(translated.Payload))
+						}
+					} else {
+						if packetCount <= 5 || packetCount%1000 == 0 {
+							fmt.Printf("[%s] 🎤 Translation pending for packet #%d (suppressing original audio)\n",
+								s.ID, packetCount)
+						}
+						suppress = true
 					}
-				} else {
-					if packetCount <= 5 || packetCount%1000 == 0 {
-						fmt.Printf("[%s] 🎤 Translation pending for packet #%d (suppressing original audio)\n",
-							s.ID, packetCount)
-					}
-					dropPacket = true
 				}
+				if suppress {
+					continue
+				}
+
+				// Rewrite Header (passthrough mode - no transcoding)
+				s.AudioSeq++
+				pkt.Header.SSRC = s.AudioSSRC
+				pkt.Header.SequenceNumber = s.AudioSeq
+
+				// CRITICAL: Rewrite PayloadType to match SIP side negotiation
+				// WebRTC sends Opus as PT=111 (or unwrapped from RED), SIP may expect PT=107
+				if s.SIPOpusPT > 0 && s.SIPOpusPT != 111 && pkt.Header.PayloadType == 111 {
+					pkt.Header.PayloadType = s.SIPOpusPT
+					if packetCount <= 3 {
+						fmt.Printf("[%s] 🔄 Rewrite audio PT: 111 → %d (packet #%d)\n", s.ID, s.SIPOpusPT, packetCount)
+					}
+				}
+
+				pkt.Header.Extension = false
+				pkt.Header.Extensions = nil
+				pkt.Header.CSRC = nil
+				pkt.Header.Padding = false
+				prepared = append(prepared, pkt)
+			}
+
+			if len(prepared) == 0 {
+				dropPacket = true
+			} else {
+				for _, recovered := range prepared[:len(prepared)-1] {
+					if raw, marshalErr := recovered.Marshal(); marshalErr == nil {
+						pendingWrites = append(pendingWrites, raw)
+					}
+				}
+				packet = prepared[len(prepared)-1]
 			}
 
 			if dropPacket {
 				s.mu.Unlock()
 				continue
 			}
+		} else if !isH264Video {
+			// VP8 / VP9 passthrough uplink: keyframes are self-contained (no
+			// SPS/PPS, STAP-A, or mode-0 reassembly). Keep media-ready deferral,
+			// startup keyframe gate, timestamp rebasing, and SSRC/PT rewrite.
+			destAddr = s.AsteriskVideoAddr
+			conn = s.VideoRTPConn
+			videoPT := s.sipVideoPayloadTypeLocked()
 
-			// Rewrite Header (passthrough mode - no transcoding)
-			s.AudioSeq++
-			packet.Header.SSRC = s.AudioSSRC
-			packet.Header.SequenceNumber = s.AudioSeq
-
-			// CRITICAL: Rewrite PayloadType to match SIP side negotiation
-			// WebRTC sends Opus as PT=111, but SIP side may expect PT=107 (or other)
-			if s.SIPOpusPT > 0 && s.SIPOpusPT != 111 && packet.Header.PayloadType == 111 {
-				packet.Header.PayloadType = s.SIPOpusPT
-				if packetCount <= 5 {
-					fmt.Printf("[%s] 🔄 Rewrite audio PT: 111 → %d (packet #%d)\n", s.ID, s.SIPOpusPT, packetCount)
+			if !s.mediaForwardReady {
+				s.mu.Unlock()
+				if packetCount == 1 || packetCount == 10 || packetCount%200 == 0 {
+					fmt.Printf("[%s] deferring WebRTC→SIP %s video until media forward ready (packet #%d)\n", s.ID, videoCodec, packetCount)
 				}
+				continue
 			}
 
+			if s.VideoSSRC == 0 {
+				s.VideoSSRC = generateSSRC()
+				s.VideoSeq = uint16(generateSSRC())
+				go func() {
+					fmt.Printf("[%s] 🚀 Starting %s video forwarding to Asterisk (SSRC=%d) - requesting keyframes from browser\n", s.ID, videoCodec, s.VideoSSRC)
+					for i := 0; i < 4; i++ {
+						if s.GetState() == StateEnded {
+							return
+						}
+						if s.ShouldStopStartupBrowserPLI() {
+							fmt.Printf("[%s] Stopping first-packet PLI burst - uplink keyframe ready\n", s.ID)
+							return
+						}
+						if skip, _ := s.SkipUplinkKeyframeRequest("startup", time.Now()); skip {
+							return
+						}
+						s.SendPLItoWebRTC()
+						select {
+						case <-time.After(400 * time.Millisecond):
+						case <-s.ctx.Done():
+							return
+						}
+					}
+				}()
+			}
+
+			uplinkOpen := s.uplinkVideoOpenLocked()
+			if holdUplinkVideoUntilIDR(uplinkOpen, isKeyframe) {
+				s.mu.Unlock()
+				heldUntilIDR++
+				s.insights.held.Add(1)
+				if heldUntilIDR == 1 {
+					s.insights.gateStart.CompareAndSwap(0, time.Now().UnixMilli())
+				}
+				if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
+					fmt.Printf("[%s] holding WebRTC→SIP %s video until uplink keyframe (held=%d)\n", s.ID, videoCodec, heldUntilIDR)
+				}
+				continue
+			}
+
+			canWrite := destAddr != nil && conn != nil
+			if isKeyframe && canWrite {
+				s.noteUplinkIDRAcceptedLocked()
+			}
+			outTS := s.uplinkVideoOutboundTSLocked(packet.Header.Timestamp, packet.Header.SSRC, time.Now())
+
+			s.VideoSeq++
+			packet.Header.SSRC = s.VideoSSRC
+			packet.Header.SequenceNumber = s.VideoSeq
+			packet.Header.Timestamp = outTS
+			packet.Header.PayloadType = videoPT
 			packet.Header.Extension = false
 			packet.Header.Extensions = nil
 			packet.Header.CSRC = nil
@@ -427,27 +578,30 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 						go s.SendBrowserPLIImmediate("picture_size_change")
 					}
 					heldUntilIDR++
+					s.insights.held.Add(1)
+					if heldUntilIDR == 1 {
+						s.insights.gateStart.CompareAndSwap(0, time.Now().UnixMilli())
+					}
 					if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
 						fmt.Printf("[%s] holding WebRTC→SIP video until uplink IDR (held=%d kind=stap-a)\n", s.ID, heldUntilIDR)
 					}
 					continue
 				}
-				if containsIDR {
+				stapaCanWrite := destAddr != nil && conn != nil
+				if containsIDR && stapaCanWrite {
 					s.noteUplinkIDRAcceptedLocked()
 				}
 				// One outbound timestamp for the injected SPS/PPS and every
 				// de-aggregated NAL of this STAP-A (SIP_VIDEO_TS_REBASE).
 				stapaTS := s.uplinkVideoOutboundTSLocked(packet.Header.Timestamp, packet.Header.SSRC, time.Now())
 
-				if containsIDR {
+				if containsIDR && stapaCanWrite {
 					payload = s.prefixSTAPAIDRLocked(payload, packet.Timestamp)
-					if !containsSPS || !containsPPS {
-						s.LastSPSPPSInjectionTime = time.Now()
-					}
+					uplinkAU.idrStarted = true
 					if s.SwitchSPSPPSInjectRemaining > 0 {
 						s.SwitchSPSPPSInjectRemaining--
 					}
-				} else {
+				} else if !containsIDR && stapaCanWrite {
 					s.noteUplinkInBandParameterSetLocked(packet.Timestamp, containsSPS, containsPPS)
 				}
 
@@ -489,8 +643,9 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 
 						if out, err := nalPacket.Marshal(); err == nil {
 							if destAddr != nil && conn != nil {
+								s.insights.repacked.Add(1)
 								pendingWrites = append(pendingWrites, out)
-								if packetCount <= 50 {
+								if packetCount <= 3 || (s.debugVideoPackets && packetCount <= 50) {
 									fmt.Printf("[%s] 📤 De-aggregated STAP-A NAL #%d type=%d (Seq=%d, Size=%d, Marker=%v)\n",
 										s.ID, nalCount, nalType, nalPacket.Header.SequenceNumber, len(out), nalPacket.Header.Marker)
 								}
@@ -507,7 +662,7 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 				// the next timestamp, so one IDR stays one access unit.
 				if stapaForwarded {
 					for _, w := range pendingWrites {
-						s.sendUplinkVideo(conn, destAddr, w, false, stapaTS, packetCount)
+						s.sendUplinkVideoAt(conn, destAddr, w, false, stapaTS, packetCount, readAt)
 					}
 				} else if containsIDR {
 					fmt.Printf("[%s] 🔑 KEYFRAME (STAP-A IDR) held in video packet #%d - Asterisk endpoint not set yet\n", s.ID, packetCount)
@@ -521,16 +676,32 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 					go s.SendBrowserPLIImmediate("picture_size_change")
 				}
 				heldUntilIDR++
+				s.insights.held.Add(1)
+				if heldUntilIDR == 1 {
+					s.insights.gateStart.CompareAndSwap(0, time.Now().UnixMilli())
+				}
 				if heldUntilIDR <= 5 || heldUntilIDR%100 == 0 {
 					fmt.Printf("[%s] holding WebRTC→SIP video until uplink IDR (held=%d nal=%d)\n", s.ID, heldUntilIDR, nalType)
 				}
 				continue
 			}
-			if isKeyframe {
+			canWrite := destAddr != nil && conn != nil
+			if isFUAIDRContinuation(packet.Payload) && !uplinkAU.idrStarted {
+				requestPLI := uplinkAU.dropOrphanIDRFragmentLocked(s, canWrite, time.Now())
+				s.mu.Unlock()
+				if requestPLI {
+					go s.SendBrowserPLIImmediate("idr_without_start")
+				}
+				continue
+			}
+			if isKeyframe && canWrite {
 				// Accept before the picture hold releases this packet. The next
 				// FU-A fragment or P-slice is already in the read loop, and
-				// RecordUplinkKeyframe does not run until the write.
+				// RecordUplinkKeyframe does not run until the write. An IDR
+				// start that cannot be written (no SIP video address yet)
+				// must not open the gate or use up this AU's SPS/PPS prefix.
 				s.noteUplinkIDRAcceptedLocked()
+				uplinkAU.idrStarted = true
 			}
 			// Outbound timestamp for this packet and the SPS/PPS injected in
 			// front of it (SIP_VIDEO_TS_REBASE). Held packets never reach this,
@@ -541,12 +712,14 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 			// every slice in its own NAL type 5 packet, so a packet-count window
 			// repeats SPS/PPS in front of each slice and resets the far decoder.
 			redundancyCount := 0
-			if len(s.CachedSPS) > 0 && len(s.CachedPPS) > 0 && isKeyframe {
+			if len(s.CachedSPS) > 0 && len(s.CachedPPS) > 0 && isKeyframe && canWrite {
 				redundancyCount = s.uplinkKeyframeParameterSetCopiesLocked(packet.Header.Timestamp)
 			}
 
-			if redundancyCount > 0 && destAddr != nil && conn != nil {
-				pendingWrites = append(pendingWrites, s.uplinkIDRParameterSetPacketsLocked(videoPT, packet.Timestamp, outTS)...)
+			if redundancyCount > 0 {
+				injected := s.uplinkIDRParameterSetPacketsLocked(videoPT, packet.Timestamp, outTS)
+				s.insights.injected.Add(int64(len(injected)))
+				pendingWrites = append(pendingWrites, injected...)
 			}
 
 			// Rewrite Header of the Keyframe (or regular packet)
@@ -569,11 +742,15 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 		// timestamp) gets the marker. Audio stays on this loop.
 		if videoForward {
 			for _, w := range pendingWrites {
-				s.sendUplinkVideo(conn, destAddr, w, false, packet.Header.Timestamp, packetCount)
+				s.sendUplinkVideoAt(conn, destAddr, w, false, packet.Header.Timestamp, packetCount, readAt)
 			}
-		} else {
+		} else if destAddr != nil && conn != nil {
 			for _, w := range pendingWrites {
-				conn.WriteToUDP(w, destAddr)
+				if _, err := conn.WriteToUDP(w, destAddr); err == nil {
+					s.noteSIPWrite(false, w, destAddr)
+				} else {
+					s.liveMedia.sipWriteErrors.Add(1)
+				}
 			}
 		}
 
@@ -585,16 +762,21 @@ func (s *Session) forwardRTPToAsteriskFrom(track rtpByteReader, kind string) {
 				continue
 			}
 
-			// Log first few forwarded packets
-			if packetCount <= 5 || packetCount%500 == 0 || isKeyframe {
+			// Log first few forwarded packets (plus keyframes and periodic heartbeat)
+			if packetCount <= 3 || (s.debugVideoPackets && packetCount <= 5) || packetCount%500 == 0 || isKeyframe {
 				fmt.Printf("[%s] 📤 Re-packetized %s #%d (Seq=%d, SSRC=%d, Size=%d) → %s\n",
 					s.ID, kind, packetCount, packet.Header.SequenceNumber, packet.Header.SSRC, len(outBuf), destAddr)
 			}
 
 			if videoForward {
-				s.sendUplinkVideo(conn, destAddr, outBuf, isKeyframe, packet.Header.Timestamp, packetCount)
-			} else if _, err = conn.WriteToUDP(outBuf, destAddr); err != nil && packetCount <= 5 {
-				fmt.Printf("[%s] Error forwarding %s to Asterisk: %v\n", s.ID, kind, err)
+				s.sendUplinkVideoAt(conn, destAddr, outBuf, isKeyframe, packet.Header.Timestamp, packetCount, readAt)
+			} else if _, err = conn.WriteToUDP(outBuf, destAddr); err == nil {
+				s.noteSIPWrite(false, outBuf, destAddr)
+			} else {
+				s.liveMedia.sipWriteErrors.Add(1)
+				if packetCount <= 5 {
+					fmt.Printf("[%s] Error forwarding %s to Asterisk: %v\n", s.ID, kind, err)
+				}
 			}
 		} else if packetCount == 1 {
 			fmt.Printf("[%s] ⚠️ Cannot forward %s: Asterisk endpoint not set yet\n", s.ID, kind)

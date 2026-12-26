@@ -18,9 +18,8 @@ import (
 // SendMessage sends a SIP MESSAGE to a destination
 func (s *Server) SendMessage(destination, from, body, contentType string) error {
 	started := time.Now()
-	ctx, span := telemetry.StartSIPSpan(context.Background(), "MESSAGE")
 	err := s.sendMessage(destination, from, body, contentType)
-	telemetry.EndSIP(ctx, span, "MESSAGE", started, 0, err)
+	telemetry.LogSIPTransaction(context.Background(), started, 0, err)
 	return err
 }
 
@@ -163,6 +162,8 @@ func (s *Server) sendMessageWithParams(sessionID, destination, from, body, conte
 		return err
 	}
 
+	advertiseIP := s.advertiseIPForPeer(nextHopHost)
+
 	// Create MESSAGE request
 	req := sip.NewRequest(sip.MESSAGE, recipient)
 	req.SetBody([]byte(body))
@@ -172,7 +173,7 @@ func (s *Server) sendMessageWithParams(sessionID, destination, from, body, conte
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transport,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -198,7 +199,7 @@ func (s *Server) sendMessageWithParams(sessionID, destination, from, body, conte
 	})
 
 	// Add Call-ID
-	callID := fmt.Sprintf("%s@%s:%d", sip.GenerateTagN(16), s.publicAddress, s.sipPort)
+	callID := fmt.Sprintf("%s@%s:%d", sip.GenerateTagN(16), advertiseIP, s.sipPort)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// Add CSeq
@@ -216,7 +217,7 @@ func (s *Server) sendMessageWithParams(sessionID, destination, from, body, conte
 	// Add Contact header (like received MESSAGE: Contact: <sip:00025@203.150.245.41:5060>)
 	contactUri := sip.Uri{
 		User: from,
-		Host: s.publicAddress,
+		Host: advertiseIP,
 		Port: s.sipPort,
 	}
 	req.AppendHeader(&sip.ContactHeader{
@@ -417,7 +418,7 @@ func (s *Server) handleMessageAuthWithParams(ctx context.Context, originalReq *s
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       strings.ToUpper(originalReq.Transport()),
-		Host:            s.publicAddress,
+		Host:            s.advertiseIPForPeer(originalReq.Destination()),
 		Port:            s.sipPort,
 	}
 	authViaParams := sip.NewParams()
@@ -460,9 +461,8 @@ func (s *Server) handleMessageAuthWithParams(ctx context.Context, originalReq *s
 // This sends directly to the remote Contact address from the session
 func (s *Server) SendMessageToSession(sess *session.Session, body, contentType string) error {
 	started := time.Now()
-	ctx, span := telemetry.StartSIPSpan(context.Background(), "MESSAGE")
 	err := s.sendMessageToSession(sess, body, contentType)
-	telemetry.EndSIP(ctx, span, "MESSAGE", started, 0, err)
+	telemetry.LogSIPTransaction(context.Background(), started, 0, err)
 	return err
 }
 

@@ -37,6 +37,22 @@ export function optEnum<T extends string>(
 
 /** Call Sessions (history) filters kept in the URL so links can be shared. */
 export interface SessionsSearch {
+  sipServer?: string
+  minSeconds?: string
+  maxSeconds?: string
+  iceRoute?: string
+  outcome?: string
+  platform?: string
+  trunk?: string
+  issue?: string
+  instance?: string
+  clientVersion?: string
+  gatewayVersion?: string
+  codec?: string
+  sipCode?: string
+  after?: string
+  before?: string
+  mediaRoute?: string
   q?: string
   direction?: 'inbound' | 'outbound'
   state?: string
@@ -51,10 +67,43 @@ export function validateSessionsSearch(
   search: Record<string, unknown>,
 ): SessionsSearch {
   return {
+    sipServer: optString(search.sipServer),
+    minSeconds: optString(search.minSeconds),
+    maxSeconds: optString(search.maxSeconds),
+    iceRoute: optString(search.iceRoute),
+    outcome: optString(search.outcome),
+    platform: optString(search.platform),
+    trunk: optString(search.trunk),
+    issue: optString(search.issue),
+    instance: optString(search.instance),
+    clientVersion: optString(search.clientVersion),
+    gatewayVersion: optString(search.gatewayVersion),
+    codec: optString(search.codec),
+    sipCode: optString(search.sipCode),
+    after: optString(search.after),
+    before: optString(search.before),
     q: optString(search.q),
     direction: optEnum(search.direction, ['inbound', 'outbound'] as const),
     state: optString(search.state),
     endReason: optString(search.endReason),
+    mediaRoute: optEnum(search.mediaRoute, [
+      'direct',
+      'relay',
+      'pbx',
+      'failed',
+      'nomedia',
+      'detecting',
+      'matched',
+      'peer',
+      'pbxsdp',
+      'sdp',
+      'pbxpeer',
+      'proxy',
+      'mixed',
+      'partial',
+      'conflict',
+      'unknown',
+    ] as const),
     from: optDate(search.from),
     to: optDate(search.to),
   }

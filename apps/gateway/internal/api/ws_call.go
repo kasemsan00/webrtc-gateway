@@ -21,6 +21,10 @@ type trunkOutboundValidation struct {
 	reason   string
 }
 
+type outboundTrunkValidatorClaimer interface {
+	ValidateAndClaimTrunkForOutboundCall(ctx context.Context, trunkID int64, instanceID string, claimUsername *string) (trunk *sip.Trunk, notFound bool, notReadyReason string, err error)
+}
+
 // handleWSoffer handles WebSocket offer messages
 func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 	// Create or get session
@@ -39,6 +43,10 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 			s.sendIncomingAnsweredElsewhere(client, sess.ID)
 			return
 		}
+		if err := sess.EnsurePeerConnection(); err != nil {
+			s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to initialize peer connection: %v", err))
+			return
+		}
 	} else {
 		sess, err = s.sessionMgr.CreateSession(s.turnConfig)
 		if err != nil {
@@ -47,20 +55,19 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		}
 	}
 
+	sess.VideoStage("offer")
 	ctx := context.Background()
-	payloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
 		Timestamp:   time.Now(),
 		Kind:        "webrtc_sdp_offer",
 		ContentType: "application/sdp",
 		BodyText:    msg.SDP,
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "ws",
 		Name:      "ws_offer_received",
-		PayloadID: payloadID,
 	})
 
 	// Associate client with session
@@ -89,6 +96,9 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to set offer: %v", err))
 		return
 	}
+	if flushed := sess.FlushPendingRemoteICE(); flushed > 0 {
+		log.Printf("[%s] 🧊 Flushed %d queued remote ICE candidates after offer SetRemoteDescription", sess.ID, flushed)
+	}
 
 	s.logEvent(&logstore.Event{
 		Timestamp: time.Now(),
@@ -98,11 +108,18 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 	})
 
 	videoPacketizationMode := sess.GetSIPVideoPacketizationMode()
-	if err := session.PreferWebRTCH264PacketizationMode(sess.PeerConnection, msg.SDP, videoPacketizationMode); err != nil {
-		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to select H264 packetization mode: %v", err))
+	effectiveVideoMode, err := session.PreferWebRTCH264PacketizationModeForSession(sess, sess.PeerConnection, msg.SDP, videoPacketizationMode)
+	if err != nil {
+		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to select WebRTC video codec: %v", err))
 		return
 	}
-	fmt.Printf("[%s] 🎬 WebRTC H264 answer restricted to packetization-mode=%d (SIP leg)\n", sess.ID, videoPacketizationMode)
+	if sess.IsNonH264Video() {
+		fmt.Printf("[%s] 🎬 WebRTC video answer selected codec=%s\n", sess.ID, sess.GetSIPVideoCodec())
+	} else if effectiveVideoMode != videoPacketizationMode {
+		fmt.Printf("[%s] 🎬 WebRTC H264 answer fell back from mode=%d to packetization-mode=%d (forwarding FU-A directly)\n", sess.ID, videoPacketizationMode, effectiveVideoMode)
+	} else {
+		fmt.Printf("[%s] 🎬 WebRTC H264 answer restricted to packetization-mode=%d (SIP leg)\n", sess.ID, effectiveVideoMode)
+	}
 
 	// Create answer
 	answer, err := sess.PeerConnection.CreateAnswer(nil)
@@ -111,37 +128,57 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	s.mu.RLock()
+	mobileRecovery := client.screenRecoveryLocked()
+	s.mu.RUnlock()
+	sess.MobileScreenRecovery.Store(mobileRecovery)
+	fast := s.fastOffer(client, msg)
+	var candidates <-chan webrtc.ICECandidateInit
+	if fast {
+		candidates = sess.PrepareFastDial(msg.Destination)
+	}
+
 	// Set local description
 	if err := sess.PeerConnection.SetLocalDescription(answer); err != nil {
 		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to set local description: %v", err))
 		return
 	}
 
-	// Wait for ICE gathering to complete
-	gatherComplete := webrtc.GatheringCompletePromise(sess.PeerConnection)
-	<-gatherComplete
-
+	// Wait for ICE gathering with deployment-aware early return and bounded timeout.
+	if !fast {
+		gatherTimeout := s.effectiveOfferICEGatherTimeout()
+		if !session.WaitForOfferICEGatheringComplete(ctx, sess.PeerConnection, s.effectiveOfferICEHasNAT1To1(), s.effectiveOfferICEHasTURN(), gatherTimeout) {
+			log.Printf("[%s] ⏱️ [WS Offer] ICE gathering wait reached %s; sending answer with candidates gathered so far", sess.ID, gatherTimeout)
+		}
+	}
+	// Use the pre-gather SDP when trickling, to avoid duplicating candidates.
+	answerSDP := answer.SDP
+	if !fast {
+		answerSDP = sess.PeerConnection.LocalDescription().SDP
+	}
 	// Send answer with video configuration
 	response := WSMessage{
-		Type:      "answer",
-		SessionID: sess.ID,
-		SDP:       sess.PeerConnection.LocalDescription().SDP,
+		Type:       "answer",
+		SessionID:  sess.ID,
+		SDP:        answerSDP,
+		FastDialV1: fast,
 	}
 	s.sendWSMessage(client, response)
+	if fast {
+		go s.sendInitialICE(client, sess, candidates)
+	}
 
-	answerPayloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
 		Timestamp:   time.Now(),
 		Kind:        "webrtc_sdp_answer",
 		ContentType: "application/sdp",
 		BodyText:    response.SDP,
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "ws",
 		Name:      "ws_answer_sent",
-		PayloadID: answerPayloadID,
 	})
 
 	// An incoming session may be negotiated in place by a multi-call client. Keep
@@ -184,7 +221,7 @@ func (s *Server) handleWSIce(client *WSClient, msg WSMessage) {
 	if s.incomingClaimedByOther(sess, client) {
 		return
 	}
-	if sess.PeerConnection == nil {
+	if !sess.HasPeerConnection() {
 		s.sendWSError(client, sessionID, "PeerConnection not available")
 		return
 	}
@@ -229,6 +266,37 @@ func (s *Server) handleWSIce(client *WSClient, msg WSMessage) {
 			"queued":         queued,
 		},
 	})
+}
+
+func (s *Server) validateAndClaimTrunkForOutboundCall(ctx context.Context, trunkID int64, claimUsername *string) (trunkOutboundValidation, bool) {
+	if s.trunkManager == nil {
+		return trunkOutboundValidation{reason: "Trunk manager not available"}, false
+	}
+	if vc, ok := s.trunkManager.(outboundTrunkValidatorClaimer); ok {
+		trunk, notFound, notReadyReason, err := vc.ValidateAndClaimTrunkForOutboundCall(ctx, trunkID, s.gatewayConfig.InstanceID, claimUsername)
+		if err != nil {
+			if notFound {
+				reason := notReadyReason
+				if reason == "" {
+					reason = fmt.Sprintf("Trunk %d not found", trunkID)
+				}
+				return trunkOutboundValidation{notFound: true, reason: reason}, false
+			}
+			return trunkOutboundValidation{reason: err.Error()}, false
+		}
+		if notFound {
+			reason := notReadyReason
+			if reason == "" {
+				reason = fmt.Sprintf("Trunk %d not found", trunkID)
+			}
+			return trunkOutboundValidation{notFound: true, reason: reason}, false
+		}
+		if notReadyReason != "" {
+			return trunkOutboundValidation{reason: notReadyReason}, false
+		}
+		return trunkOutboundValidation{trunk: trunk}, claimUsername != nil
+	}
+	return s.validateTrunkReadyForOutboundCall(ctx, trunkID), false
 }
 
 func (s *Server) validateTrunkReadyForOutboundCall(ctx context.Context, trunkID int64) trunkOutboundValidation {
@@ -276,6 +344,10 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	if !sess.ConfirmDial(msg.Destination) {
+		s.sendWSError(client, msg.SessionID, "Unexpected or duplicate dial confirmation")
+		return
+	}
 	ctx := context.Background()
 
 	// Determine SIP auth mode: public vs trunk
@@ -336,7 +408,13 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 			return
 		}
 
-		validation := s.validateTrunkReadyForOutboundCall(ctx, trunkID)
+		var claimUsername *string
+		if client.authClaims != nil {
+			username := client.authClaims.PreferredUsername
+			claimUsername = &username
+		}
+
+		validation, claimed := s.validateAndClaimTrunkForOutboundCall(ctx, trunkID, claimUsername)
 		if validation.notFound {
 			s.sendWSError(client, msg.SessionID, validation.reason)
 			return
@@ -369,10 +447,9 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 			return
 		}
 
-		// Record who is using this trunk.
-		if client.authClaims != nil && s.trunkManager != nil {
-			username := client.authClaims.PreferredUsername
-			if err := s.trunkManager.SetTrunkInUseBy(ctx, trunkID, &username); err != nil {
+		// Fallback when trunkManager does not support atomic validate+claim.
+		if claimUsername != nil && !claimed && s.trunkManager != nil {
+			if err := s.trunkManager.SetTrunkInUseBy(ctx, trunkID, claimUsername); err != nil {
 				log.Printf("⚠️ [WS Call] Failed to set in_use_by for trunk %d: %v", trunkID, err)
 			}
 		}
@@ -383,7 +460,8 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 		)
 
 	} else if msg.SIPDomain != "" && msg.SIPUsername != "" && msg.SIPPassword != "" {
-		// Public mode: register and bind credentials to session
+		// Public mode: bind credentials synchronously and perform blocking SIP
+		// REGISTER/DNS SRV asynchronously in runWSCall so the WS read pump stays responsive.
 		authMode = "public"
 
 		// Use port as-is from client (0 means "not specified" for hostname domains)
@@ -413,23 +491,10 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 			}
 		}
 
-		// Acquire and register account
-		if s.publicRegistry != nil {
-			var err error
-			accountKey, err = s.publicRegistry.AcquireAndRegister(ctx, msg.SIPDomain, msg.SIPUsername, msg.SIPPassword, port)
-			if err != nil {
-				s.sendWSError(client, msg.SessionID, fmt.Sprintf("Failed to register SIP account: %v", err))
-				return
-			}
+		// Set public auth context in session immediately (accountKey populated in runWSCall once registered)
+		sess.SetSIPAuthContext("public", "", 0, msg.SIPDomain, msg.SIPUsername, msg.SIPPassword, port)
 
-			// Increment ref count for active call
-			s.publicRegistry.IncrementRefCount(accountKey)
-		}
-
-		// Set public auth context in session
-		sess.SetSIPAuthContext("public", accountKey, 0, msg.SIPDomain, msg.SIPUsername, msg.SIPPassword, port)
-
-		log.Printf("📞 [WS Call] Session %s using public mode (account=%s, port=%d)", sess.ID, accountKey, port)
+		log.Printf("📞 [WS Call] Session %s using public mode (domain=%s, user=%s, port=%d)", sess.ID, msg.SIPDomain, msg.SIPUsername, port)
 
 	} else {
 		// Legacy mode: use global/dynamic SIP credentials (backward compatibility)
@@ -456,13 +521,8 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 	})
 	s.logSessionSnapshot(ctx, sess, "")
 
-	// Upsert session directory entry
-	if s.logStore != nil && s.gatewayConfig.InstanceID != "" && s.gatewayConfig.PublicWSURL != "" {
-		ttl := 7200 // 2 hours default
-		if err := s.logStore.UpsertSessionDirectory(ctx, sess.ID, s.gatewayConfig.InstanceID, s.gatewayConfig.PublicWSURL, ttl); err != nil {
-			log.Printf("⚠️ Failed to upsert session directory for %s: %v", sess.ID, err)
-		}
-	}
+	// Upsert session directory entry (non-blocking when AsyncLogStore is available)
+	s.upsertSessionDirectory(ctx, sess.ID)
 
 	// Bind and acknowledge before starting the asynchronous SIP path. A cold
 	// ICE failure can cancel MakeCall immediately; starting it first could drop
@@ -480,15 +540,99 @@ func (s *Server) handleWSCall(client *WSClient, msg WSMessage) {
 		s.NotifySessionStateWithReason(sess.ID, ackState, "ws-call-ack")
 	}
 
-	// Make SIP call asynchronously so the read loop can process hangup while
-	// the outbound INVITE is still pending and translate it to SIP CANCEL.
-	if s.sipMaker != nil {
+	// Make SIP call asynchronously so the read loop can process hangup/ice while
+	// public SIP REGISTER or the outbound INVITE is still pending.
+	if s.sipMaker != nil || (authMode == "public" && s.publicRegistry != nil) {
 		go s.runWSCall(client, msg, sess, authMode, accountKey)
 	}
 }
 
 func (s *Server) runWSCall(client *WSClient, msg WSMessage, sess *session.Session, authMode, accountKey string) {
+	if authMode == "public" && s.publicRegistry != nil && accountKey == "" {
+		if sess.IsPendingCancelRequested() || sess.GetState() == session.StateEnded || sess.GetTerminalAction() != "" {
+			log.Printf("[%s] Skipping public SIP REGISTER after local CANCEL/end", sess.ID)
+			return
+		}
+		if s.sessionMgr != nil {
+			if _, ok := s.sessionMgr.GetSession(sess.ID); !ok {
+				log.Printf("[%s] Skipping public SIP REGISTER after session cleanup", sess.ID)
+				return
+			}
+		}
+
+		regCtx, cancelReg := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-sess.Done():
+				cancelReg()
+			case <-regCtx.Done():
+			}
+		}()
+		registeredKey, err := s.publicRegistry.AcquireAndRegister(regCtx, msg.SIPDomain, msg.SIPUsername, msg.SIPPassword, msg.SIPPort)
+		cancelReg()
+		if err != nil {
+			if sess.IsPendingCancelRequested() || sess.GetState() == session.StateEnded || sess.GetTerminalAction() != "" {
+				log.Printf("[%s] Suppressing public SIP REGISTER error after local CANCEL/end: %v", sess.ID, err)
+				return
+			}
+			if s.sessionMgr != nil {
+				if _, ok := s.sessionMgr.GetSession(sess.ID); !ok {
+					log.Printf("[%s] Suppressing public SIP REGISTER error after session cleanup: %v", sess.ID, err)
+					return
+				}
+			}
+			s.logEvent(&logstore.Event{
+				Timestamp: time.Now(),
+				SessionID: sess.ID,
+				Category:  "ws",
+				Name:      "ws_public_register_failed",
+				Data:      map[string]interface{}{"error": err.Error()},
+			})
+			s.sendWSError(client, msg.SessionID, fmt.Sprintf("Failed to register SIP account: %v", err))
+			return
+		}
+
+		if s.sipMaker == nil {
+			return
+		}
+		if sess.IsPendingCancelRequested() || sess.GetState() == session.StateEnded || sess.GetTerminalAction() != "" {
+			log.Printf("[%s] Skipping MakeCall after public SIP REGISTER due to local CANCEL/end", sess.ID)
+			return
+		}
+		if s.sessionMgr != nil {
+			if _, ok := s.sessionMgr.GetSession(sess.ID); !ok {
+				log.Printf("[%s] Skipping MakeCall after public SIP REGISTER due to session cleanup", sess.ID)
+				return
+			}
+		}
+
+		// Increment refcount before publishing ownership on the session so a
+		// concurrent hangup/cleanup cannot run DecrementRefCount before
+		// IncrementRefCount (PublicAccountRegistry clamps DecrementRefCount at 0).
+		// If the session became inactive concurrently, release immediately.
+		s.publicRegistry.IncrementRefCount(registeredKey)
+		if !sess.BindPublicAccountKeyIfActive(registeredKey) {
+			s.publicRegistry.DecrementRefCount(registeredKey)
+			log.Printf("[%s] Skipping MakeCall after public SIP REGISTER due to concurrent cancel/end", sess.ID)
+			return
+		}
+		if s.sessionMgr != nil {
+			if _, ok := s.sessionMgr.GetSession(sess.ID); !ok {
+				s.releasePublicAccountRef(sess)
+				log.Printf("[%s] Skipping MakeCall after public SIP REGISTER due to concurrent session cleanup", sess.ID)
+				return
+			}
+		}
+		log.Printf("📞 [WS Call] Session %s registered public account=%s port=%d", sess.ID, registeredKey, msg.SIPPort)
+	}
+
+	if s.sipMaker == nil {
+		return
+	}
+
 	if err := s.sipMaker.MakeCall(msg.Destination, msg.From, sess); err != nil {
+		s.releasePublicAccountRef(sess)
+
 		if sess.IsPendingCancelRequested() {
 			log.Printf("[%s] Suppressing MakeCall error after local CANCEL: %v", sess.ID, err)
 			return
@@ -498,10 +642,6 @@ func (s *Server) runWSCall(client *WSClient, msg WSMessage, sess *session.Sessio
 				log.Printf("[%s] Suppressing MakeCall error after session cleanup: %v", sess.ID, err)
 				return
 			}
-		}
-
-		if authMode == "public" && accountKey != "" && s.publicRegistry != nil {
-			s.publicRegistry.DecrementRefCount(accountKey)
 		}
 
 		if sess.GetTerminalReason() == "ice_failed" && !sess.HasOutboundInviteStarted() {
@@ -552,14 +692,12 @@ func (s *Server) handleWSHangup(client *WSClient, msg WSMessage) {
 		return
 	}
 
-	ctx := context.Background()
 	s.logEvent(&logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "ws",
 		Name:      "ws_hangup_request",
 	})
-	s.logSessionSnapshot(ctx, sess, "ws_hangup")
 
 	// Send state=ended to browser IMMEDIATELY so the frontend knows the
 	// call is ending. This must happen BEFORE Hangup() because Hangup()
@@ -595,31 +733,30 @@ func (s *Server) handleWSHangup(client *WSClient, msg WSMessage) {
 			if err := s.sipMaker.RejectCall(sess, "busy"); err != nil {
 				log.Printf("[%s] Reject-on-hangup error: %v", msg.SessionID, err)
 			}
-			s.incrementIncomingCounter("incoming_rejected")
 		case hasDialog || state == session.StateActive:
 			if err := s.sipMaker.Hangup(sess); err != nil {
 				log.Printf("[%s] Hangup error: %v", msg.SessionID, err)
 			}
-			s.incrementIncomingCounter("bye")
 		case state == session.StateConnecting || state == session.StateRinging:
 			if err := s.sipMaker.CancelPendingCall(sess); err != nil {
 				log.Printf("[%s] Cancel pending call error: %v", msg.SessionID, err)
 			}
-			s.incrementIncomingCounter("outgoing_canceled")
 		default:
 			sess.UpdateState(session.StateEnded)
 		}
 	} else {
 		sess.UpdateState(session.StateEnded)
 	}
+	if sess.GetState() != session.StateEnded {
+		sess.UpdateState(session.StateEnded)
+	}
+	s.logSessionSnapshot(context.Background(), sess, "ws_hangup")
 
 	// Decrement public account refcount if applicable (before deleting session)
-	authMode, accountKey, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
-	if authMode == "public" && accountKey != "" && s.publicRegistry != nil {
-		s.publicRegistry.DecrementRefCount(accountKey)
-	}
+	s.releasePublicAccountRef(sess)
 
 	// Clear in_use_by for trunk sessions.
+	authMode, _, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
 	if authMode == "trunk" && trunkID > 0 && s.trunkManager != nil {
 		if err := s.trunkManager.SetTrunkInUseBy(context.Background(), trunkID, nil); err != nil {
 			log.Printf("⚠️ [WS Hangup] Failed to clear in_use_by for trunk %d: %v", trunkID, err)
@@ -637,7 +774,9 @@ func (s *Server) handleWSHangup(client *WSClient, msg WSMessage) {
 // call. Agent hangup only BYEs the inbound dialog; Asterisk may not forward
 // that onto the public VRI session, so VRI would otherwise stay in-call.
 func (s *Server) hangupBridgedPeerSession(origin *session.Session, reason string) {
-	if origin == nil || s.sessionMgr == nil {
+	// A completed REFER leaves the original caller connected to a new
+	// destination. Its caller ID can still match the old queue bridge.
+	if origin == nil || s.sessionMgr == nil || origin.Transferred() {
 		return
 	}
 	dir, _, _, _ := origin.GetCallInfo()
@@ -647,7 +786,7 @@ func (s *Server) hangupBridgedPeerSession(origin *session.Session, reason string
 	} else {
 		peer = s.findBridgedAgentSession(origin)
 	}
-	if peer == nil || peer.ID == origin.ID || peer.GetState() == session.StateEnded {
+	if peer == nil || peer.ID == origin.ID || peer.Transferred() || peer.GetState() == session.StateEnded {
 		return
 	}
 	if !peer.TryBeginTerminalAction("bye") {
@@ -662,11 +801,13 @@ func (s *Server) hangupBridgedPeerSession(origin *session.Session, reason string
 	} else {
 		peer.UpdateState(session.StateEnded)
 	}
-
-	authMode, accountKey, trunkID, _, _, _, _ := peer.GetSIPAuthContext()
-	if authMode == "public" && accountKey != "" && s.publicRegistry != nil {
-		s.publicRegistry.DecrementRefCount(accountKey)
+	if peer.GetState() != session.StateEnded {
+		peer.UpdateState(session.StateEnded)
 	}
+	s.logSessionSnapshot(context.Background(), peer, reason)
+
+	s.releasePublicAccountRef(peer)
+	authMode, _, trunkID, _, _, _, _ := peer.GetSIPAuthContext()
 	if authMode == "trunk" && trunkID > 0 && s.trunkManager != nil {
 		if err := s.trunkManager.SetTrunkInUseBy(context.Background(), trunkID, nil); err != nil {
 			log.Printf("⚠️ [Bridged Hangup] Failed to clear in_use_by for trunk %d: %v", trunkID, err)

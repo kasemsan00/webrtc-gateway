@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"webrtc-sip-gateway/internal/session"
 )
 
 // OfferRequest represents a WebRTC offer request
@@ -35,23 +36,33 @@ type CallResponse struct {
 
 // SessionResponse represents session information
 type SessionResponse struct {
-	ID                 string `json:"id"`
-	State              string `json:"state"`
-	Direction          string `json:"direction,omitempty"`
-	From               string `json:"from,omitempty"`
-	To                 string `json:"to,omitempty"`
-	SIPCallID          string `json:"sipCallId,omitempty"`
-	AuthMode           string `json:"authMode,omitempty"`
-	TrunkID            int64  `json:"trunkId,omitempty"`
-	TrunkName          string `json:"trunkName,omitempty"`
-	SIPUsername        string `json:"sipUsername,omitempty"`
-	DurationSec        int64  `json:"durationSec"`
-	CreatedAt          string `json:"createdAt"`
-	UpdatedAt          string `json:"updatedAt"`
-	TranslatorEnabled  bool   `json:"translatorEnabled,omitempty"`
-	TranslatorSrcLang  string `json:"translatorSrcLang,omitempty"`
-	TranslatorTgtLang  string `json:"translatorTgtLang,omitempty"`
-	TranslatorTTSVoice string `json:"translatorTtsVoice,omitempty"`
+	Pulse session.Pulse `json:"pulse"`
+	session.ClientInfo
+	Media              *sessionMedia `json:"media,omitempty"`
+	ID                 string        `json:"id"`
+	State              string        `json:"state"`
+	Direction          string        `json:"direction,omitempty"`
+	From               string        `json:"from,omitempty"`
+	To                 string        `json:"to,omitempty"`
+	SIPCallID          string        `json:"sipCallId,omitempty"`
+	AuthMode           string        `json:"authMode,omitempty"`
+	TrunkID            int64         `json:"trunkId,omitempty"`
+	TrunkName          string        `json:"trunkName,omitempty"`
+	SIPUsername        string        `json:"sipUsername,omitempty"`
+	DurationSec        int64         `json:"durationSec"`
+	CreatedAt          string        `json:"createdAt"`
+	UpdatedAt          string        `json:"updatedAt"`
+	TranslatorEnabled  bool          `json:"translatorEnabled,omitempty"`
+	TranslatorSrcLang  string        `json:"translatorSrcLang,omitempty"`
+	TranslatorTgtLang  string        `json:"translatorTgtLang,omitempty"`
+	TranslatorTTSVoice string        `json:"translatorTtsVoice,omitempty"`
+	// Screen share (auxiliary video) live status for admin monitoring.
+	ScreenShareActive    bool   `json:"screenShareActive,omitempty"`
+	ScreenShareDirection string `json:"screenShareDirection,omitempty"` // "sending" | "receiving" | "both"
+	ScreenShareConfirmed bool   `json:"screenShareConfirmed,omitempty"`
+	// Negotiated media codecs for live call display.
+	AudioCodec string `json:"audioCodec,omitempty"`
+	VideoCodec string `json:"videoCodec,omitempty"`
 	// AnsweredAt is RFC3339 and null until the call first becomes active.
 	AnsweredAt *string `json:"answeredAt"`
 }

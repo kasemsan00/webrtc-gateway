@@ -19,9 +19,16 @@ import type {
   VisibilityState,
 } from '@tanstack/react-table'
 
-import type { LiveFilter } from '@/features/trunk/live-board'
+import { TrunkClients, Readiness } from './trunk-clients'
+import type { WSClient } from '@/features/ws-clients/types'
+import {
+  formatCallCodecs,
+  groupClientsByTrunk,
+  type LiveFilter,
+} from '@/features/trunk/live-board'
 import type {
   CreateTrunkPayload,
+  TestIncomingPushChannel,
   TestIncomingPushStyle,
   Trunk,
   TrunkListParams,
@@ -99,6 +106,7 @@ const DEFAULT_PAGE_SIZE = 20
 const TRUNK_TABLE_COLUMN_TOGGLES = [
   { id: 'id', label: 'ID' },
   { id: 'name', label: 'Name', locked: true },
+  { id: 'client', label: 'Client' },
   { id: 'inUseBy', label: 'In Use By' },
   { id: 'register', label: 'Registration' },
   { id: 'lastError', label: 'Last error' },
@@ -143,7 +151,7 @@ function formatDestinations(destinations?: Array<string>) {
 
 function formatInUseBy(trunk: Pick<Trunk, 'in_use_by' | 'inUseBy'>) {
   const value = trunk.in_use_by ?? trunk.inUseBy
-  return <Badge variant="success">{value ? value : 'Not in use'}</Badge>
+  return value ? <Badge variant="success">{value}</Badge> : <span>—</span>
 }
 
 export function isPushContactReady(trunk: Trunk) {
@@ -159,6 +167,24 @@ export function canTestIncomingPush(trunk: Trunk) {
   return Boolean(
     trunk.fcmTokenReady || trunk.notifyUserBound || isPushContactReady(trunk),
   )
+}
+
+export function canTestFirebasePush(trunk: Trunk) {
+  return Boolean(trunk.fcmTokenReady || trunk.notifyUserBound)
+}
+
+export function formatLastOnlinePlatform(platform?: string) {
+  const value = platform?.trim().toLowerCase()
+  if (value === 'android') return 'Android'
+  if (value === 'ios') return 'iOS'
+  if (value) return value
+  return 'not recorded'
+}
+
+const testPushChannelLabels: Record<TestIncomingPushChannel, string> = {
+  device: 'latest device',
+  firebase: 'Firebase',
+  apns: 'APNs',
 }
 
 /** Secondary line under Push Contact badge (SIP PN vs FCM/notify paths). */
@@ -370,6 +396,8 @@ export function TrunkListPage() {
   const [testPushTarget, setTestPushTarget] = useState<Trunk | null>(null)
   const [testPushStyle, setTestPushStyle] =
     useState<TestIncomingPushStyle>('data')
+  const [testPushChannel, setTestPushChannel] =
+    useState<TestIncomingPushChannel>('device')
   const [testingPush, setTestingPush] = useState(false)
   const [softDeleteTarget, setSoftDeleteTarget] = useState<Trunk | null>(null)
   const [softDeleting, setSoftDeleting] = useState(false)
@@ -403,6 +431,22 @@ export function TrunkListPage() {
     }
     return { pageActiveCalls: calls, pageTrunksOnCall: onCall }
   }, [trunks])
+
+  const codecsByTrunkId = useMemo(() => {
+    const map = new Map<number, Array<string>>()
+    for (const session of liveData.sessions) {
+      if (!session.trunkId) continue
+      const label = formatCallCodecs(session.videoCodec, session.audioCodec)
+      if (!label) continue
+      const existing = map.get(session.trunkId)
+      if (existing) {
+        if (!existing.includes(label)) existing.push(label)
+      } else {
+        map.set(session.trunkId, [label])
+      }
+    }
+    return map
+  }, [liveData.sessions])
 
   // Map sortMode to backend sort parameters
   const getSortParams = useCallback((): {
@@ -572,6 +616,7 @@ export function TrunkListPage() {
 
   const openTestPushModal = useCallback((trunk: Trunk) => {
     setTestPushStyle('data')
+    setTestPushChannel('device')
     setTestPushTarget(trunk)
   }, [])
 
@@ -579,12 +624,19 @@ export function TrunkListPage() {
     if (!testPushTarget) return
     setTestingPush(true)
     try {
-      const result = await testIncomingPush(testPushTarget.id, testPushStyle)
+      const result = await testIncomingPush(
+        testPushTarget.id,
+        testPushStyle,
+        testPushChannel,
+      )
       setTestPushTarget(null)
       const channels = result.channels?.filter(Boolean).join(', ') || 'unknown'
       const style = result.style || testPushStyle
+      const channel =
+        testPushChannelLabels[result.channel || testPushChannel] ||
+        testPushChannel
       toast.success('Test push sent', {
-        description: `${trunkIdentityText(testPushTarget)} via ${channels} (${style})`,
+        description: `${trunkIdentityText(testPushTarget)} via ${channels} (${channel}, ${style})`,
       })
     } catch (err) {
       toast.error('Test push failed', {
@@ -593,7 +645,7 @@ export function TrunkListPage() {
     } finally {
       setTestingPush(false)
     }
-  }, [testPushStyle, testPushTarget])
+  }, [testPushChannel, testPushStyle, testPushTarget])
 
   const confirmUnregister = useCallback(async () => {
     if (!unregisterTarget) return
@@ -893,33 +945,25 @@ export function TrunkListPage() {
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <Header
+        subBarAlways
         subBar={
+          // View, search, sort and columns live in the filter row so the
+          // header keeps one fixed-height line next to the sidebar.
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {viewToggle}
-            {renderSearch('h-8 min-w-0 flex-1 text-xs')}
+            {renderSearch('h-7 min-w-0 flex-1 text-xs sm:w-56 sm:flex-none')}
             {sortSelect}
             {columnsMenu}
           </div>
         }
       >
         <div className="flex items-center gap-2 text-xs">
-          {/* Search, sort, view and columns move to the mobile sub bar. */}
-          <div className="hidden sm:contents">
-            {renderSearch('h-8 w-48 text-xs')}
-            {sortSelect}
-          </div>
           {viewMode === 'table' ? (
             <PageActiveCallsChip
               totalCalls={pageActiveCalls}
               trunksOnCall={pageTrunksOnCall}
             />
           ) : null}
-          <div className="hidden sm:contents">
-            <Separator orientation="vertical" className="h-4" />
-            {viewToggle}
-            {columnsMenu}
-          </div>
-          <Separator orientation="vertical" className="hidden h-4 sm:block" />
           {/* Add Trunk */}
           <Button
             size="sm"
@@ -996,6 +1040,8 @@ export function TrunkListPage() {
           </LiveBoardErrorBoundary>
         ) : (
           <TrunkTable
+            clients={liveData.clientsError ? null : liveData.clients}
+            codecsByTrunkId={codecsByTrunkId}
             trunks={trunks}
             columnVisibility={columnVisibility}
             onColumnVisibilityChange={handleColumnVisibilityChange}
@@ -1201,10 +1247,65 @@ export function TrunkListPage() {
             <DialogTitle>Test incoming push</DialogTitle>
             <DialogDescription>
               Send a fake incoming-call notification to{' '}
-              <strong>{trunkIdentityText(testPushTarget)}</strong>? This is not
-              a real SIP call, so answering will expire.
+              <strong>{trunkIdentityText(testPushTarget)}</strong>? Last device:{' '}
+              {formatLastOnlinePlatform(testPushTarget?.lastOnlinePlatform)}.
+              This is not a real SIP call, so answering will expire.
             </DialogDescription>
           </DialogHeader>
+          <div className="grid gap-2">
+            <p className="text-sm font-medium">Channel</p>
+            <div className="grid min-w-0 gap-2">
+              <Button
+                type="button"
+                variant={testPushChannel === 'device' ? 'default' : 'outline'}
+                className="h-auto w-full min-w-0 shrink whitespace-normal flex-col items-start gap-1 px-3 py-2 text-left"
+                onClick={() => setTestPushChannel('device')}
+                disabled={testingPush}
+              >
+                <span className="text-sm font-medium">Latest device</span>
+                <span className="block w-full text-[11px] font-normal leading-snug opacity-80">
+                  Android uses Firebase and iOS uses APNs. An unrecorded
+                  platform sends every available channel.
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant={testPushChannel === 'firebase' ? 'default' : 'outline'}
+                className="h-auto w-full min-w-0 shrink whitespace-normal flex-col items-start gap-1 px-3 py-2 text-left"
+                onClick={() => setTestPushChannel('firebase')}
+                disabled={
+                  testingPush ||
+                  !testPushTarget ||
+                  !canTestFirebasePush(testPushTarget)
+                }
+              >
+                <span className="text-sm font-medium">Firebase</span>
+                <span className="block w-full text-[11px] font-normal leading-snug opacity-80">
+                  {testPushTarget && canTestFirebasePush(testPushTarget)
+                    ? 'Sends Firebase only, including when the last device was iOS.'
+                    : 'No Firebase token or notify user on this trunk.'}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant={testPushChannel === 'apns' ? 'default' : 'outline'}
+                className="h-auto w-full min-w-0 shrink whitespace-normal flex-col items-start gap-1 px-3 py-2 text-left"
+                onClick={() => setTestPushChannel('apns')}
+                disabled={
+                  testingPush ||
+                  !testPushTarget ||
+                  !isPushContactReady(testPushTarget)
+                }
+              >
+                <span className="text-sm font-medium">APNs (iOS)</span>
+                <span className="block w-full text-[11px] font-normal leading-snug opacity-80">
+                  {testPushTarget && isPushContactReady(testPushTarget)
+                    ? 'Sends the iOS PushKit notification only. Payload style applies to Firebase.'
+                    : 'No Apple push contact on this trunk.'}
+                </span>
+              </Button>
+            </div>
+          </div>
           <div className="grid gap-2">
             <p className="text-sm font-medium">Payload style</p>
             <div className="grid min-w-0 gap-2 sm:grid-cols-2">
@@ -1213,7 +1314,7 @@ export function TrunkListPage() {
                 variant={testPushStyle === 'data' ? 'default' : 'outline'}
                 className="h-auto w-full min-w-0 shrink whitespace-normal flex-col items-start gap-1 px-3 py-2 text-left"
                 onClick={() => setTestPushStyle('data')}
-                disabled={testingPush}
+                disabled={testingPush || testPushChannel === 'apns'}
               >
                 <span className="text-sm font-medium">Data</span>
                 <span className="block w-full text-[11px] font-normal leading-snug opacity-80">
@@ -1225,7 +1326,7 @@ export function TrunkListPage() {
                 variant={testPushStyle === 'message' ? 'default' : 'outline'}
                 className="h-auto w-full min-w-0 shrink whitespace-normal flex-col items-start gap-1 px-3 py-2 text-left"
                 onClick={() => setTestPushStyle('message')}
-                disabled={testingPush}
+                disabled={testingPush || testPushChannel === 'apns'}
               >
                 <span className="text-sm font-medium">Message</span>
                 <span className="block w-full text-[11px] font-normal leading-snug opacity-80">
@@ -1495,6 +1596,8 @@ export function TrunkListPage() {
 }
 
 function TrunkTable({
+  clients,
+  codecsByTrunkId,
   trunks,
   columnVisibility,
   onColumnVisibilityChange,
@@ -1505,6 +1608,8 @@ function TrunkTable({
   onSoftDelete,
   onRestore,
 }: {
+  clients: Array<WSClient> | null
+  codecsByTrunkId: Map<number, Array<string>>
   trunks: Array<Trunk>
   columnVisibility: VisibilityState
   onColumnVisibilityChange: OnChangeFn<VisibilityState>
@@ -1515,6 +1620,10 @@ function TrunkTable({
   onSoftDelete: (trunk: Trunk) => void
   onRestore: (trunk: Trunk) => void
 }) {
+  const clientsByTrunk = useMemo(
+    () => clients && groupClientsByTrunk(clients),
+    [clients],
+  )
   const columns = useMemo<Array<ColumnDef<Trunk>>>(
     () => [
       {
@@ -1530,6 +1639,31 @@ function TrunkTable({
         enableHiding: false,
         cell: ({ row }) => (
           <span className="font-medium">{row.original.name}</span>
+        ),
+      },
+      {
+        id: 'client',
+        header: 'Client',
+        cell: ({ row }) => (
+          <>
+            {' '}
+            <TrunkClients
+              clients={
+                clientsByTrunk
+                  ? (clientsByTrunk.get(row.original.id) ?? [])
+                  : null
+              }
+              lastPlatform={row.original.lastOnlinePlatform}
+            />
+            <Readiness
+              trunk={row.original}
+              clients={
+                clientsByTrunk
+                  ? (clientsByTrunk.get(row.original.id) ?? [])
+                  : null
+              }
+            />
+          </>
         ),
       },
       {
@@ -1621,7 +1755,12 @@ function TrunkTable({
       {
         accessorKey: 'transport',
         header: 'Transport',
-        cell: ({ row }) => row.original.transport.toUpperCase(),
+        cell: ({ row }) => (
+          <>
+            {row.original.transport.toUpperCase()}
+            <small className="block">{row.original.rtpProfile}</small>
+          </>
+        ),
       },
       {
         id: 'destination',
@@ -1631,9 +1770,27 @@ function TrunkTable({
       {
         id: 'calls',
         header: 'Calls',
-        cell: ({ row }) => (
-          <ActiveCallsDisplay count={row.original.activeCallCount} />
-        ),
+        cell: ({ row }) => {
+          const codecs =
+            row.original.activeCallCount > 0
+              ? (codecsByTrunkId.get(row.original.id) ?? [])
+              : []
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <ActiveCallsDisplay count={row.original.activeCallCount} />
+              {codecs.map((codec) => (
+                <span
+                  key={codec}
+                  className="inline-flex items-center rounded-full border border-border/80 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-muted-foreground"
+                  data-call-codecs={codec}
+                  title={`Negotiated codecs: ${codec}`}
+                >
+                  {codec}
+                </span>
+              ))}
+            </div>
+          )
+        },
       },
       {
         id: 'owner',
@@ -1715,7 +1872,16 @@ function TrunkTable({
         ),
       },
     ],
-    [onEdit, onRegister, onRestore, onSoftDelete, onTestPush, onUnregister],
+    [
+      clientsByTrunk,
+      codecsByTrunkId,
+      onEdit,
+      onRegister,
+      onRestore,
+      onSoftDelete,
+      onTestPush,
+      onUnregister,
+    ],
   )
 
   return (

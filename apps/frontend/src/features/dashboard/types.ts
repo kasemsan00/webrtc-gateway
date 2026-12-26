@@ -69,6 +69,13 @@ export interface DashboardSummaryTerminalTrunkPoint {
 }
 
 export interface DashboardSummaryResponse {
+  results?: DashboardSummaryTerminalOutcomePoint[]
+  clients?: Array<{
+    platform: string
+    outcome: string
+    count: number
+    issues: number
+  }>
   period: DashboardPeriod
   anchorDate: string
   timezone: string

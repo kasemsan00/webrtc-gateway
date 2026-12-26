@@ -9,6 +9,7 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 
+	"webrtc-sip-gateway/internal/config"
 	"webrtc-sip-gateway/internal/logstore"
 	"webrtc-sip-gateway/internal/session"
 )
@@ -73,6 +74,10 @@ func (s *Server) setupHandlers() {
 		s.handleUPDATE(req, tx)
 	})
 
+	s.sipServer.OnNotify(func(req *sip.Request, tx sip.ServerTransaction) {
+		s.handleNOTIFY(req, tx)
+	})
+
 	s.sipServer.OnRefer(func(req *sip.Request, tx sip.ServerTransaction) {
 		s.handleREFER(req, tx)
 	})
@@ -107,7 +112,7 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 	})
 
 	if s.logFullSIP {
-		_ = s.storePayload(ctx, &logstore.PayloadRecord{
+		s.storePayloadAsync(ctx, &logstore.PayloadRecord{
 			SessionID:   "",
 			Timestamp:   time.Now(),
 			Kind:        "sip_message",
@@ -268,16 +273,19 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 				SIPCallID: callIDValue,
 			})
 
-			// CRITICAL: Update the transaction - old one may have timed out
-			sess.UpdateIncomingInviteTransaction(tx, req, req.Body())
-			s.registerIncomingCancelHandler(sess, tx)
-
+			state := sess.GetState()
 			// If session is still in "incoming" state, resend 180 Ringing
-			if sess.GetState() == session.StateIncoming {
+			if state == session.StateIncoming {
+				// CRITICAL: Update the transaction - old one may have timed out
+				sess.UpdateIncomingInviteTransaction(tx, req, req.Body())
+				s.registerIncomingCancelHandler(sess, tx)
+				if sess.GetSIPAdvertiseIP() == "" {
+					sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+				}
 				fmt.Printf("📞 Resending 180 Ringing for session %s\n", sess.ID)
 				ringingRes := sip.NewResponseFromRequest(req, 180, "Ringing", nil)
 				ringingRes.AppendHeader(&sip.ContactHeader{
-					Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+					Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
 				})
 				tx.Respond(ringingRes)
 				// Stay in the handler so sipgo does not TerminateGracefully the
@@ -285,10 +293,7 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 				s.waitForIncomingInviteTransaction(sess, tx)
 				return
 			}
-			// If already active, this might be a mid-call re-INVITE (hold/resume)
-			if sess.GetState() == session.StateActive {
-				s.handleActiveReINVITE(req, tx, sess, callIDValue)
-			}
+			s.respondExistingDialogReINVITE(req, tx, sess, state, callIDValue)
 			return // Don't create new session
 		}
 	}
@@ -312,8 +317,19 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 	if isTrunkCall && trunkOwned {
 		fmt.Printf("📞 Processing trunk incoming call\n")
 	} else if !isTrunkCall {
-		// Already rejected above, this code path shouldn't be reached
-		fmt.Printf("❌ Non-trunk incoming call - already rejected\n")
+		// Only reached without a trunk manager (no database): every other
+		// non-trunk INVITE was answered above. Answer this one too, or the
+		// caller's INVITE transaction just times out.
+		fmt.Printf("❌ Incoming call rejected: trunk manager unavailable\n")
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 503, "Service Unavailable", nil))
+		s.logEvent(&logstore.Event{
+			Timestamp:     time.Now(),
+			SessionID:     "",
+			Category:      "sip",
+			Name:          "sip_invite_rejected_no_trunk_manager",
+			SIPStatusCode: 503,
+			SIPCallID:     callIDValue,
+		})
 		return
 	}
 
@@ -325,8 +341,19 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 		tryingRes := sip.NewResponseFromRequest(req, 100, "Trying", nil)
 		tx.Respond(tryingRes)
 
-		// Create a new session for this incoming call
-		newSess, err := s.sessionCreator.CreateSessionForIncoming(s.turnConfig)
+		// Create a new lazy session for this incoming call (PeerConnection is
+		// allocated on demand when a client actually sends a WebRTC offer).
+		var (
+			newSess *session.Session
+			err     error
+		)
+		if lazyCreator, ok := s.sessionCreator.(interface {
+			CreateIncomingSession(turnConfig config.TURNConfig) (*session.Session, error)
+		}); ok {
+			newSess, err = lazyCreator.CreateIncomingSession(s.turnConfig)
+		} else {
+			newSess, err = s.sessionCreator.CreateSessionForIncoming(s.turnConfig)
+		}
 		if err != nil {
 			fmt.Printf("❌ Error creating session for incoming call: %v\n", err)
 			res := sip.NewResponseFromRequest(req, 500, "Internal Server Error", nil)
@@ -362,7 +389,12 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 
 		// Store SIP transaction, request, and INVITE body for later response
 		sess.SetIncomingInvite(tx, req, req.Body(), fromURI, toURI)
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+		sess.SetSIPOfferedVideoCodecs(parseSIPVideoCodecNames(req.Body()))
 		sess.SetSIPVideoPacketizationMode(sipVideoPacketizationMode(req.Body()))
+		if len(req.Body()) > 0 {
+			seedSIPVideoSPSPPSFromSDP(req.Body(), sess, "sip-invite")
+		}
 		s.registerIncomingCancelHandler(sess, tx)
 
 		// Let the API admission layer decide whether to fan out, push, or
@@ -386,7 +418,7 @@ func (s *Server) handleINVITE(req *sip.Request, tx sip.ServerTransaction) {
 		// Send 180 Ringing only after admission accepts the call for ringing.
 		ringingRes := sip.NewResponseFromRequest(req, 180, "Ringing", nil)
 		ringingRes.AppendHeader(&sip.ContactHeader{
-			Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+			Address: sip.Uri{Host: s.advertiseIPForSession(sess), Port: s.sipPort},
 		})
 		tx.Respond(ringingRes)
 		fmt.Printf("✅ Sent 100 Trying + 180 Ringing for session %s\n", sess.ID)
@@ -436,15 +468,39 @@ func isInDialogRequest(req *sip.Request) bool {
 	return fromHasTag && toHasTag
 }
 
+func (s *Server) notifyRemoteHoldChange(sess *session.Session, offer []byte) {
+	held := session.IsRemoteHoldOffer(string(offer))
+	if !sess.SetRemoteHeld(held) {
+		return
+	}
+	if notifier, ok := s.midCallNotifier.(RemoteHoldNotifier); ok {
+		notifier.NotifyRemoteHold(sess.ID, held)
+	}
+}
+
+// respondExistingDialogReINVITE answers an INVITE for a session that is past
+// the incoming stage. Every such INVITE gets a final response: a re-INVITE
+// left unanswered makes Asterisk time out with 408 and tear the call down.
+//   - active or reconnecting (client network drop): handle as mid-call
+//     re-INVITE (hold/resume, media change)
+//   - ended: 481, the dialog is gone
+//   - outbound connecting/ringing (no dialog yet): 491 so the peer retries
+func (s *Server) respondExistingDialogReINVITE(req *sip.Request, tx sip.ServerTransaction, sess *session.Session, state session.SessionState, callIDValue string) {
+	switch state {
+	case session.StateActive, session.StateReconnecting:
+		s.handleActiveReINVITE(req, tx, sess, callIDValue)
+		return
+	case session.StateEnded:
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil))
+	default:
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 491, "Request Pending", nil))
+	}
+	fmt.Printf("[%s] sip_reinvite rejected state=%s\n", sess.ID, state)
+}
+
 func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction, sess *session.Session, callIDValue string) {
 	tryingRes := sip.NewResponseFromRequest(req, 100, "Trying", nil)
 	_ = tx.Respond(tryingRes)
-
-	if !s.config.MidCallRenegotiationEnable {
-		res := sip.NewResponseFromRequest(req, 501, "Not Implemented", nil)
-		_ = tx.Respond(res)
-		return
-	}
 
 	started, ok := sess.TryBeginMidCallRenegotiation(session.MidCallRenegotiationRequest{
 		Source:    "sip_reinvite",
@@ -493,11 +549,15 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	}
 
 	previousMediaState := sess.GetMidCallMediaState()
-	requiresClientRenegotiation := validation.RequiresClientRenegotiation ||
-		(!previousMediaState.HasActiveVideo && validation.HasActiveVideo)
+	requiresClientRenegotiation := validation.RequiresClientRenegotiation || (!previousMediaState.HasActiveVideo && validation.HasActiveVideo)
 
 	sess.ApplyMidCallSDPValidation(validation)
-	if s.stateNotifier != nil {
+	s.updateAsteriskEndpointsFromMidCallOffer(req.Body(), sess)
+	s.notifyRemoteHoldChange(sess, req.Body())
+	// Only an active call is re-announced as active. While the client is
+	// reconnecting this would flip the SDK from RECONNECTING to IN_CALL with
+	// media still down.
+	if s.stateNotifier != nil && sess.GetState() == session.StateActive {
 		s.stateNotifier.NotifySessionState(sess.ID, session.StateActive)
 	}
 	if requiresClientRenegotiation && s.midCallNotifier != nil {
@@ -507,24 +567,44 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 	if rtpPort <= 0 {
 		rtpPort = 4000
 	}
+	if sess.GetSIPAdvertiseIP() == "" {
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+	}
 	answerSDP := sess.SIPAnswerSDP()
 	if len(answerSDP) == 0 {
 		answerSDP = s.createSDPAnswerForInvite(rtpPort, sess, req.Body())
 		sess.RememberSIPAnswer(answerSDP)
 	}
-	fmt.Printf("[%s] sip_reinvite answered sdp=unchanged bytes=%d\n", sess.ID, len(answerSDP))
+	// Mirror the re-INVITE's m-lines: same count and order, port 0 for the
+	// ones the gateway does not use (a second m=video, unknown media).
+	// A second m=video from the far end (its shared screen) is accepted only
+	// when this offer needs no other client renegotiation.
+	answerSDP, auxOpened, sfuOffered := s.answerSDPForInboundOfferDetailed(sess, answerSDP, req.Body(), !requiresClientRenegotiation)
+	answerSDP, sdpChanged := finalizeInboundAnswerSDP(sess, answerSDP)
+	sdpStatus := "unchanged"
+	if sdpChanged {
+		sdpStatus = "updated"
+	}
+	fmt.Printf("[%s] sip_reinvite answered sdp=%s bytes=%d mlines=%d\n", sess.ID, sdpStatus, len(answerSDP), len(sess.SIPMediaLayout()))
 	res := sip.NewResponseFromRequest(req, 200, "OK", answerSDP)
 	res.AppendHeader(&sip.ContactHeader{
-		Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+		Address: s.sessionContactURI(sess, req),
 	})
 	res.AppendHeader(&contentTypeHeaderSDPCall)
 	if err := tx.Respond(res); err != nil {
+		fmt.Printf("[%s] sip_reinvite 200 OK respond error: %v\n", sess.ID, err)
 		_ = sess.FailMidCallRenegotiation(started.ID, 500, err.Error())
 		return
 	}
 	sess.HandleSIPReinviteKeyframe(time.Now())
 	if !requiresClientRenegotiation {
 		_ = sess.CompleteMidCallRenegotiation(started.ID, string(answerSDP))
+	}
+	if auxOpened {
+		s.startAuxVideoClientRenegotiation(sess)
+	}
+	for _, item := range sfuOffered {
+		s.notifySFUParticipantOffered(sess, item.streamID, item.label)
 	}
 	s.logEvent(&logstore.Event{
 		Timestamp:     time.Now(),
@@ -542,6 +622,49 @@ func (s *Server) handleActiveReINVITE(req *sip.Request, tx sip.ServerTransaction
 			"latencyMs":       time.Since(started.StartedAt).Milliseconds(),
 		},
 	})
+}
+
+func (s *Server) sessionContactURI(sess *session.Session, req *sip.Request) sip.Uri {
+	uri := sip.Uri{
+		Host: s.advertiseIPForSession(sess),
+		Port: s.sipPort,
+	}
+	if sess != nil {
+		_, _, _, _, sipUsername, _, _ := sess.GetSIPAuthContext()
+		dir, from, to, _ := sess.GetCallInfo()
+		user := strings.TrimSpace(sipUsername)
+		if user == "" {
+			if strings.EqualFold(strings.TrimSpace(dir), "inbound") {
+				user = extractUsernameFromURI(to)
+			} else {
+				user = extractUsernameFromURI(from)
+			}
+		}
+		if user != "" {
+			uri.User = user
+		}
+	}
+	transportLower := ""
+	if req != nil {
+		if t := strings.ToLower(strings.TrimSpace(req.Transport())); t == "tcp" || t == "tls" {
+			transportLower = t
+		}
+	}
+	if transportLower == "" && sess != nil {
+		if _, lower := s.dialogTransport(sess); lower == "tcp" || lower == "tls" {
+			// Only infer TCP/TLS from dialogTransport when req wasn't explicitly UDP, or for outbound calls where a proxy may have converted hop transport without ;transport=tcp on the 200 Contact.
+			dir, _, _, _ := sess.GetCallInfo()
+			if req == nil || strings.EqualFold(strings.TrimSpace(dir), "outbound") || strings.TrimSpace(req.Transport()) == "" {
+				transportLower = lower
+			}
+		}
+	}
+	if transportLower == "tcp" || transportLower == "tls" {
+		params := sip.NewParams()
+		params.Add("transport", transportLower)
+		uri.UriParams = params
+	}
+	return uri
 }
 
 func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
@@ -569,11 +692,6 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 	sess, ok := s.sessionMgr.GetSessionBySIPCallID(callIDValue)
 	if !ok || sess == nil {
 		res := sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil)
-		_ = tx.Respond(res)
-		return
-	}
-	if !s.config.MidCallRenegotiationEnable {
-		res := sip.NewResponseFromRequest(req, 501, "Not Implemented", nil)
 		_ = tx.Respond(res)
 		return
 	}
@@ -630,10 +748,14 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 	}
 
 	previousMediaState := sess.GetMidCallMediaState()
-	requiresClientRenegotiation := validation.RequiresClientRenegotiation ||
-		(!previousMediaState.HasActiveVideo && validation.HasActiveVideo)
+	requiresClientRenegotiation := validation.RequiresClientRenegotiation || (!previousMediaState.HasActiveVideo && validation.HasActiveVideo)
 	sess.ApplyMidCallSDPValidation(validation)
-	if s.stateNotifier != nil {
+	s.updateAsteriskEndpointsFromMidCallOffer(req.Body(), sess)
+	s.notifyRemoteHoldChange(sess, req.Body())
+	// Only an active call is re-announced as active. While the client is
+	// reconnecting this would flip the SDK from RECONNECTING to IN_CALL with
+	// media still down.
+	if s.stateNotifier != nil && sess.GetState() == session.StateActive {
 		s.stateNotifier.NotifySessionState(sess.ID, session.StateActive)
 	}
 	if requiresClientRenegotiation && s.midCallNotifier != nil {
@@ -644,7 +766,12 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 	if rtpPort <= 0 {
 		rtpPort = 4000
 	}
+	if sess.GetSIPAdvertiseIP() == "" {
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
+	}
 	answerSDP := s.createSDPAnswerForInvite(rtpPort, sess, req.Body())
+	answerSDP, auxOpened, sfuOffered := s.answerSDPForInboundOfferDetailed(sess, answerSDP, req.Body(), !requiresClientRenegotiation)
+	answerSDP, _ = finalizeInboundAnswerSDP(sess, answerSDP)
 	res := sip.NewResponseFromRequest(req, 200, "OK", answerSDP)
 	res.AppendHeader(&contentTypeHeaderSDPCall)
 	if err := tx.Respond(res); err != nil {
@@ -653,6 +780,12 @@ func (s *Server) handleUPDATE(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	if !requiresClientRenegotiation {
 		_ = sess.CompleteMidCallRenegotiation(started.ID, string(answerSDP))
+	}
+	if auxOpened {
+		s.startAuxVideoClientRenegotiation(sess)
+	}
+	for _, item := range sfuOffered {
+		s.notifySFUParticipantOffered(sess, item.streamID, item.label)
 	}
 	s.logEvent(&logstore.Event{
 		Timestamp:     time.Now(),
@@ -784,32 +917,33 @@ func (s *Server) handleBYE(req *sip.Request, tx sip.ServerTransaction) {
 		fmt.Printf("✅ State change notification sent to client\n")
 	}
 
-	var fullPayloadID *int64
-	if s.logFullSIP {
-		fullPayloadID = s.storePayload(ctx, &logstore.PayloadRecord{
-			SessionID:   byeSessionID,
-			Timestamp:   time.Now(),
-			Kind:        "sip_message",
-			ContentType: "application/sip",
-			BodyText:    req.String(),
-		})
-	}
-	s.logEvent(&logstore.Event{
+	byeEvent := &logstore.Event{
 		Timestamp:     time.Now(),
 		SessionID:     byeSessionID,
 		Category:      "sip",
 		Name:          "sip_bye_received",
 		SIPMethod:     string(req.Method),
 		SIPCallID:     callIDValue,
-		PayloadID:     fullPayloadID,
 		SIPStatusCode: 200,
-	})
+	}
+	if s.logFullSIP {
+		s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
+			SessionID:   byeSessionID,
+			Timestamp:   time.Now(),
+			Kind:        "sip_message",
+			ContentType: "application/sip",
+			BodyText:    req.String(),
+		}, byeEvent)
+	} else {
+		s.logEvent(byeEvent)
+	}
 
 	if sess != nil {
 		fmt.Printf("🔔 Cleaning up session %s after remote BYE\n", sess.ID)
-		authMode, accountKey, _, _, _, _, _ := sess.GetSIPAuthContext()
-		if authMode == "public" && accountKey != "" && s.publicRegistry != nil {
-			s.publicRegistry.DecrementRefCount(accountKey)
+		if s.publicRegistry != nil {
+			if accountKey := sess.TakePublicAccountKeyForRelease(); accountKey != "" {
+				s.publicRegistry.DecrementRefCount(accountKey)
+			}
 		}
 		sess.CloseMediaTransports()
 		session.ClosePeerConnectionAsync(sess.DetachPeerConnection(), sess.ID)
@@ -912,6 +1046,11 @@ func (s *Server) applyIncomingCallerCancel(sess *session.Session, cancelReq *sip
 		s.tryRespondInviteTerminated(sess)
 	}
 
+	if s.publicRegistry != nil {
+		if accountKey := sess.TakePublicAccountKeyForRelease(); accountKey != "" {
+			s.publicRegistry.DecrementRefCount(accountKey)
+		}
+	}
 	authMode, _, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
 	if authMode == "trunk" && trunkID > 0 && s.incomingNotifier != nil {
 		s.incomingNotifier.NotifyIncomingCancel(sess.ID, trunkID, "caller_cancelled")
@@ -976,98 +1115,37 @@ func (s *Server) waitForIncomingInviteTransaction(sess *session.Session, tx sip.
 	}
 }
 
-// handleACK handles ACK requests
+// An ACK can also follow a rejection (including 487 after CANCEL). Only
+// acceptCall establishes the inbound call and records its answer time.
 func (s *Server) handleACK(req *sip.Request, _ sip.ServerTransaction) {
-	ctx := context.Background()
-	// ACK confirms the INVITE transaction is complete
-	fmt.Printf("Received ACK from: %s\n", req.From().Value())
-
-	// Extract Call-ID to find the session
-	var callIDValue string
-	if callID := req.CallID(); callID != nil {
-		callIDValue = callID.Value()
+	if req == nil || s.sessionMgr == nil {
+		return
 	}
-
-	// Find session by Call-ID and set dialog state if not already set
-	if s.sessionMgr != nil && callIDValue != "" {
-		if sess, ok := s.sessionMgr.GetSessionBySIPCallID(callIDValue); ok {
-			s.logEvent(&logstore.Event{
-				Timestamp: time.Now(),
-				SessionID: sess.ID,
-				Category:  "sip",
-				Name:      "sip_ack_received",
-				SIPMethod: string(req.Method),
-				SIPCallID: callIDValue,
-			})
-			// Only set if dialog state is empty (wasn't set by AcceptCall due to transaction error)
-			if !sess.HasDialogState() {
-				fmt.Printf("📞 [%s] Setting dialog state from ACK (fallback)\n", sess.ID)
-
-				// Extract tags AND URIs from ACK
-				fromTag := ""
-				remotePartyURI := ""
-				if fromHeader := req.From(); fromHeader != nil {
-					if fromHeader.Params != nil {
-						if tag, ok := fromHeader.Params.Get("tag"); ok {
-							fromTag = tag
-						}
-					}
-					remotePartyURI = fromHeader.Address.String()
-					fmt.Printf("📞 [%s] ACK From (remote party): %s\n", sess.ID, remotePartyURI)
-				}
-
-				toTag := ""
-				localPartyURI := ""
-				if toHeader := req.To(); toHeader != nil {
-					if toHeader.Params != nil {
-						if tag, ok := toHeader.Params.Get("tag"); ok {
-							toTag = tag
-						}
-					}
-					localPartyURI = toHeader.Address.String()
-					fmt.Printf("📞 [%s] ACK To (local party): %s\n", sess.ID, localPartyURI)
-				}
-
-				remoteContact := ""
-				if contactHeaders := req.GetHeaders("Contact"); len(contactHeaders) > 0 {
-					remoteContact = contactHeaders[0].Value()
-				}
-
-				// Extract Record-Route from original INVITE and convert to Route set
-				routeSet := make([]string, 0)
-
-				// Get original INVITE request from session
-				if inviteReq, ok := sess.GetIncomingInviteRequest().(*sip.Request); ok && inviteReq != nil {
-					recordRoutes := inviteReq.GetHeaders("Record-Route")
-					fmt.Printf("📞 [%s] Original INVITE Record-Route headers: %d found\n", sess.ID, len(recordRoutes))
-
-					// Reverse Record-Route to create Route set (UAS perspective)
-					for i := len(recordRoutes) - 1; i >= 0; i-- {
-						routeSet = append(routeSet, recordRoutes[i].Value())
-						fmt.Printf("📞 [%s] RouteSet[%d]: %s\n", sess.ID, len(routeSet)-1, recordRoutes[i].Value())
-					}
-				} else {
-					fmt.Printf("📞 [%s] ⚠️ No stored INVITE request to extract Record-Route\n", sess.ID)
-				}
-
-				// For incoming calls: we are callee, so swap tags
-				dialogDomain, dialogPort := s.resolveDialogDomainPort(sess)
-				sess.SetSIPDialogState(toTag, fromTag, remoteContact, dialogDomain, dialogPort, 1, routeSet)
-				sess.UpdateState(session.StateActive)
-				s.notifySessionStateChange(sess, session.StateActive)
-				s.logDialogSnapshot(ctx, sess)
-				s.logSessionSnapshot(ctx, sess, "")
-
-				// CRITICAL: Update From/To with actual URIs from ACK
-				sess.UpdateFromTo(remotePartyURI, localPartyURI)
-
-				if s.config.DebugSIPInvite {
-					fmt.Printf("✅ [%s] Dialog state set from ACK (debug) - FromTag: %s, ToTag: %s, Contact: %s\n", sess.ID, toTag, fromTag, remoteContact)
-				} else {
-					fmt.Printf("✅ [%s] Dialog state set from ACK\n", sess.ID)
-				}
-			}
-		}
+	id := req.CallID()
+	if id == nil || id.Value() == "" {
+		return
+	}
+	callID := id.Value()
+	sess, ok := s.sessionMgr.GetSessionBySIPCallID(callID)
+	if !ok || sess == nil {
+		return
+	}
+	s.logEvent(&logstore.Event{
+		Timestamp: time.Now(),
+		SessionID: sess.ID,
+		Category:  "sip",
+		Name:      "sip_ack_received",
+		SIPMethod: string(req.Method),
+		SIPCallID: callID,
+	})
+	from, to := req.From(), req.To()
+	if from == nil || to == nil {
+		return
+	}
+	local, _ := to.Params.Get("tag")
+	remote, _ := from.Params.Get("tag")
+	if sess.CompleteAnsweredDialogTags(callID, local, remote) {
+		s.logDialogSnapshot(context.Background(), sess)
 	}
 }
 
@@ -1098,7 +1176,7 @@ func (s *Server) handleOPTIONS(req *sip.Request, tx sip.ServerTransaction) {
 	})
 
 	if s.logFullSIP {
-		_ = s.storePayload(ctx, &logstore.PayloadRecord{
+		s.storePayloadAsync(ctx, &logstore.PayloadRecord{
 			SessionID:   "",
 			Timestamp:   time.Now(),
 			Kind:        "sip_message",
@@ -1139,26 +1217,24 @@ func (s *Server) handleMESSAGE(req *sip.Request, tx sip.ServerTransaction) {
 		callIDValue = callID.Value()
 	}
 
-	payloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   "",
 		Timestamp:   time.Now(),
 		Kind:        "sip_message",
 		ContentType: contentType,
 		BodyText:    body,
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: "",
 		Category:  "sip",
 		Name:      "sip_message_received",
 		SIPMethod: string(req.Method),
 		SIPCallID: callIDValue,
-		PayloadID: payloadID,
 		Data:      map[string]interface{}{"from": fromURI, "to": toURI},
 	})
 
 	if s.logFullSIP {
-		_ = s.storePayload(ctx, &logstore.PayloadRecord{
+		s.storePayloadAsync(ctx, &logstore.PayloadRecord{
 			SessionID:   "",
 			Timestamp:   time.Now(),
 			Kind:        "sip_message_full",
@@ -1177,6 +1253,15 @@ func (s *Server) handleMESSAGE(req *sip.Request, tx sip.ServerTransaction) {
 	if strings.HasPrefix(body, "@fir") || strings.HasPrefix(body, "@pli") {
 		fmt.Printf("🔀 Found keyframe message: %s, handling keyframe request...\n", body)
 		go s.handleKeyframeMessage(body, toURI)
+	}
+
+	// A far-end report about a shared screen is gateway control, not chat.
+	if strings.HasPrefix(body, screenStreamMessagePrefix) {
+		if err := tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil)); err != nil {
+			fmt.Printf("ERROR responding to MESSAGE: %v\n", err)
+		}
+		go s.handleScreenStreamMessage(body, callIDValue, toURI)
+		return
 	}
 
 	// Determine caller display name
@@ -1376,6 +1461,9 @@ func (s *Server) handleSwitchMessage(body string, callerURI string) {
 		if !sess.ArmSwitchSPSPPSInjectIfAuthoritative(switchDecision.Generation, switchDecision.MediaEpoch, 3) {
 			return
 		}
+		// The far end changes to another agent, who has not agreed to receive
+		// a shared screen. Its re-INVITE must not delay the switch recovery.
+		go s.closeAuxVideoForSwitch(sess)
 	}
 
 	recoveryWindow := time.Duration(s.config.SwitchVideoRecoveryWindowMS) * time.Millisecond
@@ -1423,7 +1511,7 @@ func (s *Server) handleSwitchMessage(body string, callerURI string) {
 	// until the target keyframe arrives; blackout mode keeps legacy rollback behavior.
 	// Skip the 300ms blackout when switch renegotiation is active: the replacement
 	// decoder is the visual fix, and holding the old path only adds switch latency.
-	skipBlackoutForRenegotiate := genuineSwitch && s.config.SwitchVideoRenegotiateEnable && s.config.MidCallRenegotiationEnable
+	skipBlackoutForRenegotiate := genuineSwitch && s.config.SwitchVideoRenegotiateEnable
 	if skipBlackoutForRenegotiate {
 		fmt.Printf("[%s] switch_transition_hold_skipped reason=renegotiate\n", sess.ID)
 	}

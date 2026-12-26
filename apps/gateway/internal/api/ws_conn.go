@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -27,7 +28,10 @@ const (
 	pingPeriod = (pongWait * 9) / 10
 
 	// Maximum message size allowed from peer.
-	maxMessageSize = 16384
+	// Multi-video / dual screen-share SDP offers (3+ video m-lines plus ICE/TURN
+	// candidates) routinely exceed 16 KB once JSON-escaped, so allow 256 KB to
+	// avoid gorilla/websocket ErrReadLimit disconnects mid-call.
+	maxMessageSize = 262144
 )
 
 // handleWebSocket handles WebSocket connections
@@ -159,6 +163,8 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	defer conn.Close()
 
 	client := &WSClient{
+		clientInfo:      requestClientInfo(r),
+		legacyNative:    agentOnly && r.UserAgent() == "" && r.Header.Get("Origin") == "",
 		conn:            conn,
 		clientID:        uuid.NewString(),
 		send:            make(chan []byte, 256),
@@ -187,8 +193,8 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 		releaseMobileAccount()
 		releaseMobileAccount = nil
 	}
+	s.recordConnection(client, "connected")
 	s.notifyWSClientChanged("connected", client)
-	telemetry.RecordWebSocketConnection(req.Context(), true)
 	_ = telemetry.Log(req.Context(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "websocket", Name: "websocket.connected", Outcome: "success", Reason: "none"})
 
 	// Start write pump
@@ -204,6 +210,9 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	conn.SetReadLimit(maxMessageSize)
 	conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
+		s.mu.Lock()
+		client.lastPong = time.Now()
+		s.mu.Unlock()
 		if s.config.DebugWebSocket {
 			fmt.Printf("[WebSocket] 🏓 Received native pong from client (sessionID=%s)\n", client.sessionID)
 		}
@@ -211,16 +220,30 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 		return nil
 	})
 
+	disconnectReason := "peer_closed"
 	// Read messages
 	for {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				disconnectReason = "connection_lost"
+			}
+			switch {
+			case errors.Is(err, websocket.ErrReadLimit):
+				disconnectReason = "read_limit_exceeded"
+				log.Printf("WebSocket read limit exceeded (limit=%d bytes, clientID=%s, sessionID=%s): %v",
+					maxMessageSize, client.clientID, client.sessionID, err)
+			case websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure, websocket.CloseNoStatusReceived):
 				log.Printf("WebSocket error: %v", err)
+			case !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure, websocket.CloseNoStatusReceived):
+				log.Printf("WebSocket read error (clientID=%s, sessionID=%s): %v", client.clientID, client.sessionID, err)
 			}
 			break
 		}
 
+		s.mu.Lock()
+		client.lastMessage = time.Now()
+		s.mu.Unlock()
 		s.handleWSMessage(client, message)
 	}
 
@@ -228,6 +251,7 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 	// Cleanup can involve BYE/CANCEL/UNREGISTER network I/O; keeping the client
 	// indexed until that work completes lets a closed agent remain an incoming
 	// call recipient and can leave trunk refcounts stale after a reconnect.
+	s.recordConnection(client, disconnectReason)
 	s.detachWSClient(client)
 
 	// Agent presence cleanup may hang up calls and unregister the trunk. The
@@ -239,8 +263,7 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 		s.cleanupAgentPresence(client)
 	}
 	s.notifyWSClientChanged("disconnected", client)
-	telemetry.RecordWebSocketConnection(context.Background(), false)
-	_ = telemetry.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "websocket", Name: "websocket.disconnected", Outcome: "success", Reason: "peer_closed"})
+	_ = telemetry.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "websocket", Name: "websocket.disconnected", Outcome: "success", Reason: disconnectReason})
 }
 
 // detachWSClient removes a connection from all in-memory routing indexes. It
@@ -253,6 +276,7 @@ func (s *Server) detachWSClient(client *WSClient) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.parkDesktopLocked(client)
 	delete(s.wsConnections, client)
 	for sessionID := range client.ownedSessionIDs {
 		if s.wsClients[sessionID] == client {

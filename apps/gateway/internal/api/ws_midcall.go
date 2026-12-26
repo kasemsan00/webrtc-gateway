@@ -51,6 +51,15 @@ func (s *Server) handleWSRenegotiateAnswer(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	if pending.Source == session.MidCallRenegotiationSourceStreamAdded {
+		s.handleStreamAddedAnswer(client, sess, pending, msg, status)
+		return
+	}
+	if strings.HasPrefix(pending.Source, sfuStreamAddedSourcePrefix) {
+		s.handleSFUStreamAddedAnswer(client, sess, pending, msg, status)
+		return
+	}
+
 	resultSDP := ""
 	var completed bool
 	switch status {
@@ -133,8 +142,18 @@ func (s *Server) scheduleMidCallRenegotiationTimeout(sessionID, renegotiationID 
 		if !ok || sess == nil {
 			return
 		}
+		pending, _ := sess.GetPendingMidCallRenegotiation()
 		if !sess.FailMidCallRenegotiation(renegotiationID, 408, "client_timeout") {
 			return
+		}
+		if pending.ID == renegotiationID && pending.Source == session.MidCallRenegotiationSourceStreamAdded {
+			// The client never added the screen. Close the SIP stream and let the sharing leg know.
+			s.abortReceivedAuxStream(sess, "client-timeout")
+		} else if pending.ID == renegotiationID && strings.HasPrefix(pending.Source, sfuStreamAddedSourcePrefix) {
+			streamID := strings.TrimPrefix(pending.Source, sfuStreamAddedSourcePrefix)
+			if part := sess.SFUParticipantByStreamID(streamID); part != nil {
+				sess.CloseSFUParticipant(part.SlotIndex, "client-timeout")
+			}
 		}
 
 		s.mu.RLock()
@@ -171,11 +190,21 @@ func (s *Server) handleWSClientState(client *WSClient, msg WSMessage) {
 	s.mu.Lock()
 	client.availability = availability
 	client.callState = callState
-	if (client.agentOnly || client.agentDeviceOnly) && msg.MultiCall {
+	// Any authenticated socket may opt into multi-call (call waiting): the
+	// agent sockets and the mobile /ws. The unauthenticated /ws-public stays
+	// single-call.
+	if !client.publicOnly && msg.MultiCall {
 		client.multiCall = true
 	}
-	if (client.agentOnly || client.agentDeviceOnly) && client.multiCall {
+	if client.multiCall {
 		client.activeCalls = max(msg.ActiveCalls, 0)
+	}
+	// Same opt-in rule for a second (screen) video stream and SFU participants.
+	if !client.publicOnly && msg.MultiVideo {
+		client.multiVideo = true
+	}
+	if !client.publicOnly && msg.SFUVideo && client.multiVideo {
+		client.sfuVideo = true
 	}
 	s.mu.Unlock()
 	s.notifyWSClientChanged("updated", client)
@@ -240,6 +269,19 @@ func (s *Server) handleWSRequestKeyframe(client *WSClient, msg WSMessage) {
 		log.Printf("📸 Keyframe request received: session=%s", sessionID)
 	}
 
+	if msg.Role == "screen" && client != nil {
+		s.mu.RLock()
+		enabled := client.screenRecoveryLocked()
+		s.mu.RUnlock()
+		// The dispatcher's session ownership check also applies to this request.
+		if enabled {
+			if aux := sess.AuxVideo(); aux != nil && aux.HasDownlink() {
+				sent := aux.RequestKeyframeFromSIP("client-screen-stall")
+				log.Printf("screen_recovery session=%s sent=%v", sessionID, sent)
+			}
+			return
+		}
+	}
 	action := sess.SendBrowserRecoveryToAsterisk("ws-request_keyframe")
 	log.Printf("📈 request_keyframe_handled session=%s action=%s", sessionID, action)
 }
@@ -262,4 +304,10 @@ func (s *Server) handleWSSwitchKeyframeRequest(client *WSClient, msg WSMessage) 
 		return
 	}
 	sess.HandleSwitchKeyframeRequest(time.Now())
+}
+
+// Caller holds Server.mu. A capability on a previous registration is not sufficient.
+func (c *WSClient) screenRecoveryLocked() bool {
+	return c != nil && (c.agentOnly || c.agentDeviceOnly) && !c.publicOnly &&
+		c.trunkResolved && c.resolvedTrunkID > 0 && c.multiVideo && c.screenRecoveryV1
 }

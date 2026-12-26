@@ -8,7 +8,7 @@ param(
 
   [string]$Dsn = $env:DB_DSN,
   [string]$Dir,
-  [string]$GooseVersion = 'v3.24.1'
+  [string]$GooseVersion = 'v3.30.2'
 )
 
 $ErrorActionPreference = 'Stop'

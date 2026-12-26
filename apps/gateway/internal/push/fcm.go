@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -18,16 +17,41 @@ import (
 )
 
 const (
-	fcmScope   = "https://www.googleapis.com/auth/firebase.messaging"
-	fcmBaseURL = "https://fcm.googleapis.com/v1/projects"
+	fcmScope                    = "https://www.googleapis.com/auth/firebase.messaging"
+	fcmBaseURL                  = "https://fcm.googleapis.com/v1/projects"
+	pushTokenEarlyExpiry        = 60 * time.Second
+	pushHTTPMaxIdleConns        = 64
+	pushHTTPMaxIdleConnsPerHost = 32
+	pushHTTPIdleConnTimeout     = 90 * time.Second
 )
+
+func newPushTokenSource(src oauth2.TokenSource) oauth2.TokenSource {
+	return oauth2.ReuseTokenSourceWithExpiry(nil, src, pushTokenEarlyExpiry)
+}
+
+func newPushHTTPTransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.MaxIdleConns = pushHTTPMaxIdleConns
+	tr.MaxIdleConnsPerHost = pushHTTPMaxIdleConnsPerHost
+	tr.IdleConnTimeout = pushHTTPIdleConnTimeout
+	return tr
+}
 
 // FCMSender sends push notifications via Firebase Cloud Messaging HTTP v1 API.
 type FCMSender struct {
 	projectID   string
 	tokenSource oauth2.TokenSource
 	httpClient  *http.Client
-	mu          sync.RWMutex
 }
 
 // NewFCMSender creates an FCMSender from a service account JSON file.
@@ -46,8 +70,11 @@ func NewFCMSender(credentialsFile, projectID string) (*FCMSender, error) {
 
 	return &FCMSender{
 		projectID:   projectID,
-		tokenSource: oauth2.ReuseTokenSource(nil, ts),
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
+		tokenSource: newPushTokenSource(ts),
+		httpClient: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: newPushHTTPTransport(),
+		},
 	}, nil
 }
 
@@ -84,13 +111,19 @@ func (s *FCMSender) SendDisplayPush(ctx context.Context, token, title, notificat
 	return s.sendPush(ctx, token, title, notificationBody, data, mobileDevice, true)
 }
 
-func (s *FCMSender) sendPush(ctx context.Context, token, title, notificationBody string, data map[string]string, mobileDevice string, forceNotification bool) (err error) {
-	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "push_fcm")
-	defer func() { telemetry.EndDependency(ctx, span, "push_fcm", started, err) }()
-	url := fmt.Sprintf("%s/%s/messages:send", fcmBaseURL, s.projectID)
+func (s *FCMSender) sendPush(ctx context.Context, token, title, notificationBody string, data map[string]string, mobileDevice string, forceNotification bool) error {
+	return s.send(ctx, buildFCMPayload(token, title, notificationBody, data, mobileDevice, forceNotification))
+}
 
-	payload := buildFCMPayload(token, title, notificationBody, data, mobileDevice, forceNotification)
+// SendDataPush sends an Android data-only message with its own priority and TTL.
+func (s *FCMSender) SendDataPush(ctx context.Context, token string, data map[string]string, options DataPushOptions) error {
+	return s.send(ctx, buildFCMDataPayload(token, data, options))
+}
+
+func (s *FCMSender) send(ctx context.Context, payload fcmRequest) (err error) {
+	started := time.Now()
+	defer func() { telemetry.LogDependency(ctx, "push_fcm", started, err) }()
+	url := fmt.Sprintf("%s/%s/messages:send", fcmBaseURL, s.projectID)
 
 	requestBody, err := json.Marshal(payload)
 	if err != nil {
@@ -122,6 +155,16 @@ func (s *FCMSender) sendPush(ctx context.Context, token, title, notificationBody
 	}
 
 	return nil
+}
+
+func buildFCMDataPayload(token string, data map[string]string, options DataPushOptions) fcmRequest {
+	return fcmRequest{
+		Message: fcmMessage{
+			Token:   token,
+			Data:    data,
+			Android: &fcmAndroidConfig{Priority: options.Priority, TTL: options.TTL},
+		},
+	}
 }
 
 func buildFCMPayload(token, title, notificationBody string, data map[string]string, mobileDevice string, forceNotification bool) fcmRequest {

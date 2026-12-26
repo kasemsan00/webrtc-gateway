@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"webrtc-sip-gateway/internal/logstore"
+	"webrtc-sip-gateway/internal/push"
 	"webrtc-sip-gateway/internal/session"
 	"webrtc-sip-gateway/internal/sip"
 )
@@ -72,10 +74,12 @@ func isClientAvailableForIncoming(client *WSClient) bool {
 	if client == nil {
 		return false
 	}
+	// A multi-call client (agent, or a /ws phone that opted into call waiting)
+	// is offered a new call while busy; only "unavailable" turns it away.
 	if normalizeClientAvailability(client.availability) != clientAvailabilityIdle {
-		return client.isAgentPresence() && client.multiCall && normalizeClientAvailability(client.availability) != clientAvailabilityUnavailable
+		return client.multiCall && normalizeClientAvailability(client.availability) != clientAvailabilityUnavailable
 	}
-	if client.isAgentPresence() && client.multiCall {
+	if client.multiCall {
 		return true
 	}
 	return !isBusyCallState(client.callState)
@@ -86,15 +90,6 @@ func (s *Server) incomingRingTimeout() time.Duration {
 		return defaultIncomingRingTimeout
 	}
 	return time.Duration(s.config.IncomingRingTimeoutSeconds) * time.Second
-}
-
-func (s *Server) incrementIncomingCounter(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.incomingCounters == nil {
-		s.incomingCounters = make(map[string]int64)
-	}
-	s.incomingCounters[name]++
 }
 
 func (s *Server) rejectIncomingSession(sessionID, statusReason, source string) {
@@ -118,14 +113,24 @@ func (s *Server) rejectIncomingSession(sessionID, statusReason, source string) {
 		statusCode = 480
 	}
 	s.logTerminalAction(sess, source, statusCode, statusReason, "gateway")
+	s.rejectAndCloseIncoming(sess, statusReason)
+}
+
+// Only for terminal paths which always remove the pending call. The SIP
+// layer normally saves the final snapshot. If the transport failed, save
+// the local decision before deleting the session and keep the error visible.
+func (s *Server) rejectAndCloseIncoming(sess *session.Session, reason string) {
 	if s.sipMaker != nil {
-		if err := s.sipMaker.RejectCall(sess, statusReason); err != nil {
-			log.Printf("⚠️ Failed to reject incoming session %s reason=%s: %v", sessionID, statusReason, err)
+		if err := s.sipMaker.RejectCall(sess, reason); err != nil {
+			log.Printf("⚠️ Failed to reject incoming session %s reason=%s: %v", sess.ID, reason, err)
 		}
-	} else {
-		sess.UpdateState(session.StateEnded)
 	}
-	s.sessionMgr.DeleteSession(sessionID)
+	if sess.GetState() != session.StateEnded {
+		sess.UpdateState(session.StateEnded)
+		s.logSessionSnapshot(context.Background(), sess, "sip_reject_failed")
+		sess.ClearIncomingInvite()
+	}
+	s.sessionMgr.DeleteSession(sess.ID)
 }
 
 func (s *Server) incomingTargetTrunkIDs(trunkID int64) map[int64]struct{} {
@@ -181,26 +186,88 @@ func trunkStoredFcmToken(trunk *sip.Trunk) string {
 	return strings.TrimSpace(*trunk.FcmToken)
 }
 
-func (s *Server) hasIncomingPushTarget(trunkID int64) bool {
-	if s.config.IncomingOfflinePolicy != "" && s.config.IncomingOfflinePolicy != incomingOfflinePolicyPush480 {
-		return false
-	}
-	if s.pushService == nil || s.trunkManager == nil || trunkID <= 0 {
-		return false
-	}
-	for id := range s.incomingTargetTrunkIDs(trunkID) {
-		if s.trunkHasIncomingPushTarget(id) {
-			return true
-		}
-	}
-	return false
+type batchTrunkLoader interface {
+	GetTrunksByIDsFromDB(ctx context.Context, trunkIDs []int64) ([]*sip.Trunk, error)
 }
 
-func (s *Server) trunkHasIncomingPushTarget(trunkID int64) bool {
+type ramBatchTrunkLoader interface {
+	GetTrunksByIDsFromRAM(trunkIDs []int64) ([]*sip.Trunk, []int64)
+}
+
+func (s *Server) loadTrunksByIDSliceFromDB(ctx context.Context, ids []int64, logContext, sessionID string) []*sip.Trunk {
+	if s.trunkManager == nil || len(ids) == 0 {
+		return nil
+	}
+	if batchLoader, ok := s.trunkManager.(batchTrunkLoader); ok {
+		trunks, err := batchLoader.GetTrunksByIDsFromDB(ctx, ids)
+		if err != nil {
+			if logContext != "" {
+				log.Printf("🔔 [Push] Skip %s: failed to batch-load trunks from DB (sessionID=%s trunkIDs=%v err=%v)", logContext, sessionID, ids, err)
+			}
+			return nil
+		}
+		return trunks
+	}
+
+	trunks := make([]*sip.Trunk, 0, len(ids))
+	for _, id := range ids {
+		trunk, err := s.trunkManager.GetTrunkByIDFromDB(ctx, id)
+		if err != nil {
+			if logContext != "" {
+				log.Printf("🔔 [Push] Skip %s: failed to load trunk from DB (sessionID=%s trunkID=%d err=%v)", logContext, sessionID, id, err)
+			}
+			continue
+		}
+		if trunk != nil {
+			trunks = append(trunks, trunk)
+		}
+	}
+	return trunks
+}
+
+func (s *Server) loadTrunksByIDsForPush(targetIDs map[int64]struct{}, logContext, sessionID string) []*sip.Trunk {
+	if s.trunkManager == nil || len(targetIDs) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(targetIDs))
+	for id := range targetIDs {
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+
+	var found []*sip.Trunk
+	dbIDs := ids
+	if s.gatewayConfig.SingleInstance {
+		if ramLoader, ok := s.trunkManager.(ramBatchTrunkLoader); ok {
+			found, dbIDs = ramLoader.GetTrunksByIDsFromRAM(ids)
+			if len(dbIDs) == 0 {
+				return found
+			}
+		}
+	}
+
 	lookupCtx, cancel := context.WithTimeout(context.Background(), incomingPushTrunkLookupTimeout)
 	defer cancel()
-	trunk, err := s.trunkManager.GetTrunkByIDFromDB(lookupCtx, trunkID)
-	if err != nil || trunk == nil {
+	fromDB := s.loadTrunksByIDSliceFromDB(lookupCtx, dbIDs, logContext, sessionID)
+	if len(found) == 0 {
+		return fromDB
+	}
+	if len(fromDB) == 0 {
+		return found
+	}
+	combined := make([]*sip.Trunk, 0, len(found)+len(fromDB))
+	combined = append(combined, found...)
+	combined = append(combined, fromDB...)
+	return combined
+}
+
+func (s *Server) trunkHasIncomingPushTargetRecord(trunk *sip.Trunk) bool {
+	if trunk == nil || s.pushService == nil {
 		return false
 	}
 	if trunkStoredFcmToken(trunk) != "" {
@@ -208,6 +275,27 @@ func (s *Server) trunkHasIncomingPushTarget(trunkID int64) bool {
 	}
 	route := selectIncomingPushRoute(trunk, s.pushService.CanSendAPNS(), s.config.TrunkPNAppID)
 	return route.SendFCM || route.SendAPNS
+}
+
+func (s *Server) findIncomingPushTargetTrunks(trunkID int64) ([]*sip.Trunk, bool) {
+	if s.config.IncomingOfflinePolicy != "" && s.config.IncomingOfflinePolicy != incomingOfflinePolicyPush480 {
+		return nil, false
+	}
+	if s.pushService == nil || s.trunkManager == nil || trunkID <= 0 {
+		return nil, false
+	}
+	trunks := s.loadTrunksByIDsForPush(s.incomingTargetTrunkIDs(trunkID), "", "")
+	for _, trunk := range trunks {
+		if s.trunkHasIncomingPushTargetRecord(trunk) {
+			return trunks, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) hasIncomingPushTarget(trunkID int64) bool {
+	_, ok := s.findIncomingPushTargetTrunks(trunkID)
+	return ok
 }
 
 func trunkHasFCMPushTarget(trunk *sip.Trunk) bool {
@@ -276,27 +364,88 @@ func (s *Server) incomingSessionHasVideo(sessionID string) bool {
 	return hasActiveVideoMedia(string(inviteBody))
 }
 
-func (s *Server) dispatchIncomingPush(sessionID, from, to string, trunkID int64, hasVideo bool) {
+// incomingPushRecord is what call_ended needs about a call that was pushed to a phone.
+type incomingPushRecord struct {
+	from      string
+	to        string
+	trunkID   int64
+	startedAt time.Time
+}
+
+// dispatchCallEndedPush tells the phones pushed about sessionID that it stopped ringing, so they
+// stop ringing without a WebSocket and can record a missed call. winner is the client that answered,
+// if any. Only calls that got an incoming push get one, and at most once.
+func (s *Server) dispatchCallEndedPush(sessionID, reason string, winner *WSClient) {
 	if s.pushService == nil || s.trunkManager == nil {
 		return
 	}
-	targetIDs := s.incomingTargetTrunkIDs(trunkID)
+	value, ok := s.incomingPushes.LoadAndDelete(sessionID)
+	if !ok {
+		return
+	}
+	record := value.(incomingPushRecord)
+	var winnerTrunkID int64
+	if winner != nil {
+		s.mu.RLock()
+		winnerTrunkID = winner.resolvedTrunkID
+		s.mu.RUnlock()
+	}
+	ended := push.CallEnded{SessionID: sessionID, From: record.from, To: record.to, Reason: reason, StartedAt: record.startedAt}
+	targetIDs := s.incomingTargetTrunkIDs(record.trunkID)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("🔔 [Push] call_ended push panic recovered: sessionID=%s panic=%v", sessionID, r)
+			}
+		}()
+		trunks := s.loadTrunksByIDsForPush(targetIDs, "call_ended push", sessionID)
+		for _, trunk := range trunks {
+			if trunk == nil {
+				continue
+			}
+			id := trunk.ID
+			if token := trunkStoredFcmToken(trunk); token != "" {
+				// A stored token is one device, and that device answered.
+				if id != winnerTrunkID {
+					s.pushService.NotifyCallEndedFCMToken(token, ended)
+				}
+				continue
+			}
+			if selectIncomingPushRoute(trunk, s.pushService.CanSendAPNS(), s.config.TrunkPNAppID).SendFCM {
+				s.pushService.NotifyCallEnded(*trunk.NotifyUserID, ended)
+			}
+		}
+	}()
+}
+
+func (s *Server) dispatchIncomingPush(sessionID, from, to string, trunkID int64, hasVideo bool, preloadedTrunks ...*sip.Trunk) {
+	if s.pushService == nil || s.trunkManager == nil {
+		return
+	}
+	s.incomingPushes.Store(sessionID, incomingPushRecord{from: from, to: to, trunkID: trunkID, startedAt: time.Now()})
+	var targetIDs map[int64]struct{}
+	if len(preloadedTrunks) == 0 {
+		targetIDs = s.incomingTargetTrunkIDs(trunkID)
+	}
+	trunksSnapshot := preloadedTrunks
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				log.Printf("🔔 [Push] Incoming call push panic recovered: sessionID=%s trunkID=%d panic=%v", sessionID, trunkID, r)
 			}
 		}()
-		lookupCtx, cancel := context.WithTimeout(context.Background(), incomingPushTrunkLookupTimeout)
-		defer cancel()
+
+		trunks := trunksSnapshot
+		if len(trunks) == 0 {
+			trunks = s.loadTrunksByIDsForPush(targetIDs, "incoming call push", sessionID)
+		}
 
 		dispatched := false
-		for id := range targetIDs {
-			trunk, err := s.trunkManager.GetTrunkByIDFromDB(lookupCtx, id)
-			if err != nil {
-				log.Printf("🔔 [Push] Skip incoming call push: failed to load trunk from DB (sessionID=%s trunkID=%d err=%v)", sessionID, id, err)
+		for _, trunk := range trunks {
+			if trunk == nil {
 				continue
 			}
+			id := trunk.ID
 			if token := trunkStoredFcmToken(trunk); token != "" {
 				log.Printf("🔔 [Push] Dispatch incoming call stored FCM: sessionID=%s trunkID=%d", sessionID, id)
 				s.pushService.NotifyIncomingCallFCMToken(token, sessionID, from, to, hasVideo)
@@ -332,6 +481,8 @@ func (s *Server) startIncomingRingTimeout(sessionID string, trunkID int64) {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		<-timer.C
+		// Every pushed call gets this timer, so answered and declined calls do not stay in the map.
+		defer s.incomingPushes.Delete(sessionID)
 
 		if s.sessionMgr == nil {
 			return
@@ -344,19 +495,11 @@ func (s *Server) startIncomingRingTimeout(sessionID string, trunkID int64) {
 			return
 		}
 		log.Printf("⏱️ Incoming call timed out: sessionID=%s trunkID=%d timeout=%s", sessionID, trunkID, timeout)
-		s.incrementIncomingCounter("incoming_no_answer")
 		s.logTerminalAction(sess, "timeout", 480, "no_answer", "gateway")
 		if trunkID > 0 {
 			s.NotifyIncomingCancel(sessionID, trunkID, "no_answer")
 		}
-		if s.sipMaker != nil {
-			if err := s.sipMaker.RejectCall(sess, "no_answer"); err != nil {
-				log.Printf("⚠️ Failed to reject incoming timeout session %s: %v", sessionID, err)
-			}
-		} else {
-			sess.UpdateState(session.StateEnded)
-		}
-		s.sessionMgr.DeleteSession(sessionID)
+		s.rejectAndCloseIncoming(sess, "no_answer")
 	}()
 }
 
@@ -411,12 +554,12 @@ func (s *Server) NotifyIncomingCall(sessionID, from, to string, trunkID int64) {
 			})
 			log.Printf("📲 Sent incoming call notification to resolved client (sessionID=%s trunkID=%d)", sessionID, client.resolvedTrunkID)
 		}
-		s.incrementIncomingCounter("incoming_presented")
 		// A connected phone still needs FCM to bring the app forward and answer.
 		// Desktop /ws-agent stays websocket-only while that client is live.
-		if (s.isAgentDeviceTrunk(trunkID) || !s.isAgentPresenceTrunk(trunkID)) && s.hasIncomingPushTarget(trunkID) {
-			s.incrementIncomingCounter("incoming_push_wait")
-			s.dispatchIncomingPush(sessionID, from, to, trunkID, hasVideo)
+		if s.isAgentDeviceTrunk(trunkID) || !s.isAgentPresenceTrunk(trunkID) {
+			if pushTrunks, ok := s.findIncomingPushTargetTrunks(trunkID); ok {
+				s.dispatchIncomingPush(sessionID, from, to, trunkID, hasVideo, pushTrunks...)
+			}
 		}
 		s.startIncomingRingTimeout(sessionID, trunkID)
 		log.Printf("📲 Incoming fanout summary: sessionID=%s trunkID=%d recipients=%d recipientSessionIDs=%v filtered=%d total=%d", sessionID, trunkID, len(idleClients), recipientSessionIDs, totalConnections-len(idleClients), totalConnections)
@@ -425,12 +568,9 @@ func (s *Server) NotifyIncomingCall(sessionID, from, to string, trunkID int64) {
 
 	if matchingClients > 0 {
 		reason := "busy"
-		counter := "incoming_busy"
 		if busyClients == 0 && unavailableClients > 0 {
 			reason = "unavailable"
-			counter = "incoming_unavailable"
 		}
-		s.incrementIncomingCounter(counter)
 		log.Printf("📲 Incoming admission rejected: sessionID=%s trunkID=%d reason=%s matching=%d busy=%d unavailable=%d", sessionID, trunkID, reason, matchingClients, busyClients, unavailableClients)
 		s.rejectIncomingSession(sessionID, reason, reason)
 		return
@@ -440,14 +580,12 @@ func (s *Server) NotifyIncomingCall(sessionID, from, to string, trunkID int64) {
 		log.Printf("⚠️ No WebSocket clients connected for incoming call notification")
 	}
 
-	if s.hasIncomingPushTarget(trunkID) {
-		s.incrementIncomingCounter("incoming_push_wait")
-		s.dispatchIncomingPush(sessionID, from, to, trunkID, hasVideo)
+	if pushTrunks, ok := s.findIncomingPushTargetTrunks(trunkID); ok {
+		s.dispatchIncomingPush(sessionID, from, to, trunkID, hasVideo, pushTrunks...)
 		s.startIncomingRingTimeout(sessionID, trunkID)
 		return
 	}
 
-	s.incrementIncomingCounter("incoming_offline")
 	log.Printf("📲 Incoming admission rejected: sessionID=%s trunkID=%d reason=offline_no_push", sessionID, trunkID)
 	s.rejectIncomingSession(sessionID, "offline", "offline")
 }
@@ -455,10 +593,12 @@ func (s *Server) NotifyIncomingCall(sessionID, from, to string, trunkID int64) {
 // NotifyIncomingCancel notifies connected WebSocket clients that an incoming call was cancelled by caller.
 func (s *Server) NotifyIncomingCancel(sessionID string, trunkID int64, reason string) {
 	s.fanoutIncomingCancel(sessionID, trunkID, reason, nil)
+	s.dispatchCallEndedPush(sessionID, reason, nil)
 }
 
 func (s *Server) notifyIncomingAnsweredElsewhere(sessionID string, trunkID int64, winner *WSClient) {
 	s.fanoutIncomingCancel(sessionID, trunkID, incomingCancelAnsweredElsewhere, winner)
+	s.dispatchCallEndedPush(sessionID, incomingCancelAnsweredElsewhere, winner)
 }
 
 func (s *Server) sendIncomingAnsweredElsewhere(client *WSClient, sessionID string) {
@@ -558,7 +698,7 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 	if client.sessionID == msg.SessionID {
 		if sess, ok := s.sessionMgr.GetSession(client.sessionID); ok {
 			webrtcSessionFound = true
-			if sess.PeerConnection != nil {
+			if sess.HasPeerConnection() {
 				webrtcSess = sess
 				webrtcPeerConnectionReady = true
 				log.Printf("📞 Incoming session already owns client's WebRTC session: %s", webrtcSess.ID)
@@ -567,7 +707,7 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 	} else if client.sessionID != "" {
 		if sess, ok := s.sessionMgr.GetSession(client.sessionID); ok {
 			webrtcSessionFound = true
-			if sess.PeerConnection != nil {
+			if sess.HasPeerConnection() {
 				webrtcSess = sess
 				webrtcPeerConnectionReady = true
 				log.Printf("📞 Found client's WebRTC session: %s", webrtcSess.ID)
@@ -603,7 +743,7 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 		return
 	}
 
-	if !incomingSess.TryBeginTerminalAction("accept") {
+	if !incomingSess.TryBeginIncomingTerminalAction("accept") {
 		if s.incomingClaimedByOther(incomingSess, client) {
 			s.sendIncomingAnsweredElsewhere(client, msg.SessionID)
 			return
@@ -664,70 +804,87 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 		s.notifyWSClientChanged("updated", client)
 	}
 
-	// Accept the incoming call
-	acceptError := false
-	if s.sipMaker != nil {
-		if err := s.sipMaker.AcceptCall(callSession); err != nil {
-			log.Printf("⚠️ AcceptCall error (call may still work via retransmission): %v", err)
-			// Don't return - the call might still work
-			// The 200 OK might have been sent despite the error (e.g., "transaction terminated")
-			// We'll still send the state update so browser knows the correct session ID
-			acceptError = true
-		}
-	}
-
-	s.logSessionSnapshot(ctx, callSession, "")
-
-	// Delete the old incoming session (even if AcceptCall reported error, call may work)
-	// webrtcSess is non-nil here (early return above if missing).
-	if incomingSessionID != webrtcSess.ID {
-		log.Printf("🗑️ Deleting old incoming session: %s", incomingSessionID)
-		s.sessionMgr.DeleteSession(incomingSessionID)
-	}
-
-	// ALWAYS send state update with the CORRECT session ID
-	// This ensures browser uses the right session for hangup
-	response := WSMessage{
-		Type:      "state",
-		SessionID: callSession.ID,
-		State:     "active", // Assume active - dialog state will be set from ACK
-	}
-	s.sendWSMessage(client, response)
-
-	if acceptError {
-		log.Printf("⚠️ Call accepted with warning, using session: %s (dialog state will be set from ACK)", callSession.ID)
-		s.logEvent(&logstore.Event{
-			Timestamp: time.Now(),
-			SessionID: callSession.ID,
-			Category:  "ws",
-			Name:      "ws_incoming_action_result",
-			Data: map[string]interface{}{
-				"incomingAction": "sending_accept",
-				"result":         "accepted_with_warning",
-				"sessionId":      callSession.ID,
-			},
-		})
-	} else {
-		log.Printf("✅ Call accepted, using session: %s", callSession.ID)
-		s.logEvent(&logstore.Event{
-			Timestamp: time.Now(),
-			SessionID: callSession.ID,
-			Category:  "ws",
-			Name:      "ws_incoming_action_result",
-			Data: map[string]interface{}{
-				"incomingAction": "sending_accept",
-				"result":         "accepted",
-				"sessionId":      callSession.ID,
-			},
-		})
-	}
-	callSession.ClearTerminalAction()
 	if trunkID <= 0 {
 		trunkID = client.resolvedTrunkID
 	}
+	// The SIP layer already handles non-fatal retransmission warnings.
+	// A failed answer must never signal "active" or "answered_elsewhere".
+	var acceptErr error
+	if s.sipMaker == nil {
+		acceptErr = fmt.Errorf("SIP service unavailable")
+	} else {
+		acceptErr = s.sipMaker.AcceptCall(callSession)
+	}
+	if acceptErr != nil {
+		s.finishFailedIncomingAccept(client, incomingSess, callSession, trunkID, acceptErr)
+		return
+	}
+
+	s.upsertSessionDirectory(ctx, callSession.ID)
+	if incomingSessionID != callSession.ID {
+		s.sessionMgr.DeleteSession(incomingSessionID)
+	}
+	s.sendWSMessage(client, WSMessage{
+		Type: "state", SessionID: callSession.ID, State: string(session.StateActive),
+	})
+	s.logEvent(&logstore.Event{
+		Timestamp: time.Now(),
+		SessionID: callSession.ID,
+		Category:  "ws",
+		Name:      "ws_incoming_action_result",
+		Data: map[string]interface{}{
+			"incomingAction": "sending_accept",
+			"result":         "accepted",
+			"sessionId":      callSession.ID,
+		},
+	})
+	callSession.ClearTerminalAction()
 	s.notifyIncomingAnsweredElsewhere(incomingSessionID, trunkID, client)
-	s.incrementIncomingCounter("incoming_accepted")
 	s.kickBridgedCallerUplinkOnAccept(callSession)
+}
+
+// finishFailedIncomingAccept owns cleanup once "accept" has won the
+// terminal guard. The CANCEL callback cannot claim the same INVITE.
+func (s *Server) finishFailedIncomingAccept(client *WSClient, incoming, call *session.Session, trunkID int64, err error) {
+	reason, endReason := "failed", "sip_accept_failed"
+	if sip.IsTransactionCanceled(err) {
+		reason, endReason = "caller_cancelled", "sip_cancel_received"
+	}
+	log.Printf("[Accept] session=%s reason=%s: %v", call.ID, reason, err)
+	s.logEvent(&logstore.Event{
+		Timestamp: time.Now(),
+		SessionID: call.ID,
+		Category:  "ws",
+		Name:      "ws_incoming_action_result",
+		Data: map[string]interface{}{
+			"incomingAction": "sending_accept",
+			"result":         "failed",
+			"reason":         reason,
+			"sessionId":      call.ID,
+		},
+	})
+	end := func(sess *session.Session) {
+		sess.SetDecision(reason)
+		if reason == "failed" {
+			sess.SetEndReason(reason)
+		}
+		sess.UpdateState(session.StateEnded)
+		sess.ClearIncomingInvite()
+		s.logSessionSnapshot(context.Background(), sess, endReason)
+	}
+	if incoming.ID != call.ID {
+		end(incoming)
+	}
+	end(call)
+	s.NotifyIncomingCancel(incoming.ID, trunkID, reason)
+	s.sendWSMessage(client, WSMessage{Type: "state", SessionID: call.ID, State: string(session.StateEnded)})
+	s.unbindClientSession(client, call.ID)
+	// The transferred session owns the same account reference.
+	s.releaseSessionAccount(call)
+	if incoming.ID != call.ID {
+		s.sessionMgr.DeleteSession(incoming.ID)
+	}
+	s.sessionMgr.DeleteSession(call.ID)
 }
 
 type periodicPLIRestarter interface {
@@ -780,7 +937,6 @@ func (s *Server) handleWSReject(client *WSClient, msg WSMessage) {
 		return
 	}
 
-	ctx := context.Background()
 	s.logEvent(&logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
@@ -814,10 +970,7 @@ func (s *Server) handleWSReject(client *WSClient, msg WSMessage) {
 	s.logTerminalAction(sess, "reject", statusCode, reason, "client:"+reasonSource)
 
 	// Decrement public account refcount if applicable (before deleting session)
-	authMode, accountKey, _, _, _, _, _ := sess.GetSIPAuthContext()
-	if authMode == "public" && accountKey != "" && s.publicRegistry != nil {
-		s.publicRegistry.DecrementRefCount(accountKey)
-	}
+	s.releasePublicAccountRef(sess)
 
 	// Reject the incoming call
 	if s.sipMaker != nil {
@@ -856,8 +1009,7 @@ func (s *Server) handleWSReject(client *WSClient, msg WSMessage) {
 				return
 			}
 		} else {
-			log.Printf("✅ [Reject] SIP reject sent successfully (session=%s, reason=%s, source=%s)", msg.SessionID, reason, reasonSource)
-			s.incrementIncomingCounter("incoming_rejected")
+			log.Printf("✅ [Reject] Incoming rejection completed (session=%s, reason=%s, source=%s)", msg.SessionID, reason, reasonSource)
 			s.logEvent(&logstore.Event{
 				Timestamp: time.Now(),
 				SessionID: sess.ID,
@@ -880,7 +1032,6 @@ func (s *Server) handleWSReject(client *WSClient, msg WSMessage) {
 	// Delete session
 	s.clearPendingIncoming(msg.SessionID)
 	s.sessionMgr.DeleteSession(msg.SessionID)
-	s.logSessionSnapshot(ctx, sess, "ws_reject")
 
 	// Send state update
 	response := WSMessage{

@@ -63,7 +63,12 @@ func (s *Server) NotifySessionStateWithReason(sessionID string, state session.Se
 		State:     string(state),
 		Reason:    reason,
 	}
-	log.Printf("[%s] 📡 WS call-progress type=state state=%s reason=%s", sessionID, state, reason)
+	if state == session.StateEnded && s.sessionMgr != nil {
+		if sess, ok := s.sessionMgr.GetSession(sessionID); ok {
+			msg.EndReason = sess.GetEndReason()
+		}
+	}
+	log.Printf("[%s] 📡 WS call-progress type=state state=%s reason=%s endReason=%s", sessionID, state, reason, msg.EndReason)
 	for _, client := range targets {
 		s.sendWSMessage(client, msg)
 		if state == session.StateEnded {
@@ -111,6 +116,15 @@ func (s *Server) NotifyRemoteMedia(sessionID, kind, direction, state string) {
 		Direction: direction,
 		State:     state,
 	})
+}
+
+// NotifyRemoteHold tells the call's client that the SIP far end held or resumed it.
+func (s *Server) NotifyRemoteHold(sessionID string, held bool) {
+	targets, _, _ := s.selectSIPMessageTargets(sessionID)
+	for _, client := range targets {
+		value := held
+		s.sendWSMessage(client, WSMessage{Type: "remote_hold", SessionID: sessionID, Held: &value})
+	}
 }
 
 func (s *Server) NotifyMidCallRenegotiation(sessionID string, renegotiation session.MidCallRenegotiationSnapshot, validation session.MidCallSDPValidation) {
@@ -326,51 +340,21 @@ func (s *Server) findBridgedAgentSession(publicSess *session.Session) *session.S
 	if found := s.findAgentChatSession(publicSess.ChatMessageDestination()); found != nil && found.ID != publicSess.ID {
 		return found
 	}
-	_, pubFrom, _, _ := publicSess.GetCallInfo()
-	pubUser := sipURIUsername(pubFrom)
-	if pubUser == "" {
+	if dir, _, _, _ := publicSess.GetCallInfo(); strings.EqualFold(strings.TrimSpace(dir), "inbound") {
 		return nil
 	}
-	for _, sess := range s.sessionMgr.ListSessions() {
-		if sess == nil || sess.ID == publicSess.ID || sess.GetState() == session.StateEnded {
-			continue
-		}
-		dir, fromField, _, _ := sess.GetCallInfo()
-		if !strings.EqualFold(strings.TrimSpace(dir), "inbound") {
-			continue
-		}
-		if sipURIUsername(fromField) == pubUser {
-			return sess
-		}
-	}
-	return nil
+	return session.FindBridgedGatewayPeer(s.sessionMgr.ListSessions(), publicSess)
 }
 
 func (s *Server) findBridgedPublicSession(agentSess *session.Session) *session.Session {
 	if agentSess == nil || s.sessionMgr == nil {
 		return nil
 	}
-	dir, fromField, _, _ := agentSess.GetCallInfo()
+	dir, _, _, _ := agentSess.GetCallInfo()
 	if !strings.EqualFold(strings.TrimSpace(dir), "inbound") {
 		return nil
 	}
-	caller := sipURIUsername(fromField)
-	if caller == "" {
-		return nil
-	}
-	for _, sess := range s.sessionMgr.ListSessions() {
-		if sess == nil || sess.ID == agentSess.ID || sess.GetState() == session.StateEnded {
-			continue
-		}
-		pubDir, pubFrom, _, _ := sess.GetCallInfo()
-		if !strings.EqualFold(strings.TrimSpace(pubDir), "outbound") {
-			continue
-		}
-		if sipURIUsername(pubFrom) == caller {
-			return sess
-		}
-	}
-	return nil
+	return session.FindBridgedGatewayPeer(s.sessionMgr.ListSessions(), agentSess)
 }
 
 func (s *Server) relayChatToSession(agentSess *session.Session, from, body, contentType string) bool {

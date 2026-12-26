@@ -20,6 +20,9 @@ func iceCallbackIsForCurrentPeerConnection(current, eventPC *webrtc.PeerConnecti
 // until SetRemoteDescription has run. Android recreates its PC and can trickle
 // ICE before renegotiate_answer arrives.
 func (s *Session) AddRemoteICECandidate(candidate webrtc.ICECandidateInit) (queued bool, err error) {
+	if s == nil {
+		return false, fmt.Errorf("session is nil")
+	}
 	s.mu.RLock()
 	pc := s.PeerConnection
 	s.mu.RUnlock()
@@ -48,6 +51,22 @@ func (s *Session) AddRemoteICECandidate(candidate webrtc.ICECandidateInit) (queu
 	s.mu.Unlock()
 	fmt.Printf("[%s] 🧊 Remote ICE candidate queued until remote description (%d queued)\n", s.ID, queuedCount)
 	return true, nil
+}
+
+// FlushPendingRemoteICE applies any early trickled remote ICE candidates
+// queued before SetRemoteDescription completed on the current PeerConnection.
+// Returns the number of queued candidates dequeued for application.
+func (s *Session) FlushPendingRemoteICE() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	pc := s.PeerConnection
+	s.mu.RUnlock()
+	if pc == nil || pc.RemoteDescription() == nil {
+		return 0
+	}
+	return s.flushPendingRemoteICE(pc)
 }
 
 func (s *Session) flushPendingRemoteICE(pc *webrtc.PeerConnection) int {
@@ -130,6 +149,9 @@ func (s *Session) HasOutboundInviteStarted() bool {
 }
 
 func logICECandidatePairDiagnostics(sessionID string, pc *webrtc.PeerConnection, trigger string) {
+	if pc == nil {
+		return
+	}
 	stats := pc.GetStats()
 	var selectedPair *webrtc.ICECandidatePairStats
 	candidates := make(map[string]webrtc.ICECandidateStats)

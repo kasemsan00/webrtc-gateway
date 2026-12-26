@@ -55,19 +55,29 @@ func generateSSRC() uint32 {
 
 // Session represents a WebRTC-SIP call session with audio and video support
 type Session struct {
-	ID             string                      `json:"id"`
-	PeerConnection *webrtc.PeerConnection      `json:"-"`
-	AudioTrack     *webrtc.TrackLocalStaticRTP `json:"-"`
-	VideoTrack     *webrtc.TrackLocalStaticRTP `json:"-"`
+	path                       mediaPath
+	audioPaceTS, audioPaceSSRC uint32 // under audioEgressMu
+	incident                   incidentState
+	clientInfo                 ClientInfo
+	pinnedRTP                  string
+	directAVPMux               bool
+	k2VideoRecovery            atomic.Bool
+	fastDialDestination        string
+	fastDialCommitted          bool
+	initialTrickle             chan webrtc.ICECandidateInit
+	ID                         string                 `json:"id"`
+	PeerConnection             *webrtc.PeerConnection `json:"-"`
+	AudioTrack                 AudioEgressTrack       `json:"-"`
+	VideoTrack                 VideoEgressTrack       `json:"-"`
 	// Make-before-break @switch: the previous WebRTC PC stays up until the
 	// replacement ICE-connects so the client keeps last-frame video and audio.
-	legacyPeerConnection *webrtc.PeerConnection      `json:"-"`
-	legacyAudioTrack     *webrtc.TrackLocalStaticRTP `json:"-"`
-	legacyVideoTrack     *webrtc.TrackLocalStaticRTP `json:"-"`
-	RTPConn              *net.UDPConn                `json:"-"`
-	VideoRTPConn         *net.UDPConn                `json:"-"`
-	AudioRTCPConn        *net.UDPConn                `json:"-"` // Dedicated RTCP port for audio (RTP+1)
-	VideoRTCPConn        *net.UDPConn                `json:"-"` // Dedicated RTCP port for video (RTP+1)
+	legacyPeerConnection *webrtc.PeerConnection `json:"-"`
+	legacyAudioTrack     AudioEgressTrack       `json:"-"`
+	legacyVideoTrack     VideoEgressTrack       `json:"-"`
+	RTPConn              *net.UDPConn           `json:"-"`
+	VideoRTPConn         *net.UDPConn           `json:"-"`
+	AudioRTCPConn        *net.UDPConn           `json:"-"` // Dedicated RTCP port for audio (RTP+1)
+	VideoRTCPConn        *net.UDPConn           `json:"-"` // Dedicated RTCP port for video (RTP+1)
 	// mediaForwardReady is set after ResetMediaState and RTP listeners are bound.
 	// OnTrack can fire before MakeCall/AcceptCall finishes that setup.
 	mediaForwardReady bool         `json:"-"`
@@ -87,7 +97,9 @@ type Session struct {
 	// not receiving yet, so remote-ssrc-learn must not treat it as fresh.
 	remoteVideoSSRCLearnedAt time.Time `json:"-"`
 	// When SIP video dest first became reachable (200 OK / first RTP dest).
-	sipVideoDestReadyAt time.Time `json:"-"`
+	insights            videoInsights `json:"-"`
+	firstVideoDest      chan struct{} `json:"-"`
+	sipVideoDestReadyAt time.Time     `json:"-"`
 	// Queue-bridged callee answered after this outbound session already sent
 	// an auto-200 IDR. A new WebRTC→SIP IDR is required so the late joiner
 	// is not stuck on P-frames.
@@ -117,27 +129,26 @@ type Session struct {
 	ICEUfrag string `json:"-"`
 	ICEPwd   string `json:"-"`
 	// Asterisk RTP endpoints for forwarding WebRTC → Asterisk
-	AsteriskAudioAddr      *net.UDPAddr `json:"-"`
-	AsteriskVideoAddr      *net.UDPAddr `json:"-"`
-	AsteriskVideoRTCPAddr  *net.UDPAddr `json:"-"`
-	VideoRTCPLearnedAt     time.Time    `json:"-"`
-	VideoRTCPSource        string       `json:"-"`
-	VideoFeedbackTransport string       `json:"-"`
-	VideoRTCPFallbackUntil time.Time    `json:"-"`
-	SymmetricRTPTrustUntil time.Time    `json:"-"`
-	PLIBurstUntil          time.Time    `json:"-"`
-	LastSipPLISent         time.Time    `json:"-"`
-	LastSipFIRSent         time.Time    `json:"-"`
-	LastWebRTCPLISent      time.Time    `json:"-"`
-	LastWebRTCFIRSent      time.Time    `json:"-"`
-	LastUplinkKeyframe     time.Time    `json:"-"`
+	AsteriskAudioAddr      *net.UDPAddr              `json:"-"`
+	AsteriskVideoAddr      *net.UDPAddr              `json:"-"`
+	AsteriskVideoRTCPAddr  *net.UDPAddr              `json:"-"`
+	VideoRTCPLearnedAt     time.Time                 `json:"-"`
+	VideoRTCPSource        string                    `json:"-"`
+	VideoFeedbackTransport string                    `json:"-"`
+	VideoRTCPFallbackUntil time.Time                 `json:"-"`
+	SymmetricRTPTrustUntil time.Time                 `json:"-"`
+	LastSipPLISent         time.Time                 `json:"-"`
+	LastSipFIRSent         time.Time                 `json:"-"`
+	LastWebRTCPLISent      time.Time                 `json:"-"`
+	LastWebRTCFIRSent      time.Time                 `json:"-"`
+	writeWebRTCRTCP        func([]rtcp.Packet) error `json:"-"` // nil in production; test hook for WriteRTCP errors
+	LastUplinkKeyframe     time.Time                 `json:"-"`
 	// uplinkIDRAccepted is set when an IDR is handed to the picture hold,
 	// before that packet is written. The hold delays RecordUplinkKeyframe,
 	// and FU-A continuations plus the following P-frames are not keyframes;
 	// without this flag they are dropped and the flush marks one incomplete slice.
 	uplinkIDRAccepted            bool          `json:"-"`
 	uplinkIDRInFlight            bool          `json:"-"`
-	uplinkIDRInFlightTS          uint32        `json:"-"`
 	uplinkIDRCompleteAt          time.Time     `json:"-"`
 	sipKeyframeRequestSeen       bool          `json:"-"`
 	sipKeyframeRequestAt         time.Time     `json:"-"`
@@ -212,12 +223,18 @@ type Session struct {
 	openedVideoSource                     string               `json:"-"`
 	bridgedKeyframeAt                     time.Time            `json:"-"`
 	switchVideoInfoFIRAt                  time.Time            `json:"-"`
+	returnRecoveryUplinkKickAt            time.Time            `json:"-"`
+	returnRecoveryUplinkKicks             int                  `json:"-"`
+	lastClientKeyframeRequestAt           time.Time            `json:"-"`
+	clientKeyframeEpisodeAt               time.Time            `json:"-"`
+	returnPathKickArmed                   bool                 `json:"-"`
 	sipKeyframeRequestMode                string               `json:"-"`
 	sipRTCPFBMinInterval                  time.Duration        `json:"-"`
 	sipRTCPFBGuard                        time.Duration        `json:"-"`
 	sipKeyframeINFO                       func(reason string)  `json:"-"`
 	uplinkVideoPacketSeen                 bool                 `json:"-"`
 	lastUplinkPacketMarker                bool                 `json:"-"`
+	lastUplinkPacketAt                    time.Time            `json:"-"`
 	pendingSIPRTCPKind                    string               `json:"-"`
 	pendingSIPRTCPTrigger                 string               `json:"-"`
 	pendingSIPRTCPForce                   bool                 `json:"-"`
@@ -242,7 +259,6 @@ type Session struct {
 	SwitchVideoGateReservedPackets        int                  `json:"-"`
 	SwitchVideoGateReservedSSRC           uint32               `json:"-"`
 	SwitchVideoGateReservedInjection      bool                 `json:"-"`
-	SwitchVideoGateReleasedAt             time.Time            `json:"-"`
 	SwitchVideoUndersizedIDRPLIScheduled  bool                 `json:"-"`
 	SwitchVideoUndersizedIDRPLIGeneration int                  `json:"-"`
 	SwitchVideoGateStillEmitted           bool                 `json:"-"`
@@ -278,9 +294,8 @@ type Session struct {
 	PendingBrowserKeyframeRequestAt    time.Time `json:"-"`
 	PendingBrowserKeyframeRequestEpoch uint64    `json:"-"`
 	// Cached SPS/PPS for video injection (WebRTC→SIP direction, from browser's encoder)
-	CachedSPS               []byte    `json:"-"`
-	CachedPPS               []byte    `json:"-"`
-	LastSPSPPSInjectionTime time.Time `json:"-"` // Track last SPS/PPS injection for periodic re-injection
+	CachedSPS []byte `json:"-"`
+	CachedPPS []byte `json:"-"`
 	// Chrome packetization-mode 0 sends every IDR slice as its own NAL type 5.
 	// Inject parameter sets once per access unit, and skip that injection when
 	// this access unit already forwarded SPS and PPS. A second in-band copy
@@ -314,45 +329,87 @@ type Session struct {
 	// switchEpochAt is the start of the current source-switch epoch.
 	// Only an IDR whose first slice is forwarded at or after this time
 	// satisfies the switch. Leftover slices of a pre-switch picture do not.
-	switchEpochAt              time.Time         `json:"-"`
-	proactivePLINotBefore      time.Time         `json:"-"`
-	proactivePLIWake           chan struct{}     `json:"-"`
-	proactiveBrowserPLIInitial time.Duration     `json:"-"`
-	proactiveBrowserPLISafety  time.Duration     `json:"-"`
-	sipInfoFIRAt               time.Time         `json:"-"`
-	sipAnswerSDP               []byte            `json:"-"`
-	lastBrowserPLIReason       string            `json:"-"`
-	mode0NeedsIDR              bool              `json:"-"`
-	mode0PLIAt                 time.Time         `json:"-"`
-	uplinkStallSince           time.Time         `json:"-"`
-	uplinkStallReason          string            `json:"-"`
-	uplinkStallLogAt           time.Time         `json:"-"`
-	lastBrowserIDRRequest      time.Time         `json:"-"`
-	sipInfoFIRRetryGen         uint64            `json:"-"`
-	sipInfoFIRRetryActive      bool              `json:"-"`
-	firIDRSliceLog             bool              `json:"-"`
-	firIDRSliceTS              uint32            `json:"-"`
-	firIDRSliceTSSet           bool              `json:"-"`
-	uplinkPictureMu            sync.Mutex        `json:"-"`
-	uplinkPicture              uplinkPictureHold `json:"-"`
+	switchEpochAt              time.Time     `json:"-"`
+	proactivePLIWake           chan struct{} `json:"-"`
+	proactiveBrowserPLIInitial time.Duration `json:"-"`
+	proactiveBrowserPLISafety  time.Duration `json:"-"`
+	sipInfoFIRAt               time.Time     `json:"-"`
+	sipAnswerSDP               []byte        `json:"-"`
+	// sipMediaLayout is the m-line order of the peer's latest SIP offer
+	// (sip_media_layout.go). Under s.mu.
+	sipMediaLayout     []SIPMediaSlot     `json:"-"`
+	sdpSessionID       int64              `json:"-"`
+	sdpSessionVersion  int64              `json:"-"`
+	lastWireSIPAnswer  []byte             `json:"-"`
+	sipMediaNegotiated bool               `json:"-"`
+	sipNegotiatedMedia SIPNegotiatedMedia `json:"-"`
+	// auxVideo is the open auxiliary (screen) video stream, or nil
+	// (aux_video.go). auxUplinkMid is the WebRTC mid whose incoming track
+	// belongs to it. Both under s.mu.
+	auxVideo           *AuxVideo                 `json:"-"`
+	auxUplinkMid       string                    `json:"-"`
+	auxUplinkPC        *webrtc.PeerConnection    `json:"-"`
+	auxUplinkSSRC      uint32                    `json:"-"`
+	auxUplinkWriteRTCP func([]rtcp.Packet) error `json:"-"`
+	auxUplinkIDRCache  *auxUplinkIDRCache        `json:"-"`
+	// auxDownlink is the send-only transceiver that carries a received
+	// auxiliary stream to the client; auxResume is what the last resume did
+	// with the stream (aux_video_downlink_track.go). Both under s.mu.
+	auxDownlink           *auxDownlinkTrack               `json:"-"`
+	sfuPrimarySink        *primaryVideoAuxSink            `json:"-"`
+	sfuMode               bool                            `json:"-"`
+	sfuParticipants       map[int]*SFUParticipantStream   `json:"-"`
+	sfuDownlinks          map[string]*sfuParticipantTrack `json:"-"`
+	sfuScreenUplink       *AuxVideo                       `json:"-"`
+	sfuScreenOpenedAt     time.Time                       `json:"-"`
+	sfuScreenSlotIndex    int                             `json:"-"`
+	sfuScreenSlotSet      bool                            `json:"-"`
+	auxResume             AuxResumeOutcome                `json:"-"`
+	lastBrowserPLIReason  string                          `json:"-"`
+	mode0NeedsIDR         bool                            `json:"-"`
+	mode0PLIAt            time.Time                       `json:"-"`
+	uplinkStallSince      time.Time                       `json:"-"`
+	uplinkStallReason     string                          `json:"-"`
+	uplinkStallLogAt      time.Time                       `json:"-"`
+	lastBrowserIDRRequest time.Time                       `json:"-"`
+	sipInfoFIRRetryGen    uint64                          `json:"-"`
+	sipInfoFIRRetryActive bool                            `json:"-"`
+	firIDRSliceLog        bool                            `json:"-"`
+	firIDRSliceTS         uint32                          `json:"-"`
+	firIDRSliceTSSet      bool                            `json:"-"`
+	uplinkPictureMu       sync.Mutex                      `json:"-"`
+	uplinkPicture         uplinkPictureHold               `json:"-"`
 	// SIP-side cached SPS/PPS (SIP→WebRTC direction, from SIP endpoint's encoder)
 	// Used to inject parameter sets before keyframes forwarded to browser for decoder recovery.
 	SIPCachedSPS             []byte                `json:"-"`
 	SIPCachedPPS             []byte                `json:"-"`
+	sipSPSPPSFromRTP         bool                  `json:"-"` // True once live SIP RTP populates SPS/PPS; prevents SDP overwrite
 	h264AUParameterSetSeeder func(sps, pps []byte) `json:"-"`
 	// Last complete SIP→WebRTC IDR. Queue/wait video is often a still with one
 	// IDR; if that frame is missed because DTLS/ICE is not writable yet, PLI to
 	// Asterisk does not produce another one. Replay this AU onto the WebRTC track.
-	sipVideoIDR               *sipVideoIDRCache
-	sipVideoIDRReplayPending  bool
-	sipVideoIDRReplayNotify   chan struct{}
-	sipVideoIDRReplayRewriter func([]*rtp.Packet) []*rtp.Packet
-	sipVideoAUNumberer        func(*NormalizedH264AccessUnit)
-	videoEgressMu             sync.Mutex
-	videoEgressClosed         bool
+	sipVideoIDR              *sipVideoIDRCache
+	sipVideoIDRReplayPending bool
+	sipVideoIDRReplayNotify  chan struct{}
+	// iceGraceEpisode counts ICE disconnect episodes so a grace timer only
+	// ends the call for the episode that armed it (ice_grace.go).
+	iceGraceEpisode uint64
+	// iceEndedHandler finishes calls ended by ICE (ice_grace.go).
+	iceEndedHandler ICEEndedHandler
+	// switchRTPMinPacketDeltaSoftened lowers the stable-window packet count
+	// for the current switch recovery only (applyPostGateRecoverySofteningLocked).
+	switchRTPMinPacketDeltaSoftened bool
+	sipVideoIDRReplayRewriter       func([]*rtp.Packet) []*rtp.Packet
+	sipVideoAUNumberer              func(*NormalizedH264AccessUnit)
+	MobileScreenRecovery            atomic.Bool `json:"-"`
+	videoEgressMu                   sync.Mutex
+	// audioEgressMu fences WebRTC audio writes the way videoEgressMu fences
+	// video: hold it while detaching audio tracks before a PeerConnection
+	// closes. Lock order: videoEgressMu, audioEgressMu, mu.
+	audioEgressMu     sync.Mutex
+	videoEgressClosed bool
 	// @switch controlled SPS/PPS injection (inject 3 copies before each of first 3 IDRs after @switch)
-	SwitchSPSPPSInjectRemaining int       `json:"-"` // Number of IDR frames left to inject SPS/PPS (0 = disabled, 3 = inject next 3 IDRs)
-	SwitchReceivedAt            time.Time `json:"-"` // Timestamp when @switch message was received (for debugging)
+	SwitchSPSPPSInjectRemaining int `json:"-"` // Number of IDR frames left to inject SPS/PPS (0 = disabled, 3 = inject next 3 IDRs)
 	// SIP Dialog state for BYE requests
 	SIPFromTag       string   `json:"-"` // Our local tag
 	SIPToTag         string   `json:"-"` // Remote tag from 200 OK
@@ -361,11 +418,19 @@ type Session struct {
 	SIPDomain        string   `json:"-"` // SIP domain (dialog state + auth context)
 	SIPPort          int      `json:"-"` // SIP port (dialog state + auth context)
 	SIPRouteSet      []string `json:"-"` // Route headers from Record-Route (reversed order)
+	SIPAdvertiseIP   string   `json:"-"` // Local/public advertise IP selected for this SIP dialog
 	Held             bool     `json:"held,omitempty"`
+	RemoteHeld       bool     `json:"remoteHeld,omitempty"`
+	EndReason        string   `json:"endReason,omitempty"`
 	// SIP Codec Payload Types (for RTP rewriting between SIP <-> WebRTC)
-	SIPOpusPT                 uint8 `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
-	SIPVideoPT                uint8 `json:"-"` // H.264 payload type negotiated with SIP peer (e.g., 96, 99, 103)
-	SIPVideoPacketizationMode uint8 `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1)
+	SIPOpusPT                  uint8    `json:"-"` // Opus payload type negotiated with SIP peer (e.g., 107, 111)
+	SIPVideoPT                 uint8    `json:"-"` // Video payload type negotiated with SIP peer (e.g., 96, 99, 100, 108)
+	SIPVideoCodec              string   `json:"-"` // Canonical SIP/WebRTC video codec ("H264", "VP8", "VP9"); empty defaults to H264
+	sipOfferedVideoCodecs      []string `json:"-"` // Ordered supported video codecs from an inbound SIP INVITE
+	SIPVideoPacketizationMode  uint8    `json:"-"` // RFC 6184 packetization-mode negotiated with SIP peer (0 or 1, H.264 only)
+	webrtcMode0FallbackToMode1 bool     `json:"-"` // True when SIP is mode=0 but WebRTC offer only has mode=1 (forward FU-A directly to avoid >MTU UDP drops)
+	AudioCodec                 string   `json:"-"` // Negotiated WebRTC audio codec (e.g., Opus, PCMU)
+	VideoCodec                 string   `json:"-"` // Negotiated WebRTC video codec (e.g., H264)
 	// Incoming call state
 	IncomingSIPTx   interface{} `json:"-"` // Store SIP ServerTransaction for delayed response
 	IncomingSIPReq  interface{} `json:"-"` // Store original SIP INVITE Request for 200 OK
@@ -377,14 +442,21 @@ type Session struct {
 	OutboundSIPReq         interface{} `json:"-"`
 	PendingCancelRequested bool        `json:"-"`
 	// SIP Authentication Context (independent of WS connection)
-	SIPAuthMode   string `json:"-"` // "public" | "trunk" | ""
-	SIPAccountKey string `json:"-"` // For public mode: "username@domain:port"
-	SIPTrunkID    int64  `json:"-"` // For trunk mode: trunk ID from DB
-	SIPUsername   string `json:"-"` // SIP username (for public mode)
-	SIPPassword   string `json:"-"` // SIP password (for public mode, not logged)
+	SIPAuthMode              string `json:"-"` // "public" | "trunk" | ""
+	SIPAccountKey            string `json:"-"` // For public mode: "username@domain:port"
+	SIPTrunkID               int64  `json:"-"` // For trunk mode: trunk ID from DB
+	SIPUsername              string `json:"-"` // SIP username (for public mode)
+	SIPPassword              string `json:"-"` // SIP password (for public mode, not logged)
+	publicAccountRefHeld     bool   `json:"-"` // True while this session owns a public registry refcount
+	publicAccountRefReleased bool   `json:"-"` // Latches true on first release so late binds cannot leak
 	// Incoming call claim (first-accept-wins)
 	IncomingClaimed   bool   `json:"-"` // True if this incoming call has been claimed
 	IncomingClaimedBy string `json:"-"` // WS client ID that claimed this call
+	// REFER state is local to this dialog and protected by mu.
+	referSequence  uint64
+	referPending   bool
+	referTarget    string
+	referCompleted bool
 	// Terminal signaling action guard for accept/reject/cancel/timeout/bye races.
 	TerminalAction              string                     `json:"-"`
 	TerminalActionAt            time.Time                  `json:"-"`
@@ -399,6 +471,7 @@ type Session struct {
 	RemoteAudioDirection        string                     `json:"-"`
 	RemoteVideoDirection        string                     `json:"-"`
 	MidCallHasActiveVideo       bool                       `json:"-"`
+	midCallMediaSeeded          bool                       `json:"-"`
 	// sipOfferIncludeVideo is nil until explicitly set. Nil defaults to true so
 	// existing callers that build SIP SDP without analyzing the WebRTC offer
 	// keep advertising video.
@@ -430,7 +503,6 @@ type Session struct {
 	LastNACKHandledLogSig string    `json:"-"`
 	LastNACKHandledLogAt  time.Time `json:"-"`
 	// Video optimization flags
-	PreserveSTAPA bool `json:"-"` // If true, preserve STAP-A packets (don't de-aggregate) when they contain SPS+PPS+IDR
 	// Speech-to-Speech translation pipeline
 	Translator                *translator.S2SPipeline   `json:"-"`
 	InboundTranslator         *translator.S2SPipeline   `json:"-"`
@@ -445,6 +517,13 @@ type Session struct {
 	TranslationCaptionHandler TranslationCaptionHandler `json:"-"`
 	// ICE gathering limits, reused when a replacement PeerConnection is built
 	WebRTCICE config.WebRTCICEConfig `json:"-"`
+	// Shared Manager-owned DTLS certificate cache and optional ICE muxes
+	dtlsCerts *dtlsCertCache `json:"-"`
+	iceMux    *iceMuxSet     `json:"-"`
+	// Deferred PeerConnection initialization parameters (used by lazy incoming sessions)
+	turnConfig config.TURNConfig `json:"-"`
+	debugTURN  bool              `json:"-"`
+	closed     bool              `json:"-"`
 	// Inbound audio gain (SIP → WebRTC)
 	InboundGainEnabled bool                        `json:"-"`
 	InboundGain        float32                     `json:"-"`
@@ -452,6 +531,17 @@ type Session struct {
 	ctx                context.Context             `json:"-"`
 	cancel             context.CancelFunc          `json:"-"`
 	videoRTPHistoryMu  sync.RWMutex
+	bandwidth          *bandwidthStore
+	pacing             videoPacing
+	listBridgeSessions func() []*Session
+	downlinkRate       downlinkController
+	agentRate          agentCeiling
+	videoNACKBytes     uint64
+	videoRepair        repairBudget
+	videoRetries       []packetRetry
+	videoOriginalBytes uint64
+	liveMedia          liveMediaMetrics
+	pcInitMu           sync.Mutex // lock order: pcInitMu before mu
 	mu                 sync.RWMutex
 }
 
@@ -480,6 +570,8 @@ type Snapshot struct {
 	VideoRTCPPort             int
 	SIPOpusPT                 uint8
 	SIPVideoPT                uint8
+	AudioCodec                string
+	VideoCodec                string
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
 	TranslatorEnabled         bool
@@ -495,23 +587,27 @@ type Snapshot struct {
 // maintained by the session. It deliberately does not calculate new metrics in
 // RTP/RTCP packet loops.
 type ObservabilitySnapshot struct {
-	SessionID       string
-	PLISent         int
-	PLIResponse     int
-	AudioRTCPRR     int
-	AudioRTCPSR     int
-	VideoRTCPRR     int
-	VideoRTCPSR     int
-	LastPLISentAt   *time.Time
-	LastKeyframeAt  *time.Time
-	MediaForwardOK  bool
-	VideoRecoveryOn bool
+	Ended            bool
+	SessionID        string
+	PLISent          int
+	PLIResponse      int
+	AudioRTCPRR      int
+	AudioRTCPSR      int
+	VideoRTCPRR      int
+	VideoRTCPSR      int
+	LastPLISentAt    *time.Time
+	LastSipRequestMS int64
+	LastKeyframeAt   *time.Time
+	MediaForwardOK   bool
+	VideoRecoveryOn  bool
 }
 
 // Snapshot returns a thread-safe snapshot of session metadata for logging.
 func (s *Session) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	audioCodec, videoCodec := resolveMediaCodecs(s.AudioCodec, s.SIPOpusPT, s.VideoCodec, s.SIPVideoCodec, s.SIPVideoPT)
 
 	return Snapshot{
 		ID:                        s.ID,
@@ -526,6 +622,8 @@ func (s *Session) Snapshot() Snapshot {
 		VideoRTCPPort:             s.VideoRTCPPort,
 		SIPOpusPT:                 s.SIPOpusPT,
 		SIPVideoPT:                s.SIPVideoPT,
+		AudioCodec:                audioCodec,
+		VideoCodec:                videoCodec,
 		CreatedAt:                 s.CreatedAt,
 		UpdatedAt:                 s.UpdatedAt,
 		TranslatorEnabled:         s.TranslatorEnabled,
@@ -546,6 +644,7 @@ func (s *Session) Observability() ObservabilitySnapshot {
 	defer s.mu.RUnlock()
 
 	result := ObservabilitySnapshot{
+		Ended:           s.State == StateEnded,
 		SessionID:       s.ID,
 		PLISent:         s.PLISent,
 		PLIResponse:     s.PLIResponse,
@@ -555,6 +654,9 @@ func (s *Session) Observability() ObservabilitySnapshot {
 		VideoRTCPSR:     int(s.VideoRTCPSRCount.Load()),
 		MediaForwardOK:  s.mediaForwardReady,
 		VideoRecoveryOn: s.VideoRecoveryBurstUntil.After(time.Now()),
+	}
+	if !s.LastSipPLISent.IsZero() {
+		result.LastSipRequestMS = s.LastSipPLISent.UnixMilli()
 	}
 	if !s.LastPLISent.IsZero() {
 		at := s.LastPLISent
@@ -582,61 +684,11 @@ func (s *Session) NoteInboundRTCP(media, report string) {
 	}
 }
 
-// NewSession creates a new session with a WebRTC peer connection
-func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*Session, error) {
-	// Build ICE servers configuration
-	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
-
-	api, err := newGatewayWebRTCAPI(cfg.SIP.WebRTCTWCCEnabled, id, cfg.SIP.WebRTCICE)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create WebRTC API: %w", err)
-	}
-	fmt.Printf("[%s] webrtc_api twcc=%v %s\n", id, cfg.SIP.WebRTCTWCCEnabled, cfg.SIP.WebRTCICE.Summary())
-
-	// Create WebRTC peer connection using custom API
-	webrtcConfig := webrtc.Configuration{
-		ICEServers: iceServers,
-	}
-
-	peerConnection, err := api.NewPeerConnection(webrtcConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create peer connection: %w", err)
-	}
-
-	// Create audio track (Opus for passthrough)
-	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus},
-		"audio",
-		fmt.Sprintf("pion-audio-%s", id),
-	)
-	if err != nil {
-		peerConnection.Close()
-		return nil, fmt.Errorf("failed to create audio track: %w", err)
-	}
-
-	// Add audio track to peer connection
-	audioSender, err := peerConnection.AddTrack(audioTrack)
-	if err != nil {
-		peerConnection.Close()
-		return nil, fmt.Errorf("failed to add audio track: %w", err)
-	}
-
-	// Create video track (H.264 for SIP compatibility)
-	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
-		"video",
-		fmt.Sprintf("pion-video-%s", id),
-	)
-	if err != nil {
-		peerConnection.Close()
-		return nil, fmt.Errorf("failed to create video track: %w", err)
-	}
-
-	// Add video track to peer connection
-	videoSender, err := peerConnection.AddTrack(videoTrack)
-	if err != nil {
-		peerConnection.Close()
-		return nil, fmt.Errorf("failed to add video track: %w", err)
+// newBaseSession initializes session metadata, buffers, and lifecycle context
+// without allocating a Pion PeerConnection or media tracks.
+func newBaseSession(id string, cfg *config.Config, turnConfig config.TURNConfig) *Session {
+	if cfg == nil {
+		cfg = &config.Config{}
 	}
 
 	// Initialize buffer size from config with minimum clamp (1500 bytes for MTU safety)
@@ -645,7 +697,6 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 		rtpBufferSize = 1500
 	}
 
-	// Create session with both audio and video tracks
 	burstWindow := time.Duration(cfg.SIP.VideoRecoveryBurstWindowMS) * time.Millisecond
 	if burstWindow <= 0 {
 		burstWindow = 8 * time.Second
@@ -663,21 +714,18 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 		burstFIRStale = 7000 * time.Millisecond
 	}
 
+	now := time.Now()
 	session := &Session{
 		ID:                                   id,
-		PeerConnection:                       peerConnection,
-		AudioTrack:                           audioTrack,
-		VideoTrack:                           videoTrack,
 		State:                                StateNew,
-		CreatedAt:                            time.Now(),
-		UpdatedAt:                            time.Now(),
+		CreatedAt:                            now,
+		UpdatedAt:                            now,
 		RTPBufferSize:                        rtpBufferSize,
 		SIPVideoPacketizationMode:            1,
 		SwitchSPSPPSInjectRemaining:          0, // 0 = disabled, will be set to 3 when @switch message is received
 		VideoRTCPSource:                      "unknown",
 		VideoFeedbackTransport:               cfg.SIP.VideoFeedbackTransport,
-		SymmetricRTPTrustUntil:               time.Now().Add(symmetricRTPTrustWindow),
-		PreserveSTAPA:                        cfg.SIP.VideoPreserveSTAPA, // Phase 2: preserve STAP-A if enabled
+		SymmetricRTPTrustUntil:               now.Add(symmetricRTPTrustWindow),
 		VideoRecoveryBurstEnabled:            cfg.SIP.VideoRecoveryBurstEnabled,
 		VideoRecoveryBurstWindow:             burstWindow,
 		VideoRecoveryBurstInterval:           burstInterval,
@@ -719,83 +767,231 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 		WebRTCTWCCEnabled:                    cfg.SIP.WebRTCTWCCEnabled,
 		debugVideoPackets:                    cfg.SIP.DebugVideoPackets,
 		WebRTCICE:                            cfg.SIP.WebRTCICE,
+		turnConfig:                           turnConfig,
+		debugTURN:                            cfg.API.DebugTURN,
 		SwitchVideoGateFailOpen:              time.Duration(cfg.SIP.SwitchVideoGateFailOpenMS) * time.Millisecond,
 		SwitchVideoGateFailOpenCap:           time.Duration(cfg.SIP.SwitchVideoGateFailOpenCapMS) * time.Millisecond,
 		sipVideoIDRReplayNotify:              make(chan struct{}, 1),
 	}
 	session.initVideoRTPHistory()
 	session.ctx, session.cancel = context.WithCancel(context.Background())
+	return session
+}
 
-	// Start reading RTCP packets from the audio sender
-	go func() {
-		rtcpBuf := make([]byte, session.RTPBufferSize)
-		for {
-			if _, _, err := audioSender.Read(rtcpBuf); err != nil {
-				return
-			}
-		}
-	}()
+// NewIncomingSession creates a session for an incoming SIP call without
+// allocating a Pion PeerConnection, DTLS certificate, ICE agent, or media tracks.
+// Call EnsurePeerConnection when a WebSocket/REST offer actually arrives.
+func NewIncomingSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*Session, error) {
+	return newBaseSession(id, cfg, turnConfig), nil
+}
 
-	// Start reading RTCP packets from the video sender (to receive PLI/FIR)
-	go func() {
-		rtcpBuf := make([]byte, session.RTPBufferSize)
-		for {
-			if session.GetState() == StateEnded {
-				return
-			}
+// NewSession creates a new session with an initialized WebRTC peer connection.
+func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*Session, error) {
+	session := newBaseSession(id, cfg, turnConfig)
+	if err := session.EnsurePeerConnection(); err != nil {
+		session.Close()
+		return nil, err
+	}
+	return session, nil
+}
 
-			n, _, rtcpErr := videoSender.Read(rtcpBuf)
-			if rtcpErr != nil {
-				return
-			}
+// HasPeerConnection reports whether a WebRTC PeerConnection is currently attached.
+func (s *Session) HasPeerConnection() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.PeerConnection != nil
+}
 
-			// Parse RTCP
-			packets, err := rtcp.Unmarshal(rtcpBuf[:n])
-			if err != nil {
-				continue
-			}
+// IsClosed reports whether the session has ended or been detached/closed.
+func (s *Session) IsClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.isClosedLocked()
+}
 
-			for _, p := range packets {
-				switch pkt := p.(type) {
-				case *rtcp.PictureLossIndication:
-					fmt.Printf("[%s] 📸 Received PLI from browser for video (RTPSender)\n", id)
-					// Forward to Asterisk to request keyframe
-					session.SendBrowserRecoveryToAsterisk("browser-pli")
-				case *rtcp.FullIntraRequest:
-					fmt.Printf("[%s] 📸 Received FIR from browser for video (RTPSender)\n", id)
-					// Forward to Asterisk to request keyframe
-					session.SendBrowserRecoveryToAsterisk("browser-fir")
-				case *rtcp.TransportLayerNack:
-					if len(pkt.Nacks) > 0 {
-						now := time.Now()
-						sig := buildNACKSignature(pkt.Nacks)
-						if session.shouldSuppressBrowserNACK(sig, now) {
-							continue
-						}
-						fmt.Printf("[%s] 🔄 Received NACK from browser for video (RTPSender) - Nacks=%v\n", id, pkt.Nacks)
-						sent, missing := session.RetransmitVideoNACK(pkt.Nacks)
-						if missing > 0 {
-							// Fallback: ask Asterisk to retransmit missing packets (if supported)
-							session.SendNACKToAsterisk(pkt.Nacks)
-						}
-						if sent > 0 || missing > 0 {
-							if !session.shouldSuppressNACKHandledLog(sig, sent, missing, now) {
-								fmt.Printf("[%s] 🔁 NACK handled (retransmit=%d, missing=%d)\n", id, sent, missing)
-							}
-						}
-					}
-				}
-			}
-		}
-	}()
+func (s *Session) isClosedLocked() bool {
+	if s.State == StateEnded || s.closed {
+		return true
+	}
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return true
+	}
+	return false
+}
 
+// Close ends the session, closes media transports, and detaches/closes any
+// attached PeerConnection. Safe to call multiple times or before EnsurePeerConnection.
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	s.SetState(StateEnded)
+	s.CloseMediaTransports()
+	ClosePeerConnectionAsync(s.DetachPeerConnection(), s.ID)
+}
+
+// EnsurePeerConnection lazily allocates and wires the session's Pion PeerConnection,
+// audio/video tracks, and WebRTC callbacks on first call. It is idempotent and safe
+// for concurrent callers, and refuses allocation if the session has already ended/closed.
+func (s *Session) EnsurePeerConnection() error {
+	if s == nil {
+		return fmt.Errorf("session is nil")
+	}
+
+	// Fast path: already initialized or already closed.
+	s.mu.RLock()
+	if s.PeerConnection != nil {
+		s.mu.RUnlock()
+		return nil
+	}
+	if s.isClosedLocked() {
+		id := s.ID
+		s.mu.RUnlock()
+		return fmt.Errorf("session %s is closed", id)
+	}
+	s.mu.RUnlock()
+
+	s.pcInitMu.Lock()
+	defer s.pcInitMu.Unlock()
+
+	return s.initPeerConnectionLocked()
+}
+
+func (s *Session) getDTLSCertificate() (webrtc.Certificate, bool) {
+	if s == nil {
+		return webrtc.Certificate{}, false
+	}
+	s.mu.RLock()
+	cache := s.dtlsCerts
+	s.mu.RUnlock()
+	if cache == nil {
+		return webrtc.Certificate{}, false
+	}
+	return cache.Get()
+}
+
+// initPeerConnectionLocked constructs and installs the initial PeerConnection while
+// s.pcInitMu is held (s.mu is NOT held across Pion construction).
+func (s *Session) initPeerConnectionLocked() error {
+	s.mu.RLock()
+	if s.PeerConnection != nil {
+		s.mu.RUnlock()
+		return nil
+	}
+	if s.isClosedLocked() {
+		id := s.ID
+		s.mu.RUnlock()
+		return fmt.Errorf("session %s is closed", id)
+	}
+	id := s.ID
+	turnConfig := s.turnConfig
+	twccEnabled := s.WebRTCTWCCEnabled
+	iceCfg := s.WebRTCICE
+	iceMux := s.iceMux
+	debugTURN := s.debugTURN
+	s.mu.RUnlock()
+
+	// Build ICE servers configuration
+	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
+
+	var delivery *downlinkTWCC
+	if twccEnabled {
+		delivery = &downlinkTWCC{}
+	}
+	api, err := newGatewayWebRTCAPIWithMux(twccEnabled, id, iceCfg, iceMux, delivery)
+	if err != nil {
+		return fmt.Errorf("failed to create WebRTC API: %w", err)
+	}
+	fmt.Printf("[%s] webrtc_api twcc=%v %s\n", id, twccEnabled, iceCfg.Summary())
+
+	// Create WebRTC peer connection using custom API
+	webrtcConfig := webrtc.Configuration{
+		ICEServers: iceServers,
+	}
+	if cert, ok := s.getDTLSCertificate(); ok {
+		webrtcConfig.Certificates = []webrtc.Certificate{cert}
+	}
+
+	peerConnection, err := api.NewPeerConnection(webrtcConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create peer connection: %w", err)
+	}
+
+	// Create audio track (Opus passthrough with automatic RFC 2198 RED
+	// wrapping when the WebRTC peer negotiates audio/red).
+	audioTrack := newRedAudioTrack(
+		"audio",
+		fmt.Sprintf("pion-audio-%s", id),
+	)
+
+	// Add audio track to peer connection
+	audioSender, err := peerConnection.AddTrack(audioTrack)
+	if err != nil {
+		_ = peerConnection.Close()
+		return fmt.Errorf("failed to add audio track: %w", err)
+	}
+
+	// Create video track (H.264 for SIP compatibility) with dynamic PayloadType
+	// pinning so mid-call in-place renegotiations never leave camera RTP stamped
+	// with a retired payload type.
+	videoTrack := newPinnedVideoTrack(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
+		"video",
+		fmt.Sprintf("pion-video-%s", id),
+	)
+
+	// Add video track to peer connection
+	videoSender, err := peerConnection.AddTrack(videoTrack)
+	if err != nil {
+		_ = peerConnection.Close()
+		return fmt.Errorf("failed to add video track: %w", err)
+	}
+
+	// Register callbacks before publishing the PeerConnection on s so any caller
+	// that observes s.PeerConnection != nil immediately gets complete handlers.
+	s.attachInitialPeerConnectionCallbacks(peerConnection, id, debugTURN)
+
+	s.mu.Lock()
+	if s.isClosedLocked() {
+		s.mu.Unlock()
+		_ = peerConnection.Close()
+		return fmt.Errorf("session %s is closed", id)
+	}
+	if s.PeerConnection != nil {
+		s.mu.Unlock()
+		_ = peerConnection.Close()
+		return nil
+	}
+	s.PeerConnection = peerConnection
+	s.pacing.audio.Store(nil)
+	s.pacing.delivery.Store(delivery)
+	s.pacing.audioDue.Store(0)
+	s.AudioTrack = audioTrack
+	s.VideoTrack = videoTrack
+	s.UpdatedAt = time.Now()
+	s.mu.Unlock()
+
+	// Read browser RTCP for our tracks (PLI/FIR/NACK on video). Shared with
+	// replacement PeerConnections (browser_rtcp.go).
+	go s.drainSenderRTCP(audioSender, peerConnection)
+	go s.readVideoSenderRTCP(videoSender)
+
+	return nil
+}
+
+func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.PeerConnection, id string, debugTURN bool) {
 	// Set up TURN/ICE debug logging if enabled
-	if cfg.API.DebugTURN {
+	if debugTURN {
 		// Log ICE gathering state changes
 		peerConnection.OnICEGatheringStateChange(func(state webrtc.ICEGatheringState) {
 			fmt.Printf("[%s] 🧊 ICE Gathering State: %s\n", id, state.String())
 		})
-
 	}
 
 	// Always count candidates so terminal diagnostics remain useful even when
@@ -803,42 +999,50 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 	candidateLog := newLocalCandidateLog(id, "initial")
 	peerConnection.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		candidateLog.Observe(candidate)
+		s.forwardInitialICE(peerConnection, candidate)
 		if candidate == nil {
-			if cfg.API.DebugTURN {
+			if debugTURN {
 				fmt.Printf("[%s] 🧊 ICE Candidate gathering complete\n", id)
 			}
 			return
 		}
-		count, elapsed := session.RecordLocalICECandidate()
-		if cfg.API.DebugTURN {
+		count, elapsed := s.RecordLocalICECandidate()
+		if debugTURN {
 			fmt.Printf("[%s] 🧊 ICE Candidate: type=%s address=%s:%d protocol=%s count=%d elapsed=%s\n",
 				id, candidate.Typ.String(), candidate.Address, candidate.Port, candidate.Protocol.String(), count, elapsed)
 		}
 	})
 
 	// Set ICE connection state change handler
-	reconnectGracePeriod := 30 * time.Second
+	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateConnected {
+			s.VideoStage("connected")
+		}
+	})
 	peerConnection.OnICEConnectionStateChange(func(connectionState webrtc.ICEConnectionState) {
 		fmt.Printf("[%s] ICE Connection State: %s\n", id, connectionState.String())
 		if connectionState == webrtc.ICEConnectionStateConnected || connectionState == webrtc.ICEConnectionStateFailed {
 			logICECandidatePairDiagnostics(id, peerConnection, connectionState.String())
 		}
 
-		session.mu.Lock()
-		if !iceCallbackIsForCurrentPeerConnection(session.PeerConnection, peerConnection) {
-			session.mu.Unlock()
+		s.mu.Lock()
+		if !iceCallbackIsForCurrentPeerConnection(s.PeerConnection, peerConnection) {
+			s.mu.Unlock()
 			fmt.Printf("[%s] 🧊 ICE %s ignored on replaced PeerConnection\n", id, connectionState.String())
 			return
 		}
-		session.UpdatedAt = time.Now()
+		s.UpdatedAt = time.Now()
 		startRecoveryBurstReason := ""
 		replayIDRReason := ""
-		isTerminalCleanup := isTerminalCleanupState(session.State, session.TerminalAction)
+		wakeProactivePLI := false
+		var afterICEEnded func()
+		isTerminalCleanup := isTerminalCleanupState(s.State, s.TerminalAction)
 
 		switch connectionState {
 		case webrtc.ICEConnectionStateConnected:
+			s.insights.ice.CompareAndSwap(0, time.Now().UnixMilli())
 			// Log selected candidate pair if TURN debug is enabled
-			if cfg.API.DebugTURN {
+			if debugTURN {
 				// Use GetStats to find the selected candidate pair (nominated and succeeded)
 				stats := peerConnection.GetStats()
 				var selectedPair *webrtc.ICECandidatePairStats
@@ -888,133 +1092,92 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 
 			// Call-progress state must follow SIP answer, not ICE readiness.
 			// Only restore active when recovering from a post-answer ICE reconnect.
-			nextState, recoveryReason, stateChanged := ApplyICEConnectedCallProgress(session.State)
+			nextState, recoveryReason, stateChanged := ApplyICEConnectedCallProgress(s.State)
 			if stateChanged {
-				session.State = nextState
+				s.State = nextState
 				fmt.Printf("[%s] ✅ ICE reconnected - resuming call\n", id)
 			} else if recoveryReason == "initial-call" {
-				fmt.Printf("[%s] ✅ ICE connected - starting initial call recovery burst (call state=%s)\n", id, session.State)
+				fmt.Printf("[%s] ✅ ICE connected - starting initial call recovery burst (call state=%s)\n", id, s.State)
 			}
 			if recoveryReason != "" {
 				startRecoveryBurstReason = recoveryReason
 			}
+			immediateICEConnectedFIR := s.RemoteVideoSSRC != 0 && s.LastKeyframe.IsZero()
 			replayIDRReason = "ice-connected"
-			go func() {
-				fmt.Printf("[%s] 🚀 ICE Connected - Sending conservative FIR + PLI startup recovery\n", id)
-				time.Sleep(300 * time.Millisecond)
-				if session.GetState() == StateEnded {
+			wakeProactivePLI = true
+			go func(sendImmediateFIR bool) {
+				fmt.Printf("[%s] 🚀 ICE Connected - Sending conservative FIR + PLI startup recovery (immediateFIR=%v)\n", id, sendImmediateFIR)
+				if !sendImmediateFIR {
+					time.Sleep(150 * time.Millisecond)
+				}
+				if s.GetState() == StateEnded {
 					return
 				}
-				session.RequestSIPVideoIDRReplay("ice-connected")
-				session.SendFIRToAsterisk()
+				s.RequestSIPVideoIDRReplay("ice-connected")
+				s.SendFIRToAsterisk()
 				time.Sleep(250 * time.Millisecond)
-				if session.GetState() == StateEnded {
+				if s.GetState() == StateEnded {
 					return
 				}
-				session.SendPLIToAsteriskForced("ice-connected")
-				if skip, _ := session.SkipUplinkKeyframeRequest("startup", time.Now()); !skip {
-					session.SendPLItoWebRTC()
+				s.SendPLIToAsteriskForced("ice-connected")
+				if skip, _ := s.SkipUplinkKeyframeRequest("startup", time.Now()); !skip {
+					s.SendPLItoWebRTC()
 				}
-			}()
+			}(immediateICEConnectedFIR)
 
 		case webrtc.ICEConnectionStateDisconnected, webrtc.ICEConnectionStateClosed:
 			if isTerminalCleanup {
-				fmt.Printf("[%s] 🧊 ICE %s ignored during terminal cleanup (state=%s action=%s)\n", id, connectionState.String(), session.State, session.TerminalAction)
+				fmt.Printf("[%s] 🧊 ICE %s ignored during terminal cleanup (state=%s action=%s)\n", id, connectionState.String(), s.State, s.TerminalAction)
 				break
 			}
 
 			// Keep session/media endpoints alive during transient ICE transitions.
 			// This allows WS resume + renegotiation to recover without losing SIP RTP sockets.
-			if session.State != StateReconnecting {
-				session.State = StateReconnecting
-				fmt.Printf("[%s] 📡 ICE %s - entering reconnection grace period (%s)\n", id, connectionState.String(), reconnectGracePeriod)
+			if s.enterICEReconnectGraceLocked(iceReconnectGracePeriod, connectionState.String()) {
 				startRecoveryBurstReason = "ice-reconnecting"
-
-				go func() {
-					select {
-					case <-time.After(reconnectGracePeriod):
-					case <-session.ctx.Done():
-						return
-					}
-					session.mu.Lock()
-					defer session.mu.Unlock()
-
-					// If still reconnecting after grace period, treat as terminal.
-					if session.State == StateReconnecting {
-						fmt.Printf("[%s] ⏰ Grace period expired - ending session\n", id)
-						session.State = StateEnded
-						if session.cancel != nil {
-							session.cancel()
-						}
-						if session.RTPConn != nil {
-							session.RTPConn.Close()
-							session.RTPConn = nil
-						}
-						if session.VideoRTPConn != nil {
-							session.VideoRTPConn.Close()
-							session.VideoRTPConn = nil
-						}
-						if session.AudioRTCPConn != nil {
-							session.AudioRTCPConn.Close()
-							session.AudioRTCPConn = nil
-						}
-						if session.VideoRTCPConn != nil {
-							session.VideoRTCPConn.Close()
-							session.VideoRTCPConn = nil
-						}
-					}
-				}()
 			}
 
 		case webrtc.ICEConnectionStateFailed:
 			if isTerminalCleanup {
-				fmt.Printf("[%s] 🧊 ICE failed ignored during terminal cleanup (state=%s action=%s)\n", id, session.State, session.TerminalAction)
+				fmt.Printf("[%s] 🧊 ICE failed ignored during terminal cleanup (state=%s action=%s)\n", id, s.State, s.TerminalAction)
 				break
 			}
 			// ICE failed is truly terminal - end immediately. Preserve the
 			// machine-readable cause so the API can distinguish pre-SIP failure
 			// from SIP cancellation after an INVITE has started.
-			session.TerminalReason = "ice_failed"
-			session.State = StateEnded
-			if session.cancel != nil {
-				session.cancel()
-			}
-			if session.RTPConn != nil {
-				session.RTPConn.Close()
-				session.RTPConn = nil
-			}
-			if session.VideoRTPConn != nil {
-				session.VideoRTPConn.Close()
-				session.VideoRTPConn = nil
-			}
-			if session.AudioRTCPConn != nil {
-				session.AudioRTCPConn.Close()
-				session.AudioRTCPConn = nil
-			}
-			if session.VideoRTCPConn != nil {
-				session.VideoRTCPConn.Close()
-				session.VideoRTCPConn = nil
-			}
+			s.TerminalReason = "ice_failed"
+			afterICEEnded = s.endForICELocked("ice_failed")
 		}
-		session.mu.Unlock()
+		s.mu.Unlock()
+		runICEEndedHook(afterICEEnded)
 		if replayIDRReason != "" {
-			session.RequestSIPVideoIDRReplay(replayIDRReason)
+			s.RequestSIPVideoIDRReplay(replayIDRReason)
 		}
 		if startRecoveryBurstReason != "" {
-			session.StartVideoRecoveryBurst(startRecoveryBurstReason)
+			s.StartVideoRecoveryBurst(startRecoveryBurstReason)
+		}
+		if wakeProactivePLI {
+			s.signalProactivePLIWake()
 		}
 	})
 
 	// Set OnTrack handler to forward WebRTC RTP → Asterisk
 	peerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		// A track on the auxiliary media section is a separate stream with
+		// its own SIP port and SSRC. It must not enter the camera's path.
+		if s.routeAuxUplinkTrack(peerConnection, track, receiver) {
+			return
+		}
 		kind := track.Kind().String()
 		codec := track.Codec()
+		s.SetMediaCodec(kind, codec.MimeType)
 		fmt.Printf("[%s] 🎬 OnTrack: kind=%s mime=%s pt=%d ssrc=%d clockRate=%d fmtp=%q\n",
 			id, kind, codec.MimeType, track.PayloadType(), track.SSRC(), codec.ClockRate, codec.SDPFmtpLine)
 
 		// Extra logging for video codec
 		if kind == "video" {
 			fmt.Printf("[%s] 🎬 WebRTC video codec details: %s (fmtp: %s)\n", id, codec.MimeType, codec.SDPFmtpLine)
+			s.signalProactivePLIWake()
 		}
 
 		// Cache SPS/PPS if available (for Video)
@@ -1028,18 +1191,18 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 						if len(sets) >= 1 {
 							sps, err := base64.StdEncoding.DecodeString(sets[0])
 							if err == nil {
-								session.mu.Lock()
-								session.CachedSPS = sps
-								session.mu.Unlock()
+								s.mu.Lock()
+								s.CachedSPS = sps
+								s.mu.Unlock()
 								fmt.Printf("[%s] 💾 Cached SPS from SDP (%d bytes)\n", id, len(sps))
 							}
 						}
 						if len(sets) >= 2 {
 							pps, err := base64.StdEncoding.DecodeString(sets[1])
 							if err == nil {
-								session.mu.Lock()
-								session.CachedPPS = pps
-								session.mu.Unlock()
+								s.mu.Lock()
+								s.CachedPPS = pps
+								s.mu.Unlock()
 								fmt.Printf("[%s] 💾 Cached PPS from SDP (%d bytes)\n", id, len(pps))
 							}
 						}
@@ -1048,55 +1211,12 @@ func NewSession(id string, cfg *config.Config, turnConfig config.TURNConfig) (*S
 			}
 		}
 
-		// 1. Handle RTCP (PLI/FIR) from WebRTC (Sender Reports & Feedback)
-		go func() {
-			rtcpBuf := make([]byte, session.RTPBufferSize)
-			for {
-				if session.GetState() == StateEnded {
-					return
-				}
-
-				n, _, rtcpErr := receiver.Read(rtcpBuf)
-				if rtcpErr != nil {
-					return
-				}
-
-				// Parse RTCP
-				packets, err := rtcp.Unmarshal(rtcpBuf[:n])
-				if err != nil {
-					continue
-				}
-
-				for _, p := range packets {
-					switch pkt := p.(type) {
-					case *rtcp.PictureLossIndication:
-						fmt.Printf("[%s] 📸 Received PLI from browser for %s\n", id, kind)
-						// Forward PLI to Asterisk (video only)
-						if kind == "video" {
-							session.SendBrowserRecoveryToAsterisk("browser-pli")
-						}
-
-					case *rtcp.FullIntraRequest:
-						fmt.Printf("[%s] 📸 Received FIR from browser for %s\n", id, kind)
-						if kind == "video" {
-							session.SendBrowserRecoveryToAsterisk("browser-fir")
-						}
-
-					case *rtcp.TransportLayerNack:
-						fmt.Printf("[%s] 🔄 Received NACK from browser for %s - Nacks=%v\n", id, kind, pkt.Nacks)
-						if kind == "video" {
-							session.SendNACKToAsterisk(pkt.Nacks)
-						}
-					}
-				}
-			}
-		}()
+		// 1. Read receiver RTCP (sender reports and any routed feedback)
+		go s.readReceiverRTCP(receiver, kind)
 
 		// 2. Start goroutine to forward RTP packets to Asterisk
-		go session.forwardRTPToAsterisk(track, kind)
+		go s.forwardRTPToAsteriskWithReceiver(track, receiver, kind)
 	})
-
-	return session, nil
 }
 
 // SetCallInfo sets call information for a session
@@ -1217,6 +1337,26 @@ func (s *Session) Done() <-chan struct{} {
 	return s.ctx.Done()
 }
 
+// DebugVideoPackets reports whether DEBUG_VIDEO_PACKETS is enabled for this session.
+func (s *Session) DebugVideoPackets() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.debugVideoPackets
+}
+
+// SetWriteWebRTCRTCPForTest installs a test RTCP writer hook on the session.
+func (s *Session) SetWriteWebRTCRTCPForTest(fn func([]rtcp.Packet) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.writeWebRTCRTCP = fn
+	s.mu.Unlock()
+}
+
 // TryClaimIncoming attempts to claim an incoming call (first-accept-wins).
 // Returns true if successfully claimed, or if this client already owns the claim.
 // Returns false if another client already claimed it.
@@ -1309,7 +1449,52 @@ func (s *Session) SetSIPAuthContext(mode string, accountKey string, trunkID int6
 	s.SIPUsername = username
 	s.SIPPassword = password
 	s.SIPPort = port
+	if mode == "public" && accountKey != "" && !s.publicAccountRefReleased {
+		s.publicAccountRefHeld = true
+	} else if mode != "public" || accountKey == "" {
+		s.publicAccountRefHeld = false
+	}
 	s.UpdatedAt = time.Now()
+}
+
+// BindPublicAccountKeyIfActive atomically binds a registered public account key
+// onto an active session and marks the public registry refcount as owned by
+// this session. Returns false if the session has already been canceled, ended,
+// claimed by a terminal action, or had its public refcount released.
+func (s *Session) BindPublicAccountKeyIfActive(accountKey string) bool {
+	if s == nil || accountKey == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.PendingCancelRequested || s.State == StateEnded || s.TerminalAction != "" || s.publicAccountRefReleased {
+		return false
+	}
+	s.SIPAuthMode = "public"
+	s.SIPAccountKey = accountKey
+	s.publicAccountRefHeld = true
+	s.UpdatedAt = time.Now()
+	return true
+}
+
+// TakePublicAccountKeyForRelease atomically marks this session's public account
+// refcount as released and returns the bound account key at most once. Subsequent
+// calls return "", and subsequent BindPublicAccountKeyIfActive calls return false.
+func (s *Session) TakePublicAccountKeyForRelease() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.publicAccountRefReleased = true
+	if !s.publicAccountRefHeld {
+		return ""
+	}
+	s.publicAccountRefHeld = false
+	if s.SIPAuthMode != "public" || s.SIPAccountKey == "" {
+		return ""
+	}
+	return s.SIPAccountKey
 }
 
 // GetSIPAuthContext returns the SIP authentication context (thread-safe).
@@ -1410,12 +1595,7 @@ func (s *Session) beginCallTelemetryLocked(now time.Time) (bool, time.Time) {
 }
 
 func (s *Session) emitCallStartedTelemetry(direction string, _ time.Time) {
-	ctx, span := telemetry.StartCallSpan(context.Background(), "started")
-	telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: s.ID})
-	telemetry.SetCallDirection(span, direction)
-	telemetry.EndSpan(span, "success", "none", 0)
-	telemetry.RecordCallStarted(ctx, direction)
-	_ = telemetry.Log(ctx, telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "call", Name: "call.started", Outcome: "success", Reason: "none", Correlation: telemetry.Correlation{SessionID: s.ID}})
+	_ = telemetry.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "call", Name: "call.started", Outcome: "success", Reason: "none", Correlation: telemetry.Correlation{SessionID: s.ID}})
 }
 
 // CopyCallInfoFrom copies direction/from/to/sipCallID from another session (thread-safe)
@@ -1432,6 +1612,31 @@ func (s *Session) HasDialogState() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.SIPFromTag != "" && s.SIPToTag != ""
+}
+
+// CompleteAnsweredDialogTags lets an inbound ACK fill one missing tag
+// only when the other already identifies our answered dialog. Preserve
+// the INVITE's routing, CSeq and contact, even for a retransmitted ACK.
+func (s *Session) CompleteAnsweredDialogTags(callID, local, remote string) bool {
+	if callID == "" || local == "" || remote == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.State != StateActive || s.answeredAt.IsZero() || s.Direction != "inbound" || s.SIPCallID != callID ||
+		(s.TerminalAction != "" && s.TerminalAction != "accept") {
+		return false
+	}
+	switch {
+	case s.SIPFromTag == local && s.SIPToTag == "":
+		s.SIPToTag = remote
+	case s.SIPToTag == remote && s.SIPFromTag == "":
+		s.SIPFromTag = local
+	default:
+		return false
+	}
+	s.UpdatedAt = time.Now()
+	return true
 }
 
 // GetSIPDialogState returns dialog metadata (thread-safe).
@@ -1465,12 +1670,32 @@ func (s *Session) SetSIPDialogState(fromTag, toTag, remoteContact, domain string
 		s.SIPPort = port
 	}
 	s.SIPCSeq = cseq
-	// Only update RouteSet if provided (don't overwrite with empty list from ACK)
+	// Keep the established route set when an update omits it.
 	if len(routeSet) > 0 {
 		s.SIPRouteSet = routeSet
 	}
 	s.UpdatedAt = time.Now()
 	fmt.Printf("[%s] SIP Dialog state set - FromTag: %s, ToTag: %s, Domain: %s, RouteSet: %v\n", s.ID, fromTag, toTag, domain, s.SIPRouteSet)
+}
+
+// SetSIPAdvertiseIP records the local or public advertise IP chosen for this session's SIP dialog.
+func (s *Session) SetSIPAdvertiseIP(ip string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.SIPAdvertiseIP = ip
+}
+
+// GetSIPAdvertiseIP returns the advertise IP recorded for this session's SIP dialog.
+func (s *Session) GetSIPAdvertiseIP() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.SIPAdvertiseIP
 }
 
 // HasCachedSPSPPS checks if both SPS and PPS are cached (thread-safe)
@@ -1496,47 +1721,25 @@ func (s *Session) GetCachedSPSPPS() ([]byte, []byte, bool) {
 	return sps, pps, true
 }
 
-// WaitForSPSPPS waits up to the specified timeout for SPS/PPS to be cached
-// Returns true if SPS/PPS are available, false if timeout
-func (s *Session) WaitForSPSPPS(timeout time.Duration) bool {
-	// Check immediately first
-	if s.HasCachedSPSPPS() {
-		fmt.Printf("[%s] ✅ SPS/PPS already cached (immediate check)\n", s.ID)
-		return true
-	}
-
-	fmt.Printf("[%s] ⏳ Waiting up to %v for SPS/PPS to be cached...\n", s.ID, timeout)
-
-	// Poll every 50ms for SPS/PPS availability
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	timeoutChan := time.After(timeout)
-
-	for {
-		select {
-		case <-ticker.C:
-			if s.HasCachedSPSPPS() {
-				s.mu.RLock()
-				spsLen := len(s.CachedSPS)
-				ppsLen := len(s.CachedPPS)
-				s.mu.RUnlock()
-				fmt.Printf("[%s] ✅ SPS/PPS cached (SPS: %d bytes, PPS: %d bytes)\n", s.ID, spsLen, ppsLen)
-				return true
-			}
-		case <-timeoutChan:
-			fmt.Printf("[%s] ⚠️ SPS/PPS not ready after %v; proceeding without sprop-parameter-sets\n", s.ID, timeout)
-			return false
-		}
-	}
-}
-
 // PrimeWebRTCVideoForSIPOffer actively requests an early WebRTC keyframe while
 // waiting for SPS/PPS so the SIP offer can advertise sprop-parameter-sets.
 func (s *Session) PrimeWebRTCVideoForSIPOffer(ctx context.Context, timeout time.Duration) bool {
 	if s.HasCachedSPSPPS() {
 		fmt.Printf("[%s] 📈 video_prime_spspps_ready source=cache phase=immediate\n", s.ID)
 		return true
+	}
+	// fastDialV1 senders publish camera frames only after the SIP leg
+	// becomes active. Waiting here cannot produce an earlier SPS/PPS.
+	s.mu.RLock()
+	deferredVideo := s.fastDialCommitted
+	s.mu.RUnlock()
+	if deferredVideo {
+		fmt.Printf("[%s] 📈 video_prime_skip reason=fast-dial-deferred-video\n", s.ID)
+		return false
+	}
+	if timeout <= 0 {
+		fmt.Printf("[%s] 📈 video_prime_skip reason=timeout-disabled\n", s.ID)
+		return false
 	}
 
 	fmt.Printf("[%s] 📈 video_prime_start timeout=%s\n", s.ID, timeout)

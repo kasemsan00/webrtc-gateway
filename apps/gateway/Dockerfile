@@ -2,7 +2,7 @@
 # Multi-stage build for smaller image size
 
 # Stage 1: Build
-FROM golang:1.26.5-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # Install build dependencies (opus-dev required for CGO inbound audio gain)
 RUN apk add --no-cache git gcc musl-dev opus-dev pkgconf
@@ -17,7 +17,7 @@ COPY apps/gateway/go.mod apps/gateway/go.sum ./
 RUN go mod download
 
 # Install migration runner for one-shot deploy migration jobs.
-RUN go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+RUN go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 
 # Copy source code
 COPY apps/gateway/ .
@@ -39,8 +39,8 @@ RUN BUILDINFO=webrtc-sip-gateway/internal/buildinfo && \
 # Stage 2: Runtime
 FROM alpine:latest
 
-# Install ca-certificates for HTTPS/TLS, libopus runtime, and su-exec for privilege drop
-RUN apk --no-cache add ca-certificates opus su-exec
+# Install ca-certificates for HTTPS/TLS, tzdata for timezone support, libopus runtime, and su-exec for privilege drop
+RUN apk --no-cache add ca-certificates tzdata opus su-exec
 
 WORKDIR /app
 
@@ -60,6 +60,7 @@ ARG RTP_PORT_MIN=10500
 ARG RTP_PORT_MAX=10600
 
 # Environment variables (can be overridden at runtime)
+ENV TZ=Asia/Bangkok
 ENV RTP_PORT_MIN=${RTP_PORT_MIN}
 ENV RTP_PORT_MAX=${RTP_PORT_MAX}
 ENV CHAT_IMAGE_MAX_BYTES=10485760

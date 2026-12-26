@@ -26,6 +26,12 @@ type NotificationEntry struct {
 	MobileDevice string `json:"mobile_device"`
 }
 
+// String redacts the push token so accidental %v formatting cannot leak it to logs.
+func (e NotificationEntry) String() string {
+	return fmt.Sprintf("{UserID:%s ServiceID:%s Token:%s MobileDevice:%s}",
+		e.UserID, e.ServiceID, maskToken(e.Token), e.MobileDevice)
+}
+
 // NotificationResponse is the envelope returned by the TTRS Notification API.
 type NotificationResponse struct {
 	Data    []NotificationEntry `json:"data"`
@@ -52,14 +58,17 @@ func NewTTRSClient(baseURL, tokenURL, grantType, clientID, clientSecret string, 
 			"grant_type": []string{grantType},
 		}
 	}
-	ts := oauth2.ReuseTokenSource(nil, ccConfig.TokenSource(context.Background()))
+	ts := newPushTokenSource(ccConfig.TokenSource(context.Background()))
 
 	// FetchNotifications injects the bearer token explicitly. Keep the HTTP client
-	// on the standard transport so timeout cancellation uses request contexts
+	// on a cloned standard transport so timeout cancellation uses request contexts
 	// instead of oauth2.Transport.CancelRequest.
 	return &TTRSClient{
-		baseURL:     baseURL,
-		httpClient:  &http.Client{Timeout: time.Duration(timeoutMS) * time.Millisecond},
+		baseURL: baseURL,
+		httpClient: &http.Client{
+			Timeout:   time.Duration(timeoutMS) * time.Millisecond,
+			Transport: newPushHTTPTransport(),
+		},
 		tokenSource: ts,
 	}
 }
@@ -67,8 +76,7 @@ func NewTTRSClient(baseURL, tokenURL, grantType, clientID, clientSecret string, 
 // FetchNotifications retrieves notification entries for a given user ID.
 func (c *TTRSClient) FetchNotifications(ctx context.Context, userID string) (entries []NotificationEntry, err error) {
 	started := time.Now()
-	ctx, span := telemetry.StartDependencySpan(ctx, "push_ttrs")
-	defer func() { telemetry.EndDependency(ctx, span, "push_ttrs", started, err) }()
+	defer func() { telemetry.LogDependency(ctx, "push_ttrs", started, err) }()
 
 	url := fmt.Sprintf("%s/employees/v3/accounts/%s/notifications", c.baseURL, userID)
 
@@ -133,19 +141,3 @@ func FilterByServiceID(entries []NotificationEntry, serviceID string) []Notifica
 	return filtered
 }
 
-// tokenSourceTransport is an http.RoundTripper that injects an OAuth2 bearer token.
-// This is kept internal; the public API only exposes NewTTRSClient.
-type tokenSourceTransport struct {
-	base   http.RoundTripper
-	source oauth2.TokenSource
-}
-
-func (t *tokenSourceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	token, err := t.source.Token()
-	if err != nil {
-		return nil, fmt.Errorf("ttrs: obtain token: %w", err)
-	}
-	req = req.Clone(req.Context())
-	token.SetAuthHeader(req)
-	return t.base.RoundTrip(req)
-}

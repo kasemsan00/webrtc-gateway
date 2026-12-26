@@ -1,3 +1,7 @@
+import type { Profile } from '@/components/MediaRoute'
+import type { Evidence } from '@/features/incidents/model'
+import type { ClientInfo } from '@/components/ClientBadge'
+
 export interface SessionEvent {
   id: number
   timestamp: string
@@ -78,7 +82,9 @@ export interface SessionStatsListResponse {
   pageSize: number
 }
 
-export interface SessionOverview {
+export interface SessionOverview extends ClientInfo {
+  media?: Profile
+  evidence?: Evidence
   sessionId: string
   createdAt?: string
   updatedAt?: string
@@ -101,6 +107,7 @@ export interface SessionOverview {
   audioProfile?: string
   videoProfile?: string
   videoRejected: boolean
+  liveSeconds?: number
   liveState?: string
   liveDurationSec?: number
 }

@@ -1,0 +1,47 @@
+--- a/formats/format_h264.c
++++ b/formats/format_h264.c
+@@ -90,5 +90,5 @@
+ 	if ((res = fread(&ts, 1, sizeof(ts), s->f)) == sizeof(ts)) {
+ 		fs->lastts = ntohl(ts);
+-		*whennext = fs->lastts * 4/45;
++		*whennext = ((uint64_t) fs->lastts * ast_format_get_sample_rate(s->fr.subclass.format)) / 90000;
+ 	} else
+ 		*whennext = 0;
+@@ -151,6 +151,6 @@
+ 
+ static struct ast_format_def h264_f = {
+-	.name = "h264",
+-	.exts = "h264",
++	.name = "h264wait",
++	.exts = "h264wait",
+ 	.open = h264_open,
+ 	.write = h264_write,
+@@ -165,7 +165,13 @@
+ static int load_module(void)
+ {
+-	h264_f.format = ast_format_h264;
+-	if (ast_format_def_register(&h264_f))
++	struct ast_codec *codec = ast_format_get_codec(ast_format_h264);
++	h264_f.format = ast_format_create_named("h264wait", codec);
++	ao2_cleanup(codec);
++	if (!h264_f.format) return AST_MODULE_LOAD_DECLINE;
++	if (ast_format_def_register(&h264_f)) {
++		ao2_cleanup(h264_f.format);
+ 		return AST_MODULE_LOAD_DECLINE;
++	}
++	ast_verb(2, "K2 H.264 waiting format clock=%u Hz\n", ast_format_get_sample_rate(h264_f.format));
+ 	return AST_MODULE_LOAD_SUCCESS;
+ }
+@@ -173,8 +179,10 @@
+ static int unload_module(void)
+ {
+-	return ast_format_def_unregister(h264_f.name);
++	int rc = ast_format_def_unregister(h264_f.name);
++	if (!rc) ao2_cleanup(h264_f.format);
++	return rc;
+ }
+ 
+-AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_LOAD_ORDER, "Raw H.264 data",
++AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_LOAD_ORDER, "Queue H.264 using negotiated scheduler clock",
+ 	.support_level = AST_MODULE_SUPPORT_CORE,
+ 	.load = load_module,

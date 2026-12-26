@@ -1,0 +1,6 @@
+run,build,pbx,client_session,agent_session,agent_end,wait_window_ms,wait_frames,audio_packets,energy_delta,audio_loss,plc_ms,client_agent_media_both_ways,sip_488_or_parse
+cancel30P7,g,15,uvn4ZTR9peqt,lzzNJtVUagDD,sip_cancel_received,4749,116,230,0.0389,0,0.0,False,0
+demo15P7,g,15,bmWQuSrb1e5w,RCaXpH7mES5v,sip_bye_received,14354,357,715,0.2502,0,0.0,True,0
+off05P7,g,15,R4iE0BVu8CM2,2UNL53dGqhRk,sip_bye_received,4349,0,209,0.0337,0,0.0,True,0
+cancel30P8,h,22,QJRrBWDujb7W,9YOV9Kt4gAP2,sip_cancel_received,4749,117,230,0.0381,0,0.0,False,0
+cancel30P9,j,22,9HUtz55v3x4M,Z8E2a2y1nb4r,sip_cancel_received,4738,117,231,0.0392,0,0.0,False,0

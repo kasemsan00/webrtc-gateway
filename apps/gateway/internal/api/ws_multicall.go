@@ -2,8 +2,6 @@ package api
 
 import (
 	"strings"
-
-	"webrtc-sip-gateway/internal/session"
 )
 
 // bindClientSession records per-call ownership while retaining sessionID for
@@ -13,7 +11,6 @@ func (s *Server) bindClientSession(client *WSClient, sessionID string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if client.ownedSessionIDs == nil {
 		client.ownedSessionIDs = make(map[string]struct{})
 	}
@@ -21,6 +18,15 @@ func (s *Server) bindClientSession(client *WSClient, sessionID string) {
 	delete(client.pendingIncoming, sessionID)
 	client.sessionID = sessionID
 	s.wsClients[sessionID] = client
+	info := client.connectionInfo()
+	s.mu.Unlock()
+	s.recordConnection(client, "session_bound")
+	if s.sessionMgr != nil {
+		if sess, ok := s.sessionMgr.GetSession(sessionID); ok {
+			sess.SetClientInfo(info)
+			sess.SetGatewayInstance(s.gatewayConfig.InstanceID)
+		}
+	}
 }
 
 func (s *Server) unbindClientSession(client *WSClient, sessionID string) {
@@ -103,16 +109,6 @@ func (s *Server) ownedClientSessionIDs(client *WSClient) []string {
 		ids = append(ids, client.sessionID)
 	}
 	return ids
-}
-
-func (s *Server) activeOwnedSessionCount(client *WSClient) int {
-	count := 0
-	for _, id := range s.ownedClientSessionIDs(client) {
-		if sess, ok := s.sessionMgr.GetSession(id); ok && sess != nil && sess.GetState() != session.StateEnded {
-			count++
-		}
-	}
-	return count
 }
 
 func (s *Server) agentClientCanAccessSession(client *WSClient, msg WSMessage) (bool, string) {

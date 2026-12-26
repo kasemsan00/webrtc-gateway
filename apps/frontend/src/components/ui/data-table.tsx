@@ -23,6 +23,7 @@ import {
 type DataTableProps<TData, TValue> = {
   columns: Array<ColumnDef<TData, TValue>>
   data: Array<TData>
+  getRowId?: (row: TData) => string
   emptyMessage?: string
   className?: string
   onRowClick?: (row: TData) => void
@@ -38,11 +39,13 @@ export function DataTable<TData, TValue>({
   className,
   onRowClick,
   getRowClassName,
+  getRowId,
   columnVisibility,
   onColumnVisibilityChange,
 }: DataTableProps<TData, TValue>) {
   const table = useReactTable({
     data,
+    ...(getRowId ? { getRowId } : {}),
     columns,
     getCoreRowModel: getCoreRowModel(),
     state: {

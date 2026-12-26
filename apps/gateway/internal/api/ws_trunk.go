@@ -9,12 +9,17 @@ import (
 
 	"webrtc-sip-gateway/internal/auth"
 	"webrtc-sip-gateway/internal/config"
+	"webrtc-sip-gateway/internal/logstore"
 	"webrtc-sip-gateway/internal/sip"
 )
 
 const (
 	trunkPNType = "apple"
 )
+
+type ramCredentialsTrunkResolver interface {
+	ResolveTrunkByCredentialsFromRAM(domain string, port int, username, password string) (*sip.Trunk, bool)
+}
 
 func normalizeTrunkPNAppID(appID string) string {
 	value := strings.TrimSpace(appID)
@@ -83,7 +88,8 @@ func (s *Server) updateTrunkPushContact(ctx context.Context, client *WSClient, t
 
 func (s *Server) handleWSTrunkPushToken(client *WSClient, msg WSMessage) {
 	ctx := context.Background()
-	if _, ok := normalizeDevicePlatform(msg.DevicePlatform); !ok {
+	devicePlatform, ok := normalizeDevicePlatform(msg.DevicePlatform)
+	if !ok {
 		s.sendWSError(client, msg.SessionID, "Invalid devicePlatform")
 		return
 	}
@@ -122,6 +128,15 @@ func (s *Server) handleWSTrunkPushToken(client *WSClient, msg WSMessage) {
 		s.sendWSError(client, msg.SessionID, err.Error())
 		return
 	}
+	if devicePlatform != "" {
+		s.mu.Lock()
+		changed := client.devicePlatform != devicePlatform
+		client.devicePlatform = devicePlatform
+		s.mu.Unlock()
+		if changed {
+			s.notifyWSClientChanged("updated", client)
+		}
+	}
 }
 
 // handleWSTrunkResolve resolves trunk ownership/route from either credentials or trunk ID/public ID.
@@ -139,6 +154,7 @@ func (s *Server) handleWSTrunkResolve(client *WSClient, msg WSMessage) {
 	var leaseOwner *string
 	var leaseUntil *time.Time
 	found := false
+	trunkEnabled := true
 
 	if msg.TrunkID > 0 || strings.TrimSpace(msg.TrunkPublicID) != "" {
 		if s.trunkManager == nil {
@@ -168,8 +184,22 @@ func (s *Server) handleWSTrunkResolve(client *WSClient, msg WSMessage) {
 			trunkID = resolvedID
 		}
 
-		trunk, err := s.trunkManager.GetTrunkByIDFromDB(ctx, trunkID)
-		if err != nil || trunk == nil {
+		var trunk *sip.Trunk
+		if s.gatewayConfig.SingleInstance {
+			if raw, ok := s.trunkManager.GetTrunkByID(trunkID); ok {
+				if ramTrunk, ok := raw.(*sip.Trunk); ok && ramTrunk != nil {
+					trunk = ramTrunk
+				}
+			}
+		}
+		if trunk == nil {
+			var err error
+			trunk, err = s.trunkManager.GetTrunkByIDFromDB(ctx, trunkID)
+			if err != nil {
+				trunk = nil
+			}
+		}
+		if trunk == nil {
 			reason := "No matching trunk ID/public ID"
 			s.sendWSMessage(client, WSMessage{Type: "trunk_not_found", Reason: reason})
 			s.sendWSError(client, msg.SessionID, fmt.Sprintf("Trunk not found: %s", reason))
@@ -177,6 +207,7 @@ func (s *Server) handleWSTrunkResolve(client *WSClient, msg WSMessage) {
 		}
 
 		found = true
+		trunkEnabled = trunk.Enabled
 		leaseOwner = trunk.LeaseOwner
 		leaseUntil = trunk.LeaseUntil
 		trunkPublicID = trunk.PublicID
@@ -190,28 +221,77 @@ func (s *Server) handleWSTrunkResolve(client *WSClient, msg WSMessage) {
 		// This allows DNS SRV resolution for hostnames without explicit port
 		port := msg.SIPPort
 
-		if s.logStore == nil {
-			s.sendWSError(client, msg.SessionID, "LogStore not available")
-			return
+		if s.gatewayConfig.SingleInstance && s.trunkManager != nil {
+			if ramResolver, ok := s.trunkManager.(ramCredentialsTrunkResolver); ok {
+				if ramTrunk, hit := ramResolver.ResolveTrunkByCredentialsFromRAM(msg.SIPDomain, port, msg.SIPUsername, msg.SIPPassword); hit && ramTrunk != nil {
+					found = true
+					trunkEnabled = ramTrunk.Enabled
+					trunkID = ramTrunk.ID
+					trunkPublicID = ramTrunk.PublicID
+					if strings.TrimSpace(ramTrunk.Username) != "" {
+						sipUsername = strings.TrimSpace(ramTrunk.Username)
+					}
+					leaseOwner = ramTrunk.LeaseOwner
+					leaseUntil = ramTrunk.LeaseUntil
+				}
+			}
 		}
 
-		var err error
-		trunkID, leaseOwner, leaseUntil, found, err = s.logStore.ResolveTrunkByCredentials(ctx, msg.SIPDomain, port, msg.SIPUsername, msg.SIPPassword)
-		if err != nil {
-			s.sendWSError(client, msg.SessionID, fmt.Sprintf("Failed to resolve trunk: %v", err))
-			return
-		}
 		if !found {
-			reason := "No matching trunk credentials"
-			s.sendWSMessage(client, WSMessage{Type: "trunk_not_found", Reason: reason})
-			s.sendWSError(client, msg.SessionID, fmt.Sprintf("Trunk not found: %s", reason))
-			return
-		}
+			if s.logStore == nil {
+				s.sendWSError(client, msg.SessionID, "LogStore not available")
+				return
+			}
 
-		if s.trunkManager != nil {
-			if trunk, getErr := s.trunkManager.GetTrunkByIDFromDB(ctx, trunkID); getErr == nil && trunk != nil {
-				trunkPublicID = trunk.PublicID
-				sipUsername = strings.TrimSpace(trunk.Username)
+			var err error
+			if resolver, ok := s.logStore.(logstore.TrunkDetailsResolver); ok {
+				var resolvedUsername string
+				trunkID, trunkPublicID, resolvedUsername, leaseOwner, leaseUntil, found, err = resolver.ResolveTrunkDetailsByCredentials(ctx, msg.SIPDomain, port, msg.SIPUsername, msg.SIPPassword)
+				if err != nil {
+					s.sendWSError(client, msg.SessionID, fmt.Sprintf("Failed to resolve trunk: %v", err))
+					return
+				}
+				if !found {
+					reason := "No matching trunk credentials"
+					s.sendWSMessage(client, WSMessage{Type: "trunk_not_found", Reason: reason})
+					s.sendWSError(client, msg.SessionID, fmt.Sprintf("Trunk not found: %s", reason))
+					return
+				}
+				if strings.TrimSpace(resolvedUsername) != "" {
+					sipUsername = strings.TrimSpace(resolvedUsername)
+				}
+			} else {
+				trunkID, leaseOwner, leaseUntil, found, err = s.logStore.ResolveTrunkByCredentials(ctx, msg.SIPDomain, port, msg.SIPUsername, msg.SIPPassword)
+				if err != nil {
+					s.sendWSError(client, msg.SessionID, fmt.Sprintf("Failed to resolve trunk: %v", err))
+					return
+				}
+				if !found {
+					reason := "No matching trunk credentials"
+					s.sendWSMessage(client, WSMessage{Type: "trunk_not_found", Reason: reason})
+					s.sendWSError(client, msg.SessionID, fmt.Sprintf("Trunk not found: %s", reason))
+					return
+				}
+
+				if s.trunkManager != nil {
+					var trunk *sip.Trunk
+					if s.gatewayConfig.SingleInstance {
+						if raw, ok := s.trunkManager.GetTrunkByID(trunkID); ok {
+							if ramTrunk, ok := raw.(*sip.Trunk); ok {
+								trunk = ramTrunk
+							}
+						}
+					}
+					if trunk == nil {
+						if dbTrunk, getErr := s.trunkManager.GetTrunkByIDFromDB(ctx, trunkID); getErr == nil {
+							trunk = dbTrunk
+						}
+					}
+					if trunk != nil {
+						trunkPublicID = trunk.PublicID
+						sipUsername = strings.TrimSpace(trunk.Username)
+					}
+				}
 			}
 		}
 	}
@@ -223,15 +303,28 @@ func (s *Server) handleWSTrunkResolve(client *WSClient, msg WSMessage) {
 		return
 	}
 
-	if leaseOwner == nil || *leaseOwner == "" || leaseUntil == nil || leaseUntil.Before(time.Now()) {
-		s.sendWSMessage(client, WSMessage{Type: "trunk_not_ready", Reason: "Trunk lease not active"})
-		return
+	locallyOwned := false
+	if s.gatewayConfig.SingleInstance {
+		if !trunkEnabled {
+			s.sendWSMessage(client, WSMessage{Type: "trunk_not_ready", Reason: "Trunk is disabled"})
+			return
+		}
+		locallyOwned = true
+	} else {
+		if leaseOwner == nil || *leaseOwner == "" || leaseUntil == nil || leaseUntil.Before(time.Now()) {
+			s.sendWSMessage(client, WSMessage{Type: "trunk_not_ready", Reason: "Trunk lease not active"})
+			return
+		}
+		locallyOwned = *leaseOwner == s.gatewayConfig.InstanceID
 	}
 
-	if *leaseOwner == s.gatewayConfig.InstanceID {
+	if locallyOwned {
 		s.mu.Lock()
 		client.trunkResolved = true
 		client.resolvedTrunkID = trunkID
+		if devicePlatform != "" {
+			client.devicePlatform = devicePlatform
+		}
 		s.mu.Unlock()
 		s.notifyWSClientChanged("updated", client)
 

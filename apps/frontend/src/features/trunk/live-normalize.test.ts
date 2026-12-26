@@ -86,6 +86,16 @@ describe('normalize lists', () => {
       1,
     )
     expect(normalizeSessions({ items: [] })).toEqual([])
+    const [normalizedSession] = normalizeSessions([
+      {
+        id: 's-codec',
+        state: 'active',
+        audioCodec: 'Opus',
+        videoCodec: 'H264',
+      },
+    ])
+    expect(normalizedSession.audioCodec).toBe('Opus')
+    expect(normalizedSession.videoCodec).toBe('H264')
     expect(normalizeWSClients([undefined, 3, { clientId: 'c' }])).toHaveLength(
       1,
     )

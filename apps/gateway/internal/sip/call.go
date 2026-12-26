@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -95,12 +96,8 @@ func (s *Server) resolveSessionSIPParams(sess *session.Session) (sipAuthParams, 
 // MakeCall initiates an outbound SIP INVITE
 func (s *Server) MakeCall(destination, from string, sess *session.Session) error {
 	started := time.Now()
-	ctx, span := telemetry.StartSIPSpan(context.Background(), "INVITE")
-	if sess != nil {
-		telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: sess.ID})
-	}
 	err := s.makeCall(destination, from, sess)
-	telemetry.EndSIP(ctx, span, "INVITE", started, 0, err)
+	telemetry.LogSIPTransaction(context.Background(), started, 0, err)
 	return err
 }
 
@@ -145,7 +142,7 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	sess.StartVideoRTCPFallbackWindow(4*time.Second, "call-start")
 
 	// For outbound calls: default Opus PT to 111 (will be updated from 200 OK answer if different)
-	sess.SIPOpusPT = 111
+	sess.SetSIPOpusPT(111)
 
 	// Start RTP listener for this session
 	rtpPort, err := s.startRTPListenerForSession(sess)
@@ -164,9 +161,14 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	includeVideo := session.ShouldPrimeVideoForSIPOffer(remoteSDP)
 	sess.SetSIPOfferIncludeVideo(includeVideo)
 	if includeVideo {
-		// Actively prime the WebRTC encoder before SIP INVITE so the outbound SDP
-		// can include H.264 sprop-parameter-sets on cold first calls.
-		sess.PrimeWebRTCVideoForSIPOffer(ctx, 5*time.Second)
+		primeTimeout := s.OfferVideoPrimeTimeout()
+		if primeTimeout > 0 {
+			// Actively prime the WebRTC encoder before SIP INVITE so the outbound SDP
+			// can include H.264 sprop-parameter-sets on cold first calls.
+			sess.PrimeWebRTCVideoForSIPOffer(ctx, primeTimeout)
+		} else {
+			fmt.Printf("[%s] 📈 video_prime_skip reason=timeout-disabled\n", sess.ID)
+		}
 	} else {
 		fmt.Printf("[%s] 📈 video_prime_skip reason=no-video-uplink\n", sess.ID)
 	}
@@ -176,28 +178,32 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	default:
 	}
 
+	// Pin local/public advertise IP for this dialog before building SDP and INVITE.
+	sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(params.Domain))
+
 	// Create SDP offer for the outbound call (with ICE-lite)
 	// If SPS/PPS are available, they will be included in sprop-parameter-sets
 	sdpOffer := s.createSDPOffer(rtpPort, sess)
 
-	payloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:    sess.ID,
 		Timestamp:    time.Now(),
 		Kind:         "sip_sdp_offer",
 		ContentType:  "application/sdp",
 		BodyBytesB64: "",
 		BodyText:     string(sdpOffer),
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "sip",
 		Name:      "sip_sdp_offer_created",
-		PayloadID: payloadID,
 	})
 
 	// Create INVITE request
 	inviteReq, err := s.createInviteRequestWithParams(destination, from, sdpOffer, params)
+	if err == nil {
+		addRouting(inviteReq, s.trunkRule(sess), s.dialogProfile(sess))
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create INVITE request: %w", err)
 	}
@@ -216,6 +222,7 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	s.notifySessionStateChange(sess, session.StateConnecting)
 	sess.SetCallInfo("outbound", from, destination, inviteReq.CallID().Value())
 
+	sess.VideoStage("invite")
 	fmt.Printf("[%s] Making outbound call to %s\n", sess.ID, destination)
 
 	// Send INVITE using TransactionRequest for proper response handling
@@ -227,15 +234,69 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 		return fmt.Errorf("failed to send INVITE: %w", err)
 	}
 	sess.SetOutboundInvite(tx, inviteReq)
-	defer sess.ClearOutboundInvite()
+	answered := false
+	defer func() {
+		if answered {
+			// Keep the answered INVITE (without its finished transaction) so a
+			// retransmitted 200 can still be ACKed by handleUnhandledSIPResponse.
+			_, req := sess.GetOutboundInvite()
+			sess.SetOutboundInvite(nil, req)
+			return
+		}
+		sess.ClearOutboundInvite()
+	}()
 	defer tx.Terminate()
 
-	// Handle responses from the transaction
+	answered, err = s.awaitOutboundInvite(ctx, tx, inviteReq, sess, params, false)
+	if answered {
+		cleanupOnError = false
+	}
+	return err
+}
+
+// An authenticated INVITE can still fail during media negotiation.
+func inviteFailureEvent(status int) string {
+	switch status {
+	case 401, 407:
+		return "sip_invite_auth_rejected"
+	case 488, 606:
+		return "sip_sdp_negotiation_failed"
+	default:
+		return "sip_invite_failed"
+	}
+}
+
+// awaitOutboundInvite reads the responses of an outbound INVITE client
+// transaction until a final response, the transaction ends, or ctx is done.
+// Every 1xx is provisional; 180/183 move the session to ringing. On the first
+// INVITE a 401/407 hands over to handleInviteAuth; on the authenticated INVITE
+// it means the credentials were rejected. answered is true once the call is
+// established (or the transaction ended without error), so the caller keeps
+// media transports open.
+func (s *Server) awaitOutboundInvite(
+	ctx context.Context,
+	tx sip.ClientTransaction,
+	inviteReq *sip.Request,
+	sess *session.Session,
+	params sipAuthParams,
+	authenticated bool,
+) (answered bool, err error) {
+	callID := ""
+	if h := inviteReq.CallID(); h != nil {
+		callID = h.Value()
+	}
+	dialogCSeq := 1
+	if cseq := inviteReq.CSeq(); cseq != nil {
+		dialogCSeq = int(cseq.SeqNo)
+	}
 	for {
 		select {
 		case res := <-tx.Responses():
 			if res == nil {
 				continue
+			}
+			if res.StatusCode >= 200 && (authenticated || (res.StatusCode != 401 && res.StatusCode != 407)) {
+				sess.SetInviteResult(res.StatusCode)
 			}
 
 			s.logEvent(&logstore.Event{
@@ -245,21 +306,18 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 				Name:          "sip_response_received",
 				SIPMethod:     string(inviteReq.Method),
 				SIPStatusCode: res.StatusCode,
-				SIPCallID:     inviteReq.CallID().Value(),
+				SIPCallID:     callID,
 			})
 
-			fmt.Printf("[%s] Received SIP response: %d %s\n", sess.ID, res.StatusCode, res.Reason)
+			fmt.Printf("[%s] Received SIP response: %d %s (authenticated=%v)\n", sess.ID, res.StatusCode, res.Reason, authenticated)
 
 			switch {
-			case res.StatusCode == 100:
-				// Trying - continue waiting
-				fmt.Printf("[%s] Call trying...\n", sess.ID)
-				continue
-
 			case res.StatusCode == 180 || res.StatusCode == 183:
-				// Ringing - update state and continue waiting
 				sess.UpdateState(session.StateRinging)
 				s.notifySessionStateChange(sess, session.StateRinging)
+				if res.StatusCode == 183 && len(res.Body()) > 0 {
+					s.applyEarlyMediaSDP(res.Body(), sess)
+				}
 				s.logEvent(&logstore.Event{
 					Timestamp:     time.Now(),
 					SessionID:     sess.ID,
@@ -271,15 +329,19 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 				fmt.Printf("[%s] Call ringing...\n", sess.ID)
 				continue
 
-			case res.StatusCode == 200:
-				if err := s.completeOutboundInvite200(ctx, inviteReq, res, sess, params, 1, false); err != nil {
-					return err
-				}
-				cleanupOnError = false
-				return nil
+			case res.IsProvisional():
+				// 100 Trying, 181 forwarded, 182 queued, 199 early dialog
+				// terminated: keep waiting for the final response.
+				continue
 
-			case res.StatusCode == 401 || res.StatusCode == 407:
-				// Authentication required - handle in separate function
+			case res.IsSuccess():
+				sess.VideoStage("ok")
+				if err := s.completeOutboundInvite200(ctx, inviteReq, res, sess, params, dialogCSeq, authenticated); err != nil {
+					return false, err
+				}
+				return true, nil
+
+			case (res.StatusCode == 401 || res.StatusCode == 407) && !authenticated:
 				fmt.Printf("[%s] Authentication required for INVITE\n", sess.ID)
 				s.logEvent(&logstore.Event{
 					Timestamp:     time.Now(),
@@ -287,29 +349,48 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 					Category:      "sip",
 					Name:          "sip_invite_auth_challenge",
 					SIPStatusCode: res.StatusCode,
-					SIPCallID:     inviteReq.CallID().Value(),
+					SIPCallID:     callID,
 				})
 				tx.Terminate() // Terminate current transaction before auth
-				if err := s.handleInviteAuth(ctx, inviteReq, res, sess); err != nil {
-					return err
-				}
-				cleanupOnError = false
-				return nil
+				return s.handleInviteAuth(ctx, inviteReq, res, sess)
 
-			default:
-				// Other final responses (4xx, 5xx, 6xx)
+			case res.StatusCode == 401 || res.StatusCode == 407:
+				// Still unauthorized - credentials might be wrong
+				sess.SetEndReason(endReasonAuthFailed)
 				sess.UpdateState(session.StateEnded)
 				s.notifySessionStateChange(sess, session.StateEnded)
 				s.logEvent(&logstore.Event{
 					Timestamp:     time.Now(),
 					SessionID:     sess.ID,
 					Category:      "sip",
-					Name:          "sip_invite_failed",
+					Name:          inviteFailureEvent(res.StatusCode),
 					SIPStatusCode: res.StatusCode,
-					SIPCallID:     inviteReq.CallID().Value(),
+					Data:          map[string]interface{}{"reason": res.Reason},
 				})
-				s.logSessionSnapshot(ctx, sess, "sip_invite_failed")
-				return fmt.Errorf("call failed with status: %d %s", res.StatusCode, res.Reason)
+				s.logSessionSnapshot(ctx, sess, inviteFailureEvent(res.StatusCode))
+				return false, fmt.Errorf("authentication failed - check username/password: %d %s", res.StatusCode, res.Reason)
+
+			default:
+				failedEvent := inviteFailureEvent(res.StatusCode)
+				// Other final responses (3xx, 4xx, 5xx, 6xx). A 487 that
+				// answers our own CANCEL is the caller hanging up, not a
+				// failure, so it carries no end reason.
+				if res.StatusCode != 487 || !sess.IsPendingCancelRequested() {
+					sess.SetEndReason(endReasonForSIPStatus(res.StatusCode))
+				}
+				sess.UpdateState(session.StateEnded)
+				s.notifySessionStateChange(sess, session.StateEnded)
+				s.logEvent(&logstore.Event{
+					Timestamp:     time.Now(),
+					SessionID:     sess.ID,
+					Category:      "sip",
+					Name:          failedEvent,
+					SIPStatusCode: res.StatusCode,
+					SIPCallID:     callID,
+					Data:          inviteFailureData(res.StatusCode, res.Reason, inviteReq),
+				})
+				s.logSessionSnapshot(ctx, sess, failedEvent)
+				return false, fmt.Errorf("call failed with status: %d %s", res.StatusCode, res.Reason)
 			}
 
 		case <-tx.Done():
@@ -322,13 +403,14 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 					SessionID: sess.ID,
 					Category:  "sip",
 					Name:      "sip_invite_transaction_error",
-					Data:      map[string]interface{}{"error": err.Error()},
+					Data:      map[string]interface{}{"error": err.Error(), "authenticated": authenticated},
 				})
-				s.logSessionSnapshot(ctx, sess, "sip_invite_transaction_error")
-				return fmt.Errorf("transaction error: %w", err)
+				snapCtx, snapCancel := detachedSnapshotContext(ctx)
+				s.logSessionSnapshot(snapCtx, sess, "sip_invite_transaction_error")
+				snapCancel()
+				return false, fmt.Errorf("transaction error: %w", err)
 			}
-			cleanupOnError = false
-			return nil
+			return true, nil
 
 		case <-ctx.Done():
 			// Best-effort CANCEL to terminate the pending INVITE on the SIP peer.
@@ -337,6 +419,7 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 				s.trySendCancel(inviteReq, sess)
 			}
 
+			sess.SetEndReason(endReasonNoAnswer)
 			sess.UpdateState(session.StateEnded)
 			s.notifySessionStateChange(sess, session.StateEnded)
 			s.logEvent(&logstore.Event{
@@ -345,36 +428,69 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 				Category:  "sip",
 				Name:      "sip_invite_timeout",
 			})
-			s.logSessionSnapshot(ctx, sess, "sip_invite_timeout")
-			return fmt.Errorf("call timed out")
+			snapCtx, snapCancel := detachedSnapshotContext(ctx)
+			s.logSessionSnapshot(snapCtx, sess, "sip_invite_timeout")
+			snapCancel()
+			return false, fmt.Errorf("call timed out")
 		}
 	}
 }
 
-// handleInviteAuth handles authentication for INVITE requests
-func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request, challenge *sip.Response, sess *session.Session) error {
+const detachedSnapshotTimeout = 3 * time.Second
+
+func detachedSnapshotContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), detachedSnapshotTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), detachedSnapshotTimeout)
+}
+
+// applyEarlyMediaSDP configures outbound RTP endpoints, payload types, and
+// SIP-side SPS/PPS from a 183 Session Progress SDP body so media warms up
+// during early media instead of waiting for 200 OK.
+func (s *Server) applyEarlyMediaSDP(sdpBody []byte, sess *session.Session) {
+	if sess == nil || len(sdpBody) == 0 {
+		return
+	}
+	if opusPT := parseOpusPayloadType(sdpBody); opusPT > 0 && opusPT != sess.GetSIPOpusPT() {
+		fmt.Printf("[%s] 🎵 Updated Opus PT from 183 early media: %d → %d\n", sess.ID, sess.GetSIPOpusPT(), opusPT)
+		sess.SetSIPOpusPT(opusPT)
+	}
+	preferredVideoCodec := ""
+	if sess.HasExplicitSIPVideoCodec() {
+		preferredVideoCodec = sess.GetSIPVideoCodec()
+	}
+	if codec, videoPT, ok := parseSIPVideoCodecAndPT(sdpBody, preferredVideoCodec); ok {
+		previousVideoPT := sess.GetSIPVideoPayloadType()
+		sess.SetSIPVideoCodec(codec)
+		sess.SetSIPVideoPayloadType(videoPT)
+		if previousVideoPT != videoPT {
+			fmt.Printf("[%s] 🎬 Updated %s PT from 183 early media: %d → %d\n", sess.ID, codec, previousVideoPT, videoPT)
+		}
+	}
+	seedSIPVideoSPSPPSFromSDP(sdpBody, sess, "sip-183")
+	asteriskIP, audioPort, _, _ := parseSDPMediaEndpoints(strings.Split(string(sdpBody), "\n"))
+	ip := net.ParseIP(strings.TrimSpace(asteriskIP))
+	if ip == nil || ip.IsUnspecified() || audioPort <= 0 {
+		return
+	}
+	s.parseAsteriskSDPAndSetEndpoints(sdpBody, sess)
+	sess.SeedInitialSIPMediaState(string(sdpBody))
+}
+
+// handleInviteAuth re-sends the INVITE with digest credentials and waits for
+// its final response. answered reports an established call.
+func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request, challenge *sip.Response, sess *session.Session) (answered bool, err error) {
 	params, err := s.resolveSessionSIPParams(sess)
 	if err != nil {
-		return fmt.Errorf("failed to resolve SIP auth params: %w", err)
+		return false, fmt.Errorf("failed to resolve SIP auth params: %w", err)
 	}
 	password := params.Password
 	if password == "" {
-		return fmt.Errorf("authentication required but no password configured")
+		return false, fmt.Errorf("authentication required but no password configured")
 	}
 
 	fmt.Printf("[%s] Creating authenticated INVITE request\n", sess.ID)
-
-	// Debug: Log WWW-Authenticate header
-	for _, header := range challenge.GetHeaders("WWW-Authenticate") {
-		fmt.Printf("[%s] WWW-Authenticate: %s\n", sess.ID, header.Value())
-	}
-
-	// Debug: Log credentials being used
-	fmt.Printf("[%s] Using credentials - Username: %s, Password length: %d\n",
-		sess.ID, params.Username, len(password))
-
-	// Debug: Log the Request-URI
-	fmt.Printf("[%s] Request URI: %s\n", sess.ID, originalReq.Recipient.String())
 
 	// Clone the original request
 	authReq := originalReq.Clone()
@@ -382,11 +498,15 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 	// Remove old Via header and add new one with fresh branch
 	authReq.RemoveHeader("Via")
 	transportUpper := strings.ToUpper(params.Transport)
+	advertiseIP := s.advertiseIPForSession(sess)
+	if advertiseIP == "" {
+		advertiseIP = s.advertiseIPForPeer(originalReq.Destination())
+	}
 	viaHop := &sip.ViaHeader{
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transportUpper,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -394,9 +514,9 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 	viaHop.Params = viaParams
 	authReq.PrependHeader(viaHop)
 
-	// Update CSeq to 2 for the authenticated request
-	authReq.RemoveHeader("CSeq")
-	authReq.AppendHeader(sip.NewHeader("CSeq", "2 INVITE"))
+	// CSeq: sipgo's digest transaction increments the typed CSeq header
+	// (1 -> 2). Keeping it typed keeps the wire value, CANCEL and ACK in step.
+	setRequestCSeq(authReq, 1, sip.INVITE)
 
 	// Ensure compatibility headers are present
 	if len(authReq.GetHeaders("User-Agent")) == 0 {
@@ -433,12 +553,9 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 
 	fmt.Printf("[%s] Sending authenticated INVITE with new Via/CSeq\n", sess.ID)
 
-	// Keep the authenticated INVITE so retransmitted 200 OKs can be ACKed
-	// after DoDigestAuth consumes the client transaction.
-	sess.SetOutboundInvite(nil, authReq)
-
-	// Use DoDigestAuth with the cloned request
-	res, err := s.sipClient.DoDigestAuth(ctx, authReq, challenge, digest)
+	// TransactionDigestAuth (not DoDigestAuth) so 180/183 still reach the
+	// client and a timeout can CANCEL this exact INVITE.
+	authTx, err := s.sipClient.TransactionDigestAuth(ctx, authReq, challenge, digest)
 	if err != nil {
 		sess.UpdateState(session.StateEnded)
 		s.notifySessionStateChange(sess, session.StateEnded)
@@ -446,73 +563,34 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 			Timestamp: time.Now(),
 			SessionID: sess.ID,
 			Category:  "sip",
-			Name:      "sip_invite_auth_failed",
+			Name:      "sip_invite_transport_failed",
 			Data:      map[string]interface{}{"error": err.Error()},
 		})
-		s.logSessionSnapshot(ctx, sess, "sip_invite_auth_failed")
-		return fmt.Errorf("authenticated INVITE failed: %w", err)
+		s.logSessionSnapshot(ctx, sess, "sip_invite_transport_failed")
+		return false, fmt.Errorf("authenticated INVITE failed: %w", err)
 	}
+	defer authTx.Terminate()
 
-	fmt.Printf("[%s] Auth INVITE response: %d %s\n", sess.ID, res.StatusCode, res.Reason)
+	// CANCEL and the 200 retransmit ACK must use the authenticated INVITE.
+	sess.SetOutboundInvite(authTx, authReq)
 
-	// Handle response
-	switch {
-	case res.StatusCode >= 100 && res.StatusCode < 200:
-		// Provisional response (100, 180, 183, etc.)
-		if res.StatusCode == 180 || res.StatusCode == 183 {
-			sess.UpdateState(session.StateRinging)
-			s.notifySessionStateChange(sess, session.StateRinging)
-			fmt.Printf("[%s] Call ringing...\n", sess.ID)
-		}
-		return nil
+	return s.awaitOutboundInvite(ctx, authTx, authReq, sess, params, true)
+}
 
-	case res.StatusCode == 200:
-		if err := s.completeOutboundInvite200(ctx, authReq, res, sess, params, 2, true); err != nil {
-			return err
-		}
-		return nil
-
-	case res.StatusCode == 401 || res.StatusCode == 407:
-		// Still unauthorized - credentials might be wrong
-		sess.UpdateState(session.StateEnded)
-		s.notifySessionStateChange(sess, session.StateEnded)
-		s.logEvent(&logstore.Event{
-			Timestamp:     time.Now(),
-			SessionID:     sess.ID,
-			Category:      "sip",
-			Name:          "sip_invite_auth_rejected",
-			SIPStatusCode: res.StatusCode,
-			Data:          map[string]interface{}{"reason": res.Reason},
-		})
-		s.logSessionSnapshot(ctx, sess, "sip_invite_auth_rejected")
-		return fmt.Errorf("authentication failed - check username/password: %d %s", res.StatusCode, res.Reason)
-
-	default:
-		// Other final responses (4xx, 5xx, 6xx)
-		sess.UpdateState(session.StateEnded)
-		s.notifySessionStateChange(sess, session.StateEnded)
-		s.logEvent(&logstore.Event{
-			Timestamp:     time.Now(),
-			SessionID:     sess.ID,
-			Category:      "sip",
-			Name:          "sip_invite_auth_failed",
-			SIPStatusCode: res.StatusCode,
-			Data:          map[string]interface{}{"reason": res.Reason},
-		})
-		s.logSessionSnapshot(ctx, sess, "sip_invite_auth_failed")
-		return fmt.Errorf("authenticated call failed: %d %s", res.StatusCode, res.Reason)
+// setRequestCSeq replaces the CSeq header with a typed one. sipgo parses a
+// generic CSeq header lazily into a separate copy, so incrementing that copy
+// (as its digest auth does) would not change what goes on the wire.
+func setRequestCSeq(req *sip.Request, seq uint32, method sip.RequestMethod) {
+	for req.RemoveHeader("CSeq") {
 	}
+	req.AppendHeader(&sip.CSeqHeader{SeqNo: seq, MethodName: method})
 }
 
 // Hangup terminates a SIP call by sending BYE to Asterisk
 func (s *Server) Hangup(sess *session.Session) error {
 	started := time.Now()
-	ctx, span := telemetry.StartSIPSpan(context.Background(), "BYE")
-	if sess != nil {
-		telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: sess.ID})
-	}
 	err := s.hangup(sess)
-	telemetry.EndSIP(ctx, span, "BYE", started, 0, err)
+	telemetry.LogSIPTransaction(context.Background(), started, 0, err)
 	return err
 }
 
@@ -527,11 +605,21 @@ func (s *Server) hangup(sess *session.Session) error {
 
 	if s.sipClient == nil {
 		fmt.Printf("[%s] ❌ Cannot send BYE: sipClient is nil\n", sess.ID)
+		sess.UpdateState(session.StateEnded)
+		s.notifySessionStateChange(sess, session.StateEnded)
+		sess.CloseMediaTransports()
+		session.ClosePeerConnectionAsync(sess.DetachPeerConnection(), sess.ID)
+		s.logSessionSnapshot(context.Background(), sess, "sip_hangup")
 		return nil
 	}
 
 	if sipCallID == "" {
 		fmt.Printf("[%s] ❌ Cannot send BYE: SIPCallID is empty\n", sess.ID)
+		sess.UpdateState(session.StateEnded)
+		s.notifySessionStateChange(sess, session.StateEnded)
+		sess.CloseMediaTransports()
+		session.ClosePeerConnectionAsync(sess.DetachPeerConnection(), sess.ID)
+		s.logSessionSnapshot(context.Background(), sess, "sip_hangup")
 		return nil
 	}
 
@@ -612,7 +700,9 @@ func (s *Server) hangup(sess *session.Session) error {
 		Category:  "sip",
 		Name:      "session_ended",
 	})
-	s.logSessionSnapshot(ctx, sess, "sip_hangup")
+	snapCtx, snapCancel := detachedSnapshotContext(ctx)
+	s.logSessionSnapshot(snapCtx, sess, "sip_hangup")
+	snapCancel()
 	fmt.Printf("[%s] Call terminated\n", sess.ID)
 
 	return nil
@@ -632,6 +722,7 @@ func (s *Server) CancelPendingCall(sess *session.Session) error {
 		sess.UpdateState(session.StateEnded)
 		s.notifySessionStateChange(sess, session.StateEnded)
 		sess.CloseMediaTransports()
+		s.logSessionSnapshot(context.Background(), sess, "sip_cancel_pre_invite")
 		return nil
 	}
 	if s.sipClient == nil {
@@ -713,12 +804,8 @@ func (s *Server) CancelPendingCall(sess *session.Session) error {
 // AcceptCall accepts an incoming SIP call by sending 200 OK
 func (s *Server) AcceptCall(sess *session.Session) error {
 	started := time.Now()
-	ctx, span := telemetry.StartSIPSpan(context.Background(), "INVITE")
-	if sess != nil {
-		telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: sess.ID})
-	}
 	err := s.acceptCall(sess)
-	telemetry.EndSIP(ctx, span, "INVITE", started, 200, err)
+	telemetry.LogSIPTransaction(context.Background(), started, 200, err)
 	return err
 }
 
@@ -774,26 +861,24 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	if len(inviteBody) > 0 {
 		fmt.Printf("[%s] 📡 Parsing INVITE SDP to get Asterisk endpoints + Opus PT...\n", sess.ID)
 
-		invitePayloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+		s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 			SessionID:   sess.ID,
 			Timestamp:   time.Now(),
 			Kind:        "sip_sdp_offer",
 			ContentType: "application/sdp",
 			BodyText:    string(inviteBody),
-		})
-		s.logEvent(&logstore.Event{
+		}, &logstore.Event{
 			Timestamp: time.Now(),
 			SessionID: sess.ID,
 			Category:  "sip",
 			Name:      "sip_inbound_invite_sdp_received",
-			PayloadID: invitePayloadID,
 			SIPCallID: req.CallID().Value(),
 		})
 
 		// Parse Opus payload type from INVITE SDP
 		opusPT := parseOpusPayloadType(inviteBody)
 		if opusPT > 0 {
-			sess.SIPOpusPT = opusPT
+			sess.SetSIPOpusPT(opusPT)
 			fmt.Printf("[%s] 🎵 Negotiated Opus payload type: %d (from INVITE SDP)\n", sess.ID, opusPT)
 			s.logEvent(&logstore.Event{
 				Timestamp: time.Now(),
@@ -804,32 +889,47 @@ func (s *Server) acceptCall(sess *session.Session) error {
 			})
 		} else {
 			// Fallback to default if not found in INVITE
-			sess.SIPOpusPT = 111
+			sess.SetSIPOpusPT(111)
 			fmt.Printf("[%s] ⚠️ No Opus in INVITE SDP, defaulting to PT=111\n", sess.ID)
 		}
 
 		s.parseAsteriskSDPAndSetEndpoints(inviteBody, sess)
 	} else {
 		fmt.Printf("[%s] ⚠️ No INVITE SDP to parse - WebRTC→Asterisk may not work\n", sess.ID)
-		sess.SIPOpusPT = 111 // Default
+		sess.SetSIPOpusPT(111) // Default
+	}
+
+	if sess.GetSIPAdvertiseIP() == "" {
+		sess.SetSIPAdvertiseIP(s.advertiseIPForPeer(req.Source()))
 	}
 
 	// Create SDP answer using negotiated Opus PT and constraints from INVITE offer.
 	sdpOffer := s.createSDPAnswerForInvite(rtpPort, sess, inviteBody)
+	if len(inviteBody) > 0 {
+		sess.SeedInitialSIPMediaState(string(inviteBody))
+	}
 	sess.RememberSIPAnswer(sdpOffer)
+	// The remembered answer stays in the gateway's own audio[+video] form.
+	// What goes on the wire mirrors the INVITE's m-lines, so an m-line the
+	// gateway does not use is refused in place instead of being left out.
+	// A second m=video on the initial INVITE is refused: a screen share
+	// starts after the call is answered.
+	sdpOffer, _ = s.answerSDPForInboundOffer(sess, sdpOffer, inviteBody, false)
+	s.recordProfile(sess, string(sdpOffer), nil, req)
+	sess.RememberLastWireSIPAnswer(sdpOffer)
 
 	// Create 200 OK response using original request
 	okRes := sip.NewResponseFromRequest(req, 200, "OK", sdpOffer)
 	okRes.AppendHeader(&sip.ContactHeader{
-		Address: sip.Uri{Host: s.publicAddress, Port: s.sipPort},
+		Address: s.sessionContactURI(sess, req),
 	})
 	okRes.AppendHeader(&contentTypeHeaderSDPCall)
 
 	// Send 200 OK
 	if err := tx.Respond(okRes); err != nil {
 		// Proxy/retransmission timing can report "transaction terminated"
-		// even though ACK fallback can still complete dialog establishment.
-		if isBenignIncomingAcceptRespondError(err) {
+		// after a response. Preserve the original INVITE and response tags.
+		if isBenignIncomingRespondError(err) {
 			fmt.Printf("⚠️ [%s] Non-fatal 200 OK response warning: %v\n", sess.ID, err)
 			s.logEvent(&logstore.Event{
 				Timestamp: time.Now(),
@@ -844,19 +944,17 @@ func (s *Server) acceptCall(sess *session.Session) error {
 		}
 	}
 
-	answerPayloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
 		Timestamp:   time.Now(),
 		Kind:        "sip_sdp_answer",
 		ContentType: "application/sdp",
 		BodyText:    string(sdpOffer),
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "sip",
 		Name:      "sip_200_ok_sent",
-		PayloadID: answerPayloadID,
 		SIPCallID: req.CallID().Value(),
 	})
 
@@ -909,16 +1007,17 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	return nil
 }
 
-func isBenignIncomingAcceptRespondError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errMsg := strings.ToLower(err.Error())
-	return strings.Contains(errMsg, "transaction terminated")
+// IsTransactionCanceled identifies an INVITE canceled by the peer, including
+// errors wrapped while writing the final response.
+func IsTransactionCanceled(err error) bool {
+	return errors.Is(err, sip.ErrTransactionCanceled)
 }
 
-func isBenignIncomingRejectRespondError(err error) bool {
-	if err == nil {
+// isBenignIncomingRespondError reports a respond error caused by the INVITE
+// server transaction already being gone. A canceled INVITE is only safe
+// when rejecting a call, never when accepting it.
+func isBenignIncomingRespondError(err error) bool {
+	if err == nil || IsTransactionCanceled(err) {
 		return false
 	}
 	errMsg := strings.ToLower(err.Error())
@@ -928,16 +1027,12 @@ func isBenignIncomingRejectRespondError(err error) bool {
 // RejectCall rejects an incoming SIP call by sending 486 Busy Here
 func (s *Server) RejectCall(sess *session.Session, reason string) error {
 	started := time.Now()
-	ctx, span := telemetry.StartSIPSpan(context.Background(), "INVITE")
-	if sess != nil {
-		telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: sess.ID})
-	}
 	err := s.rejectCall(sess, reason)
 	status := 486
 	if reason == "no_answer" || reason == "unavailable" || reason == "offline" {
 		status = 480
 	}
-	telemetry.EndSIP(ctx, span, "INVITE", started, status, err)
+	telemetry.LogSIPTransaction(context.Background(), started, status, err)
 	return err
 }
 
@@ -966,14 +1061,6 @@ func (s *Server) rejectCall(sess *session.Session, reason string) error {
 	fmt.Printf("📴 [%s] Sending SIP reject to caller (reason=%s status=%d %s)\n", sess.ID, reason, code, reasonPhrase)
 
 	ctx := context.Background()
-	s.logEvent(&logstore.Event{
-		Timestamp: time.Now(),
-		SessionID: sess.ID,
-		Category:  "sip",
-		Name:      "sip_inbound_rejected",
-		Data:      map[string]interface{}{"reason": reason, "status": code},
-	})
-
 	var rejectRes *sip.Response
 	if req, ok := storedReq.(*sip.Request); ok && req != nil {
 		rejectRes = sip.NewResponseFromRequest(req, code, reasonPhrase, nil)
@@ -981,22 +1068,33 @@ func (s *Server) rejectCall(sess *session.Session, reason string) error {
 		rejectRes = sip.NewResponse(code, reasonPhrase)
 	}
 	if err := tx.Respond(rejectRes); err != nil {
-		if isBenignIncomingRejectRespondError(err) {
-			fmt.Printf("⚠️ [%s] Reject response warning: %v\n", sess.ID, err)
-			s.logEvent(&logstore.Event{
-				Timestamp: time.Now(),
-				SessionID: sess.ID,
-				Category:  "sip",
-				Name:      "sip_reject_send_warning",
-				Data: map[string]interface{}{
-					"reason": reason,
-					"status": code,
-					"error":  err.Error(),
-				},
-			})
-		} else {
+		// The PBX may CANCEL at exactly the ring deadline. sipgo has
+		// already handled that CANCEL and the INVITE's 487. The terminal
+		// action owner must still persist its decision before deletion.
+		if !IsTransactionCanceled(err) && !isBenignIncomingRespondError(err) {
 			return fmt.Errorf("failed to send reject response: %w", err)
 		}
+		fmt.Printf("⚠️ [%s] Reject response warning: %v\n", sess.ID, err)
+		s.logEvent(&logstore.Event{
+			Timestamp: time.Now(),
+			SessionID: sess.ID,
+			Category:  "sip",
+			Name:      "sip_reject_send_warning",
+			Data: map[string]interface{}{
+				"reason": reason,
+				"status": code,
+				"error":  err.Error(),
+			},
+		})
+	} else {
+		s.logEvent(&logstore.Event{
+			Timestamp: time.Now(),
+			SessionID: sess.ID,
+			Category:  "sip",
+			Name:      "sip_inbound_rejected",
+			Data:      map[string]interface{}{"reason": reason, "status": code},
+		})
+		fmt.Printf("✅ [%s] Incoming call rejected (%d %s)\n", sess.ID, code, reasonPhrase)
 	}
 
 	// Update session state
@@ -1007,7 +1105,6 @@ func (s *Server) rejectCall(sess *session.Session, reason string) error {
 	// Clear stored transaction
 	sess.ClearIncomingInvite()
 
-	fmt.Printf("✅ [%s] Incoming call rejected (%d %s)\n", sess.ID, code, reasonPhrase)
 	return nil
 }
 
@@ -1034,18 +1131,6 @@ func (s *Server) SendDTMF(sess *session.Session, digits string) error {
 	return nil
 }
 
-// createInviteRequest creates a SIP INVITE request (legacy)
-func (s *Server) createInviteRequest(destination, from string, sdpBody []byte) (*sip.Request, error) {
-	params := sipAuthParams{
-		Domain:    s.getActiveDomain(),
-		Port:      s.getActivePort(),
-		Username:  s.getActiveUsername(),
-		Password:  s.getActivePassword(),
-		Transport: "tcp",
-	}
-	return s.createInviteRequestWithParams(destination, from, sdpBody, params)
-}
-
 // createInviteRequestWithParams creates a SIP INVITE request with explicit SIP params
 func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody []byte, params sipAuthParams) (*sip.Request, error) {
 	domain := params.Domain
@@ -1054,8 +1139,8 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 	transportLower := strings.ToLower(params.Transport)
 	fromUser := normalizeSIPUser(from)
 
-	// Resolve destination domain
-	ips, err := net.LookupIP(domain)
+	// Resolve destination domain (30s TTL cache)
+	ips, err := cachedLookupIP(domain)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve SIP domain %s: %w", domain, err)
 	}
@@ -1077,6 +1162,18 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 		// Successfully parsed as URI with username
 		username = parsedURI.User
 	}
+	// destination and from come from WebSocket clients (including the
+	// unauthenticated /ws-public). sipgo writes the user part verbatim, so a
+	// CR/LF here would inject SIP headers.
+	if err := validateSIPUserPart(username); err != nil {
+		return nil, fmt.Errorf("invalid destination: %w", err)
+	}
+	if fromUser != "" {
+		if err := validateSIPUserPart(fromUser); err != nil {
+			return nil, fmt.Errorf("invalid from: %w", err)
+		}
+	}
+
 	// For INVITE, always use domain as host (not the host from destination)
 	// NO PORT in Request-URI (like Linphone)
 	recipient := sip.Uri{
@@ -1084,6 +1181,8 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 		Host: domain,
 		Port: 0,
 	}
+
+	advertiseIP := s.advertiseIPForPeer(resolvedIP)
 
 	// Create INVITE request
 	req := sip.NewRequest(sip.INVITE, recipient)
@@ -1094,7 +1193,7 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transportUpper,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -1121,11 +1220,11 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 	})
 
 	// Add Call-ID
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), s.publicAddress)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// Add CSeq
-	req.AppendHeader(sip.NewHeader("CSeq", "1 INVITE"))
+	req.AppendHeader(&sip.CSeqHeader{SeqNo: 1, MethodName: sip.INVITE})
 
 	// Add Max-Forwards
 	req.AppendHeader(sip.NewHeader("Max-Forwards", "70"))
@@ -1142,7 +1241,7 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 	// Add Contact header
 	contactUri := sip.Uri{
 		User: fromUser,
-		Host: s.publicAddress,
+		Host: advertiseIP,
 		Port: s.sipPort,
 	}
 	contactUriParams := sip.NewParams()
@@ -1165,6 +1264,26 @@ func (s *Server) createInviteRequestWithParams(destination, from string, sdpBody
 	req.SetTransport(transportUpper)
 
 	return req, nil
+}
+
+// validateSIPUserPart rejects a SIP URI user part that would break the
+// request it is written into: empty, over 128 bytes, control characters or
+// whitespace (header injection), or URI/header delimiters. Dial-string
+// characters such as * # + are allowed.
+func validateSIPUserPart(user string) error {
+	if user == "" {
+		return fmt.Errorf("empty SIP user")
+	}
+	if len(user) > 128 {
+		return fmt.Errorf("SIP user longer than 128 bytes")
+	}
+	for i := 0; i < len(user); i++ {
+		c := user[i]
+		if c <= 0x20 || c == 0x7f || strings.IndexByte(`<>"@:\`, c) >= 0 {
+			return fmt.Errorf("SIP user contains invalid character %q", c)
+		}
+	}
+	return nil
 }
 
 func normalizeSIPUser(user string) string {
@@ -1220,6 +1339,18 @@ func (s *Server) resolveDialogDomainPort(sess *session.Session) (string, int) {
 		fallbackPort = 5060
 	}
 	return fallbackDomain, fallbackPort
+}
+
+// dialogTransport is the transport in-dialog requests use: the trunk's (or
+// the account's) configured transport, defaulting to TCP.
+func (s *Server) dialogTransport(sess *session.Session) (upper, lower string) {
+	lower = "tcp"
+	if params, err := s.resolveSessionSIPParams(sess); err == nil {
+		if t := strings.ToLower(strings.TrimSpace(params.Transport)); t != "" {
+			lower = t
+		}
+	}
+	return strings.ToUpper(lower), lower
 }
 
 // createBYERequest creates a SIP BYE request for terminating a call
@@ -1289,10 +1420,11 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 		recipient.Host = domain
 	}
 
-	fmt.Printf("[%s] BYE target source=%s domain=%s port=%d\n", sess.ID, source, domain, port)
+	transportUpper, transportLower := s.dialogTransport(sess)
+	fmt.Printf("[%s] BYE target source=%s domain=%s port=%d transport=%s\n", sess.ID, source, domain, port, transportLower)
 
-	// Resolve destination domain
-	ips, err := net.LookupIP(domain)
+	// Resolve destination domain (30s TTL cache)
+	ips, err := cachedLookupIP(domain)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve SIP domain %s: %w", domain, err)
 	}
@@ -1305,6 +1437,11 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 		fmt.Printf("[%s] BYE Request-URI (debug): %s\n", sess.ID, recipient.String())
 	}
 
+	advertiseIP := sess.GetSIPAdvertiseIP()
+	if advertiseIP == "" {
+		advertiseIP = s.advertiseIPForPeer(resolvedIP)
+	}
+
 	// Create BYE request
 	req := sip.NewRequest(sip.BYE, recipient)
 
@@ -1312,8 +1449,8 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 	viaHop := &sip.ViaHeader{
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
-		Transport:       "TCP",
-		Host:            s.publicAddress,
+		Transport:       transportUpper,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	viaParams := sip.NewParams()
@@ -1415,11 +1552,11 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 	}
 	contactUri := sip.Uri{
 		User: contactUser,
-		Host: s.publicAddress,
+		Host: advertiseIP,
 		Port: s.sipPort,
 	}
 	byeContactParams := sip.NewParams()
-	byeContactParams.Add("transport", "tcp")
+	byeContactParams.Add("transport", transportLower)
 	contactUri.UriParams = byeContactParams
 	req.AppendHeader(&sip.ContactHeader{
 		Address: contactUri,
@@ -1432,8 +1569,9 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 	destinationAddr := fmt.Sprintf("%s:%d", resolvedIP, port)
 	req.SetDestination(destinationAddr)
 
-	// CRITICAL: Force TCP transport to prevent sipgo from switching transports
-	req.SetTransport("TCP")
+	// Pin the dialog's transport so sipgo does not fall back to its default
+	// (UDP). Hold re-INVITE, MESSAGE and INFO reuse this builder.
+	req.SetTransport(transportUpper)
 
 	// Do not log "Created BYE" here. MESSAGE, INFO, and hold re-INVITE reuse
 	// this builder as a dialog template and rewrite the method afterwards.
@@ -1448,6 +1586,16 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 
 // sendAckForInvite creates and sends an ACK request for a 200 OK response to INVITE
 func (s *Server) sendAckForInvite(inviteReq *sip.Request, res *sip.Response) {
+	ackReq := s.buildAckForInvite(inviteReq, res)
+	s.sendBuiltAck(ackReq, ackReq.Recipient)
+}
+
+// buildAckForInvite builds the ACK for a 2xx to inviteReq. It travels along the
+// dialog's route set: a dialog-creating 200 carries it as Record-Route, but the
+// 200 to an in-dialog re-INVITE usually does not, so that ACK reuses the
+// re-INVITE's own Route headers. Without them the proxy drops the ACK, Asterisk
+// keeps retransmitting its 200 and hangs up the call after about 6 seconds.
+func (s *Server) buildAckForInvite(inviteReq *sip.Request, res *sip.Response) *sip.Request {
 	// Use Contact header from response as Request-URI if available
 	recipient := inviteReq.Recipient
 	if contact := res.Contact(); contact != nil {
@@ -1457,24 +1605,33 @@ func (s *Server) sendAckForInvite(inviteReq *sip.Request, res *sip.Response) {
 	// Create ACK request
 	ackReq := sip.NewRequest(sip.ACK, recipient)
 
-	// Handle Record-Route headers from response
-	recordRoutes := res.GetHeaders("Record-Route")
-	for i := len(recordRoutes) - 1; i >= 0; i-- {
-		ackReq.AppendHeader(sip.NewHeader("Route", recordRoutes[i].Value()))
+	if inDialogRequest(inviteReq) {
+		for _, route := range inviteReq.GetHeaders("Route") {
+			ackReq.AppendHeader(sip.NewHeader("Route", route.Value()))
+		}
+	} else {
+		recordRoutes := res.GetHeaders("Record-Route")
+		for i := len(recordRoutes) - 1; i >= 0; i-- {
+			ackReq.AppendHeader(sip.NewHeader("Route", recordRoutes[i].Value()))
+		}
 	}
 
 	// Copy Via header from INVITE (with new branch)
 	inviteVia := inviteReq.Via()
 	transport := "TCP"
+	advertiseIP := s.advertiseIPForPeer(inviteReq.Destination())
 	if inviteVia != nil {
 		transport = inviteVia.Transport
+		if inviteVia.Host != "" {
+			advertiseIP = inviteVia.Host
+		}
 	}
 
 	viaHop := &sip.ViaHeader{
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       transport,
-		Host:            s.publicAddress,
+		Host:            advertiseIP,
 		Port:            s.sipPort,
 	}
 	ackViaParams := sip.NewParams()
@@ -1514,7 +1671,21 @@ func (s *Server) sendAckForInvite(inviteReq *sip.Request, res *sip.Response) {
 	}
 
 	ackReq.SetTransport(transport)
+	return ackReq
+}
 
+// inDialogRequest reports whether req was sent inside an established dialog
+// (its To carries the remote tag), such as a hold or media re-INVITE.
+func inDialogRequest(req *sip.Request) bool {
+	to := req.To()
+	if to == nil || to.Params == nil {
+		return false
+	}
+	tag, ok := to.Params.Get("tag")
+	return ok && tag != ""
+}
+
+func (s *Server) sendBuiltAck(ackReq *sip.Request, recipient sip.Uri) {
 	if s.sipClient == nil {
 		fmt.Printf("ACK not sent: sipClient is nil (Request-URI: %s)\n", recipient.String())
 		return
@@ -1573,19 +1744,26 @@ func (s *Server) completeOutboundInvite200(
 			fmt.Printf("SDP answer received: bytes=%d\n", len(res.Body()))
 		}
 		opusPT = parseOpusPayloadType(res.Body())
-		if opusPT > 0 && opusPT != sess.SIPOpusPT {
-			fmt.Printf("[%s] 🎵 Updated Opus PT from answer: %d → %d\n", sess.ID, sess.SIPOpusPT, opusPT)
-			sess.SIPOpusPT = opusPT
+		if previousOpusPT := sess.GetSIPOpusPT(); opusPT > 0 && opusPT != previousOpusPT {
+			fmt.Printf("[%s] 🎵 Updated Opus PT from answer: %d → %d\n", sess.ID, previousOpusPT, opusPT)
+			sess.SetSIPOpusPT(opusPT)
 			opusUpdated = true
 		}
-		if videoPT, ok := parseH264PayloadType(res.Body()); ok {
+		preferredVideoCodec := ""
+		if sess.HasExplicitSIPVideoCodec() {
+			preferredVideoCodec = sess.GetSIPVideoCodec()
+		}
+		if codec, videoPT, ok := parseSIPVideoCodecAndPT(res.Body(), preferredVideoCodec); ok {
 			previousVideoPT := sess.GetSIPVideoPayloadType()
+			sess.SetSIPVideoCodec(codec)
 			sess.SetSIPVideoPayloadType(videoPT)
 			if previousVideoPT != videoPT {
-				fmt.Printf("[%s] 🎬 Updated H264 PT from answer: %d → %d\n", sess.ID, previousVideoPT, videoPT)
+				fmt.Printf("[%s] 🎬 Updated %s PT from answer: %d → %d\n", sess.ID, codec, previousVideoPT, videoPT)
 			}
 		}
 		s.parseAsteriskSDPAndSetEndpoints(res.Body(), sess)
+		s.recordProfile(sess, string(res.Body()), inviteReq, res)
+		sess.SeedInitialSIPMediaState(string(res.Body()))
 	}
 
 	sess.UpdateState(session.StateActive)
@@ -1616,19 +1794,17 @@ func (s *Server) completeOutboundInvite200(
 		})
 	}
 	if len(res.Body()) > 0 {
-		answerPayloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+		s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 			SessionID:   sess.ID,
 			Timestamp:   time.Now(),
 			Kind:        "sip_sdp_answer",
 			ContentType: "application/sdp",
 			BodyText:    string(res.Body()),
-		})
-		s.logEvent(&logstore.Event{
+		}, &logstore.Event{
 			Timestamp:     time.Now(),
 			SessionID:     sess.ID,
 			Category:      "sip",
 			Name:          "sip_sdp_answer_received",
-			PayloadID:     answerPayloadID,
 			SIPStatusCode: res.StatusCode,
 			SIPCallID:     callIDValue,
 		})
@@ -1673,6 +1849,15 @@ func (s *Server) handleUnhandledSIPResponse(res *sip.Response) {
 	inviteReq, _ := storedReq.(*sip.Request)
 	if inviteReq == nil {
 		return
+	}
+	if stored := inviteReq.CSeq(); stored == nil || stored.SeqNo != cseq.SeqNo {
+		// A 200 to a later in-dialog re-INVITE (hold, media change): ACK it along
+		// the dialog, not with the first INVITE's headers.
+		dialogReq, err := s.createBYERequest(sess)
+		if err != nil {
+			return
+		}
+		inviteReq = dialogReq
 	}
 	fmt.Printf("[%s] ACK retransmit for unhandled INVITE 200\n", sess.ID)
 	s.sendAckForInvite(inviteReq, res)

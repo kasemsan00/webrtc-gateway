@@ -11,10 +11,12 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as WsClientsRouteImport } from './routes/ws-clients'
 import { Route as TrunksRouteImport } from './routes/trunks'
+import { Route as SipServersRouteImport } from './routes/sip-servers'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SessionsRouteImport } from './routes/sessions'
 import { Route as SessionDirectoryRouteImport } from './routes/session-directory'
 import { Route as PublicAccountsRouteImport } from './routes/public-accounts'
+import { Route as MultiStreamTestRouteImport } from './routes/multi-stream-test'
 import { Route as LogsRouteImport } from './routes/logs'
 import { Route as InstancesRouteImport } from './routes/instances'
 import { Route as DashboardRouteImport } from './routes/dashboard'
@@ -32,6 +34,11 @@ const WsClientsRoute = WsClientsRouteImport.update({
 const TrunksRoute = TrunksRouteImport.update({
   id: '/trunks',
   path: '/trunks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SipServersRoute = SipServersRouteImport.update({
+  id: '/sip-servers',
+  path: '/sip-servers',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -52,6 +59,11 @@ const SessionDirectoryRoute = SessionDirectoryRouteImport.update({
 const PublicAccountsRoute = PublicAccountsRouteImport.update({
   id: '/public-accounts',
   path: '/public-accounts',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MultiStreamTestRoute = MultiStreamTestRouteImport.update({
+  id: '/multi-stream-test',
+  path: '/multi-stream-test',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LogsRoute = LogsRouteImport.update({
@@ -102,10 +114,12 @@ export interface FileRoutesByFullPath {
   '/dashboard': typeof DashboardRoute
   '/instances': typeof InstancesRoute
   '/logs': typeof LogsRoute
+  '/multi-stream-test': typeof MultiStreamTestRoute
   '/public-accounts': typeof PublicAccountsRoute
   '/session-directory': typeof SessionDirectoryRoute
   '/sessions': typeof SessionsRouteWithChildren
   '/settings': typeof SettingsRoute
+  '/sip-servers': typeof SipServersRoute
   '/trunks': typeof TrunksRoute
   '/ws-clients': typeof WsClientsRoute
   '/sessions/$sessionId': typeof SessionsSessionIdRoute
@@ -118,9 +132,11 @@ export interface FileRoutesByTo {
   '/dashboard': typeof DashboardRoute
   '/instances': typeof InstancesRoute
   '/logs': typeof LogsRoute
+  '/multi-stream-test': typeof MultiStreamTestRoute
   '/public-accounts': typeof PublicAccountsRoute
   '/session-directory': typeof SessionDirectoryRoute
   '/settings': typeof SettingsRoute
+  '/sip-servers': typeof SipServersRoute
   '/trunks': typeof TrunksRoute
   '/ws-clients': typeof WsClientsRoute
   '/sessions/$sessionId': typeof SessionsSessionIdRoute
@@ -134,10 +150,12 @@ export interface FileRoutesById {
   '/dashboard': typeof DashboardRoute
   '/instances': typeof InstancesRoute
   '/logs': typeof LogsRoute
+  '/multi-stream-test': typeof MultiStreamTestRoute
   '/public-accounts': typeof PublicAccountsRoute
   '/session-directory': typeof SessionDirectoryRoute
   '/sessions': typeof SessionsRouteWithChildren
   '/settings': typeof SettingsRoute
+  '/sip-servers': typeof SipServersRoute
   '/trunks': typeof TrunksRoute
   '/ws-clients': typeof WsClientsRoute
   '/sessions/$sessionId': typeof SessionsSessionIdRoute
@@ -152,10 +170,12 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/instances'
     | '/logs'
+    | '/multi-stream-test'
     | '/public-accounts'
     | '/session-directory'
     | '/sessions'
     | '/settings'
+    | '/sip-servers'
     | '/trunks'
     | '/ws-clients'
     | '/sessions/$sessionId'
@@ -168,9 +188,11 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/instances'
     | '/logs'
+    | '/multi-stream-test'
     | '/public-accounts'
     | '/session-directory'
     | '/settings'
+    | '/sip-servers'
     | '/trunks'
     | '/ws-clients'
     | '/sessions/$sessionId'
@@ -183,10 +205,12 @@ export interface FileRouteTypes {
     | '/dashboard'
     | '/instances'
     | '/logs'
+    | '/multi-stream-test'
     | '/public-accounts'
     | '/session-directory'
     | '/sessions'
     | '/settings'
+    | '/sip-servers'
     | '/trunks'
     | '/ws-clients'
     | '/sessions/$sessionId'
@@ -200,10 +224,12 @@ export interface RootRouteChildren {
   DashboardRoute: typeof DashboardRoute
   InstancesRoute: typeof InstancesRoute
   LogsRoute: typeof LogsRoute
+  MultiStreamTestRoute: typeof MultiStreamTestRoute
   PublicAccountsRoute: typeof PublicAccountsRoute
   SessionDirectoryRoute: typeof SessionDirectoryRoute
   SessionsRoute: typeof SessionsRouteWithChildren
   SettingsRoute: typeof SettingsRoute
+  SipServersRoute: typeof SipServersRoute
   TrunksRoute: typeof TrunksRoute
   WsClientsRoute: typeof WsClientsRoute
 }
@@ -222,6 +248,13 @@ declare module '@tanstack/react-router' {
       path: '/trunks'
       fullPath: '/trunks'
       preLoaderRoute: typeof TrunksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sip-servers': {
+      id: '/sip-servers'
+      path: '/sip-servers'
+      fullPath: '/sip-servers'
+      preLoaderRoute: typeof SipServersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -250,6 +283,13 @@ declare module '@tanstack/react-router' {
       path: '/public-accounts'
       fullPath: '/public-accounts'
       preLoaderRoute: typeof PublicAccountsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/multi-stream-test': {
+      id: '/multi-stream-test'
+      path: '/multi-stream-test'
+      fullPath: '/multi-stream-test'
+      preLoaderRoute: typeof MultiStreamTestRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/logs': {
@@ -332,10 +372,12 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardRoute: DashboardRoute,
   InstancesRoute: InstancesRoute,
   LogsRoute: LogsRoute,
+  MultiStreamTestRoute: MultiStreamTestRoute,
   PublicAccountsRoute: PublicAccountsRoute,
   SessionDirectoryRoute: SessionDirectoryRoute,
   SessionsRoute: SessionsRouteWithChildren,
   SettingsRoute: SettingsRoute,
+  SipServersRoute: SipServersRoute,
   TrunksRoute: TrunksRoute,
   WsClientsRoute: WsClientsRoute,
 }

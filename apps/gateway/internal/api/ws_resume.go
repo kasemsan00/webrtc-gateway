@@ -15,8 +15,6 @@ const (
 	resumeSlowLogThreshold = 3 * time.Second
 )
 
-type resumeVideoOfferDiagnostics = session.OfferVideoDiagnostics
-
 func analyzeResumeOfferVideoSDP(sdp string) session.OfferVideoDiagnostics {
 	return session.AnalyzeOfferVideo(sdp)
 }
@@ -29,14 +27,25 @@ func hasActiveVideoMedia(sdp string) bool {
 // This allows a client to resume an existing call session after a WebSocket disconnection
 // If SDP is provided, it renegotiates the PeerConnection to establish a fresh WebRTC connection
 func (s *Server) handleWSResume(client *WSClient, msg WSMessage) {
+	if client.agentOnly && !s.claimDesktop(client, msg) {
+		s.sendWSMessage(client, WSMessage{Type: "resume_failed", SessionID: msg.SessionID, Reason: "Resume unavailable"})
+		return
+	}
 	resumeStartedAt := time.Now()
 	telemetryOutcome, telemetryReason := "failure", "internal_error"
-	ctx, span := telemetry.StartCallSpan(context.Background(), "resume")
-	telemetry.SetSpanCorrelation(span, telemetry.Correlation{SessionID: msg.SessionID})
+	defer func() {
+		// The token is single use. A failed handover must not leave an
+		// unserviceable SIP dialog attached or start another grace period.
+		if client.agentOnly && telemetryOutcome != "success" && s.clientOwnsSession(client, msg.SessionID) {
+			s.unbindClientSession(client, msg.SessionID)
+			if sess, ok := s.sessionMgr.GetSession(msg.SessionID); ok {
+				s.forceEndSession(sess, "desktop_resume_failed")
+			}
+		}
+	}()
 	defer func() {
 		elapsed := time.Since(resumeStartedAt)
-		telemetry.EndSpan(span, telemetryOutcome, telemetryReason, 0)
-		_ = telemetry.Log(ctx, telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "call", Name: "call.resume.completed", Outcome: telemetryOutcome, Reason: telemetryReason, Correlation: telemetry.Correlation{SessionID: msg.SessionID}, Measurements: []telemetry.Measurement{telemetry.DurationMilliseconds("duration_ms", elapsed)}})
+		_ = telemetry.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "call", Name: "call.resume.completed", Outcome: telemetryOutcome, Reason: telemetryReason, Correlation: telemetry.Correlation{SessionID: msg.SessionID}, Measurements: []telemetry.Measurement{telemetry.DurationMilliseconds("duration_ms", elapsed)}})
 		if elapsed > resumeSlowLogThreshold {
 			log.Printf("⚠️ Slow resume request: session=%s elapsed=%s hasSDP=%v", msg.SessionID, elapsed.Round(10*time.Millisecond), msg.SDP != "")
 		}
@@ -56,8 +65,8 @@ func (s *Server) handleWSResume(client *WSClient, msg WSMessage) {
 	localLookupElapsed := time.Since(localLookupStartedAt).Round(10 * time.Millisecond)
 	log.Printf("📊 Resume local session lookup: session=%s found=%v elapsed=%s", msg.SessionID, ok, localLookupElapsed)
 
-	// Local-first: only hit directory when local session is missing.
-	if !ok && s.logStore != nil && s.gatewayConfig.InstanceID != "" {
+	// Local-first: only hit directory when local session is missing (skipped in single-instance mode).
+	if !ok && !s.gatewayConfig.SingleInstance && s.logStore != nil && s.gatewayConfig.InstanceID != "" {
 		dirLookupStartedAt := time.Now()
 		lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelLookup()
@@ -160,18 +169,17 @@ func (s *Server) handleWSResume(client *WSClient, msg WSMessage) {
 	// If session was in reconnecting state, transition back to active only after resume succeeds.
 	wasReconnecting := state == session.StateReconnecting
 
-	// Remove old client mapping if exists (from previous WebSocket connection)
-	s.mu.Lock()
+	// Move ownership from the previous WebSocket connection to this one. The
+	// old socket keeps no ownership: when it finally times out (a half-open
+	// socket after a network switch), its cleanup must not end this call.
+	s.mu.RLock()
 	oldClient, hadOldClient := s.wsClients[msg.SessionID]
+	s.mu.RUnlock()
 	if hadOldClient && oldClient != client {
-		// Clear old client's sessionID to prevent its cleanup from deleting the new client
-		oldClient.sessionID = ""
+		s.unbindClientSession(oldClient, msg.SessionID)
 		log.Printf("🔄 Replacing old WebSocket client for session %s", msg.SessionID)
 	}
-	// Associate the new client with the session
-	s.wsClients[msg.SessionID] = client
-	client.sessionID = msg.SessionID
-	s.mu.Unlock()
+	s.bindClientSession(client, msg.SessionID)
 	s.notifyWSClientChanged("updated", client)
 	if hadOldClient && oldClient != client {
 		s.notifyWSClientChanged("updated", oldClient)
@@ -217,6 +225,9 @@ func (s *Server) handleWSResume(client *WSClient, msg WSMessage) {
 		}
 
 		log.Printf("✅ Session %s PeerConnection renegotiated successfully", msg.SessionID)
+		// A shared screen survives the resume only when the client's offer
+		// kept its video section.
+		s.handleAuxAfterResume(sess)
 	}
 
 	finalState := sess.GetState()
@@ -230,7 +241,6 @@ func (s *Server) handleWSResume(client *WSClient, msg WSMessage) {
 	log.Printf("📊 Resume total elapsed: session=%s elapsed=%s", msg.SessionID, time.Since(resumeStartedAt).Round(10*time.Millisecond))
 	log.Printf("✅ Session %s resumed successfully (state: %s, direction: %s, wasReconnecting: %v, hasSDP: %v)", msg.SessionID, finalState, direction, wasReconnecting, answerSDP != "")
 	telemetryOutcome, telemetryReason = "success", "none"
-	telemetry.RecordMediaRecovery(context.Background(), direction, "resume", "success")
 
 	// Send success response with session details (and answer SDP if renegotiated)
 	_, from, to, _ := sess.GetCallInfo()

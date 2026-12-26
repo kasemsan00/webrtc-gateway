@@ -148,3 +148,33 @@ func TestRedactDSNForPublic(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicViewPreservesWebRTCICETuningFields(t *testing.T) {
+	clearWebRTCICEEnv(t)
+	t.Setenv("WEBRTC_ICE_SRFLX_ACCEPT_WAIT_MS", "0")
+	t.Setenv("WEBRTC_ICE_MDNS_MODE", "disabled")
+	t.Setenv("WEBRTC_ICE_UDP_MUX_PORT", "8443")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	view := cfg.PublicView()
+	ice := view.Sections.SIP.WebRTCICE
+	if ice.EffectiveSrflxAcceptWaitMS() != 0 {
+		t.Fatalf("PublicView SrflxAcceptWaitMS = %d, want 0", ice.EffectiveSrflxAcceptWaitMS())
+	}
+	if ice.EffectiveMDNSMode() != WebRTCICEMDNSModeDisabled {
+		t.Fatalf("PublicView MDNSMode = %q, want %q", ice.EffectiveMDNSMode(), WebRTCICEMDNSModeDisabled)
+	}
+	if ice.UDPMuxPort != 8443 {
+		t.Fatalf("PublicView UDPMuxPort = %d, want 8443", ice.UDPMuxPort)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	if !strings.Contains(string(raw), `"UDPMuxPort":8443`) {
+		t.Fatalf("expected UDPMuxPort in PublicView JSON, got %s", string(raw))
+	}
+}

@@ -21,15 +21,6 @@ func analyzeRenegotiateVideoOffer(sdp string) OfferVideoDiagnostics {
 	return AnalyzeOfferVideo(sdp)
 }
 
-func waitForGatheringComplete(gatherComplete <-chan struct{}, timeout time.Duration) bool {
-	select {
-	case <-gatherComplete:
-		return true
-	case <-time.After(timeout):
-		return false
-	}
-}
-
 func waitForRenegotiateIceGatheringComplete(pc *webrtc.PeerConnection, timeout time.Duration) bool {
 	return waitForIceGatheringComplete(pc, timeout, hasUsableResumeCandidatesInSDP)
 }
@@ -117,6 +108,12 @@ func (s *Session) RenegotiatePeerConnection(newOfferSDP string, turnConfig confi
 		return err
 	}
 
+	// An open auxiliary (screen) stream moves to the new PeerConnection when
+	// the offer still has its section. This must be decided before the offer
+	// is applied: the screen track is routed by mid, and a received stream
+	// needs its send-only transceiver in place.
+	s.prepareAuxForReplacement(newPC, newOfferSDP)
+
 	// 9. Set remote description (the new offer from client)
 	offer := webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
@@ -128,7 +125,7 @@ func (s *Session) RenegotiatePeerConnection(newOfferSDP string, turnConfig confi
 	}
 
 	videoPacketizationMode := s.GetSIPVideoPacketizationMode()
-	if err := PreferWebRTCH264PacketizationMode(newPC, newOfferSDP, videoPacketizationMode); err != nil {
+	if _, err := PreferWebRTCH264PacketizationModeForSession(s, newPC, newOfferSDP, videoPacketizationMode); err != nil {
 		newPC.Close()
 		return fmt.Errorf("failed to select H264 packetization mode: %w", err)
 	}
@@ -161,6 +158,7 @@ func (s *Session) RenegotiatePeerConnection(newOfferSDP string, turnConfig confi
 	s.PeerConnection = newPC
 	s.UpdatedAt = time.Now()
 	s.mu.Unlock()
+	s.finishAuxAfterReplacement()
 
 	fmt.Printf("[%s] ✅ PeerConnection renegotiated successfully\n", s.ID)
 	return nil

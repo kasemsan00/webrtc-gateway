@@ -1,5 +1,6 @@
 import { RiLoader4Line, RiRefreshLine } from '@remixicon/react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useLiveTab } from './live-session'
 import type { ColumnDef } from '@tanstack/react-table'
 
 import type {
@@ -108,7 +109,8 @@ function ClientDiagEventsPanel({ sessionId }: { sessionId: string }) {
     [],
   )
 
-  if (loading) {
+  const changePage = useLiveTab(load, loading, page, totalPages, setPage)
+  if (loading && !total) {
     return (
       <div className="flex justify-center py-20">
         <RiLoader4Line className="size-6 animate-spin text-muted-foreground" />
@@ -146,7 +148,7 @@ function ClientDiagEventsPanel({ sessionId }: { sessionId: string }) {
         totalPages={totalPages}
         total={total}
         pageSize={pageSize}
-        onPageChange={setPage}
+        onPageChange={changePage}
         onPageSizeChange={(next) => {
           setPageSize(next)
           setPage(1)
@@ -245,7 +247,8 @@ function ClientDiagPayloadsPanel({ sessionId }: { sessionId: string }) {
     [handleView, payloadLoading],
   )
 
-  if (loading) {
+  const changePage = useLiveTab(load, loading, page, totalPages, setPage)
+  if (loading && !total) {
     return (
       <div className="flex justify-center py-20">
         <RiLoader4Line className="size-6 animate-spin text-muted-foreground" />
@@ -272,7 +275,7 @@ function ClientDiagPayloadsPanel({ sessionId }: { sessionId: string }) {
         totalPages={totalPages}
         total={total}
         pageSize={pageSize}
-        onPageChange={setPage}
+        onPageChange={changePage}
         onPageSizeChange={(next) => {
           setPageSize(next)
           setPage(1)

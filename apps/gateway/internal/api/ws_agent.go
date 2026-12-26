@@ -5,6 +5,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"time"
 
 	"webrtc-sip-gateway/internal/session"
 	"webrtc-sip-gateway/internal/sip"
@@ -35,7 +36,12 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 	// Capability negotiation is explicit so older ws-agent clients retain the
 	// original one-call admission behavior.
 	s.mu.Lock()
+	client.screenRecoveryV1 = false
+	client.fastDialV1 = false
+	client.applyAgentInfo(msg)
 	client.multiCall = msg.MultiCall
+	client.multiVideo = msg.MultiVideo
+	client.sfuVideo = msg.SFUVideo && msg.MultiVideo
 	s.mu.Unlock()
 
 	ctx := context.Background()
@@ -81,11 +87,21 @@ func (s *Server) handleWSAgentRegister(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	s.recordConnection(client, "registered")
 	s.notifyWSClientChanged("updated", client)
+	token, caps := s.issueDesktopKey(client, msg.DesktopResume)
+	s.mu.Lock()
+	client.fastDialV1 = msg.FastDialV1
+	client.screenRecoveryV1 = msg.ScreenRecoveryV1 && msg.MultiVideo
+	recovery := client.screenRecoveryV1
+	s.mu.Unlock()
 	s.sendWSMessage(client, WSMessage{
-		Type:          "trunk_resolved",
-		TrunkID:       trunk.ID,
-		TrunkPublicID: trunk.PublicID,
+		ResumeToken: token, Capabilities: caps, FastDialV1: msg.FastDialV1,
+		ScreenRecoveryV1: recovery,
+		Type:             "trunk_resolved",
+		VideoPolicy:      s.registrationPolicy(),
+		TrunkID:          trunk.ID,
+		TrunkPublicID:    trunk.PublicID,
 	})
 	log.Printf("Agent register succeeded: clientID=%s trunkID=%d needRegister=%v", client.clientID, trunk.ID, needRegister)
 }
@@ -155,6 +171,8 @@ func (s *Server) unbindAgentClient(client *WSClient, _ bool) (trunkID int64, rem
 		}
 	}
 	client.trunkResolved = false
+	client.screenRecoveryV1 = false
+	client.fastDialV1 = false
 	client.resolvedTrunkID = 0
 	return trunkID, remaining, wasBound
 }
@@ -207,9 +225,9 @@ func (s *Server) cleanupAgentPresence(client *WSClient) {
 	// presence; the last agent is handled below after call cleanup.
 	trunkID, remaining, wasBound := s.unbindAgentClient(client, true)
 
-	// Hang up every call owned by the disconnecting connection.
+	// A detached desktop lease owns its call until resume or expiry.
 	for _, sessionID := range sessionIDs {
-		if s.sessionMgr != nil {
+		if s.sessionMgr != nil && !s.desktopProtected(sessionID, client) {
 			if sess, ok := s.sessionMgr.GetSession(sessionID); ok && sess != nil {
 				s.forceEndSession(sess, "agent_disconnect")
 			}
@@ -242,6 +260,9 @@ func (s *Server) cleanupUnusedAgentTrunk(trunkID int64, reason string) {
 
 	// Snapshot before network I/O. Sessions created by a replacement agent
 	// after this point must never be swept into cleanup from the old socket.
+	if s.desktopWaiting(trunkID) {
+		return
+	}
 	sessionIDs := s.sessionIDsForTrunk(trunkID)
 	if remaining := s.agentTrunkRefCount(trunkID); remaining > 0 {
 		log.Printf("Agent stale cleanup skipped after session snapshot: trunkID=%d reason=%s remaining=%d", trunkID, reason, remaining)
@@ -332,13 +353,55 @@ func (s *Server) forceEndSession(sess *session.Session, reason string) {
 	} else {
 		sess.UpdateState(session.StateEnded)
 	}
+	if sess.GetState() != session.StateEnded {
+		sess.UpdateState(session.StateEnded)
+	}
+	s.logSessionSnapshot(context.Background(), sess, reason)
 
-	authMode, accountKey, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
-	if authMode == "public" && accountKey != "" && s.publicRegistry != nil {
+	s.releaseSessionAccount(sess)
+	s.sessionMgr.DeleteSession(sess.ID)
+}
+
+// releasePublicAccountRef atomically decrements the public SIP registry
+// refcount for this session at most once.
+func (s *Server) releasePublicAccountRef(sess *session.Session) {
+	if s.publicRegistry == nil || sess == nil {
+		return
+	}
+	if accountKey := sess.TakePublicAccountKeyForRelease(); accountKey != "" {
 		s.publicRegistry.DecrementRefCount(accountKey)
 	}
+}
+
+// releaseSessionAccount drops the call's hold on its SIP account: the public
+// registry reference or the trunk's in_use_by.
+func (s *Server) releaseSessionAccount(sess *session.Session) {
+	s.releasePublicAccountRef(sess)
+	authMode, _, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
 	if authMode == "trunk" && trunkID > 0 && s.trunkManager != nil {
-		_ = s.trunkManager.SetTrunkInUseBy(context.Background(), trunkID, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.trunkManager.SetTrunkInUseBy(ctx, trunkID, nil)
 	}
-	s.sessionMgr.DeleteSession(sess.ID)
+}
+
+// HandleICEEnded finishes a call the session ended because WebRTC ICE gave
+// up (ICE failed, or the 30s reconnect grace ran out). An established dialog
+// gets a BYE, which also sends the client its ended state and closes the
+// PeerConnection; before that the Asterisk leg stayed up until its RTP
+// timeout. A call without a dialog needs nothing here: a pending outbound
+// INVITE is cancelled when the session's context ends.
+func (s *Server) HandleICEEnded(sess *session.Session, reason string) {
+	if sess == nil || s.sipMaker == nil || !sess.HasDialogState() {
+		return
+	}
+	if !sess.TryBeginTerminalAction("bye") {
+		return
+	}
+	s.logTerminalAction(sess, "bye", 0, reason, "gateway")
+	log.Printf("[%s] Ending SIP dialog after ICE ended (reason=%s)", sess.ID, reason)
+	if err := s.sipMaker.Hangup(sess); err != nil {
+		log.Printf("[%s] BYE after ICE end failed: %v", sess.ID, err)
+	}
+	s.releaseSessionAccount(sess)
 }

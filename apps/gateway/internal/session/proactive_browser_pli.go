@@ -45,16 +45,6 @@ type ProactiveBrowserPLIDecision struct {
 	Reason string
 }
 
-// DecideProactiveBrowserPLI is the fake-clock decision for the proactive
-// browser-PLI loop. Startup PLIs stop once any IDR has been forwarded.
-// After that only the safety net remains, and it fires only when no IDR
-// has been forwarded for safety AND either SIP never asked for a keyframe
-// or the last SIP FIR/PLI is still unanswered. An answered SIP request
-// means the phone is recovering on its own; do not poke a 10s IDR cadence.
-func DecideProactiveBrowserPLI(lastIDR, lastPLI, now time.Time, initial, safety time.Duration) ProactiveBrowserPLIDecision {
-	return DecideProactiveBrowserPLIForCall(lastIDR, lastPLI, time.Time{}, now, false, initial, safety)
-}
-
 // DecideProactiveBrowserPLIForCall is DecideProactiveBrowserPLI with SIP
 // keyframe state. sipSeen is true after any SIP INFO VFU or RTCP PLI/FIR.
 func DecideProactiveBrowserPLIForCall(lastIDR, lastPLI, lastSIP, now time.Time, sipSeen bool, initial, safety time.Duration) ProactiveBrowserPLIDecision {
@@ -98,25 +88,6 @@ func SwitchEpochIDRSatisfied(firstSliceIDR, switchAt time.Time) bool {
 	return !firstSliceIDR.Before(switchAt)
 }
 
-// BrowserKeyframeRequestSatisfied reports that another browser IDR request
-// would not help: one was forwarded within BrowserKeyframeSatisfyWindow, or
-// a PLI is still outstanding and waiting for that IDR.
-func BrowserKeyframeRequestSatisfied(lastIDR, lastPLI, now time.Time) (bool, string) {
-	if !lastIDR.IsZero() {
-		age := now.Sub(lastIDR)
-		if age >= 0 && age < BrowserKeyframeSatisfyWindow {
-			return true, "idr-fresh"
-		}
-	}
-	if !lastPLI.IsZero() && (lastIDR.IsZero() || lastIDR.Before(lastPLI)) {
-		age := now.Sub(lastPLI)
-		if age >= 0 && age < BrowserKeyframeSatisfyWindow {
-			return true, "pli-pending"
-		}
-	}
-	return false, ""
-}
-
 // IDRSatisfiesKeyframeRequest is true when an IDR was forwarded at or after
 // the request. Leftover slices of a picture still in flight count.
 func IDRSatisfiesKeyframeRequest(lastIDR, requestedAt time.Time) bool {
@@ -150,9 +121,7 @@ func (s *Session) SendProactivePLIToWebRTC() bool {
 		return false
 	}
 	snapshot := s.prepareWebRTCFeedbackLocked("pli", true, nil)
-	if snapshot.ready && !snapshot.throttled {
-		s.lastBrowserIDRRequest = now
-	} else if snapshot.throttled {
+	if snapshot.throttled {
 		s.lastBrowserIDRRequest = now
 	}
 	id := s.ID
@@ -160,7 +129,12 @@ func (s *Session) SendProactivePLIToWebRTC() bool {
 	if snapshot.throttled || !snapshot.ready {
 		return false
 	}
-	return sendPreparedWebRTCFeedback(id, snapshot)
+	if !sendPreparedWebRTCFeedback(id, snapshot) {
+		return false
+	}
+	snapshot.reason = "proactive"
+	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
+	return true
 }
 
 func (s *Session) proactiveInitialInterval() time.Duration {
@@ -281,6 +255,15 @@ func (s *Session) signalProactivePLIWake() {
 // ProactivePLIWakeChan is the interrupt for the SIP-side proactive loop.
 func (s *Session) ProactivePLIWakeChan() <-chan struct{} {
 	return s.proactivePLIWakeChan()
+}
+
+// SignalProactivePLIWake wakes the SIP-side proactive browser PLI loop so it
+// re-evaluates readiness immediately instead of waiting out a backoff.
+func (s *Session) SignalProactivePLIWake() {
+	if s == nil {
+		return
+	}
+	s.signalProactivePLIWake()
 }
 
 // armSwitchKeyframeRequestLocked records a client request for a browser IDR.
@@ -545,17 +528,8 @@ func (s *Session) SIPInfoKeyframePending() bool {
 // the switch. Non-switch requesters still coalesce against lastBrowserIDRRequest.
 func (s *Session) SendSwitchKeyframePLI(attempt int) bool {
 	s.mu.Lock()
-	now := time.Now()
 	s.lastBrowserPLIReason = "switch"
-	saved := s.LastWebRTCPLISent
-	s.LastWebRTCPLISent = time.Time{}
-	snapshot := s.prepareWebRTCFeedbackLocked("pli", true, nil)
-	if snapshot.ready && !snapshot.throttled {
-		s.lastBrowserIDRRequest = now
-	}
-	if !snapshot.ready {
-		s.LastWebRTCPLISent = saved
-	}
+	snapshot := s.prepareWebRTCFeedbackLockedWithBypass("pli", true, true, nil)
 	id := s.ID
 	throttled := snapshot.throttled
 	ready := snapshot.ready
@@ -567,6 +541,8 @@ func (s *Session) SendSwitchKeyframePLI(attempt int) bool {
 	if !ready || !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = "client"
+	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	fmt.Printf("[%s] switch_keyframe_pli sent attempt=%d\n", id, attempt)
 	return true
 }
@@ -583,15 +559,7 @@ func (s *Session) SendBrowserPLIImmediate(reason string) bool {
 		return false
 	}
 	s.lastBrowserPLIReason = reason
-	saved := s.LastWebRTCPLISent
-	s.LastWebRTCPLISent = time.Time{}
-	snapshot := s.prepareWebRTCFeedbackLocked("pli", true, nil)
-	if snapshot.ready && !snapshot.throttled {
-		s.lastBrowserIDRRequest = now
-	}
-	if !snapshot.ready {
-		s.LastWebRTCPLISent = saved
-	}
+	snapshot := s.prepareWebRTCFeedbackLockedWithBypass("pli", true, true, nil)
 	id := s.ID
 	throttled := snapshot.throttled
 	ready := snapshot.ready
@@ -603,6 +571,8 @@ func (s *Session) SendBrowserPLIImmediate(reason string) bool {
 	if !ready || !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = reason
+	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	fmt.Printf("[%s] browser_pli sent reason=%s\n", id, reason)
 	return true
 }
@@ -620,9 +590,6 @@ func (s *Session) SendBrowserPLI(reason string) bool {
 	}
 	s.lastBrowserPLIReason = reason
 	snapshot := s.prepareWebRTCFeedbackLocked("pli", true, nil)
-	if snapshot.ready && !snapshot.throttled {
-		s.lastBrowserIDRRequest = now
-	}
 	id := s.ID
 	throttled := snapshot.throttled
 	ready := snapshot.ready
@@ -634,6 +601,8 @@ func (s *Session) SendBrowserPLI(reason string) bool {
 	if !ready || !sendPreparedWebRTCFeedback(id, snapshot) {
 		return false
 	}
+	snapshot.reason = reason
+	s.recordWebRTCFeedbackSent(snapshot, time.Now(), true)
 	fmt.Printf("[%s] browser_pli sent reason=%s\n", id, reason)
 	return true
 }
@@ -823,6 +792,7 @@ func (s *Session) ObserveUplinkVideoForwardMarked(isIDR bool, rtpTimestamp uint3
 		if !s.uplinkVideoLastIDR.IsZero() {
 			idrGap = now.Sub(s.uplinkVideoLastIDR)
 		}
+		s.insights.idr(now)
 		s.uplinkVideoLastIDR = now
 		s.uplinkVideoLastIDRTimestamp = rtpTimestamp
 		s.uplinkVideoIDRTimestampSeen = true

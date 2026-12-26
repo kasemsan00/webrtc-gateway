@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,29 +25,7 @@ type Config struct {
 	SessionDir       SessionDirectoryConfig
 	PushNotification PushNotificationConfig
 	Translator       TranslatorConfig
-	Observability    ObservabilityConfig
 	ChatImage        ChatImageConfig
-}
-
-// ObservabilityConfig controls the optional OTLP connection to an adjacent
-// OpenTelemetry Collector. Headers are secret and must never be displayed or
-// returned by the public configuration API.
-type ObservabilityConfig struct {
-	Enable             bool
-	Endpoint           string
-	Protocol           string
-	Headers            string
-	ServiceName        string
-	Environment        string
-	ResourceAttributes string
-	MetricsIntervalMS  int
-	TracesEnable       bool
-	TraceSampleRatio   float64
-	MaxQueueSize       int
-	MaxExportBatchSize int
-	ScheduleDelayMS    int
-	ExportTimeoutMS    int
-	ShutdownTimeoutMS  int
 }
 
 const (
@@ -103,9 +80,14 @@ type APIConfig struct {
 	TrunkPNAppID               string // SIP Contact push app-id accepted for trunk PushKit tokens
 	MobileSIPAuthRegisterURL   string // External auth endpoint for mobile SIP credential provisioning
 	MobileSIPAuthTimeoutMS     int    // Timeout for mobile SIP auth register requests
+	OfferICEGatherTimeoutMS    int    // Max wait in ms for initial offer->answer ICE gathering (default: 1500)
 }
 
-const DefaultTrunkPNAppID = "th.or.ttrs.video.prod"
+const (
+	DefaultTrunkPNAppID            = "th.or.ttrs.video.prod"
+	DefaultOfferVideoPrimeMS       = 300
+	DefaultOfferICEGatherTimeoutMS = 1500
+)
 
 // AuthConfig holds JWT/JWKS authentication settings.
 type AuthConfig struct {
@@ -139,6 +121,7 @@ type SIPConfig struct {
 	LocalPort         int
 	LocalIP           string // Local IP to bind listeners (prevents IPv6, default: 0.0.0.0)
 	PublicIP          string // Public IP address for NAT traversal (optional)
+	AutoLocalIP       bool   // Auto-detect local advertise IP for private/loopback SIP peers (SIP_AUTO_LOCAL_IP)
 	ListenTCP         bool   // Enable SIP TCP listener (default: true)
 	ListenUDP         bool   // Enable SIP UDP listener (default: false)
 	DebugSIPMessage   bool   // Enable verbose SIP MESSAGE logging
@@ -187,6 +170,7 @@ type SIPConfig struct {
 	VideoTSRebase                        bool   // Rebase WebRTC→SIP video RTP timestamps per call (default: on)
 	VideoTSBase                          uint32 // First outbound WebRTC→SIP video timestamp per call (default: 5400000)
 	VideoSuppressEarlyMedia              bool   // Drop SIP video until the call is answered (default: false; SIP_VIDEO_FORWARD_EARLY_MEDIA=true)
+	BridgedABREnabled                    bool   // WEBRTC_BRIDGED_ABR_ENABLE
 	WebRTCTWCCEnabled                    bool   // Send transport-cc feedback to the phone (default: true; WEBRTC_TWCC_ENABLE)
 	SwitchVideoGateFailOpenMS            int    // Fail open a stalled same-stream gate after this many ms (default: 3000)
 	SwitchVideoGateFailOpenCapMS         int    // Fail open any stalled gate after this many ms (default: 5000)
@@ -199,7 +183,6 @@ type SIPConfig struct {
 	// - rtp:  always send to SIP video RTP port (rtcp-mux style)
 	// - rtcp: always send to learned/rtp+1 RTCP target only
 	VideoFeedbackTransport string
-	VideoPreserveSTAPA     bool // Preserve STAP-A packets (don't de-aggregate) when they contain SPS+PPS+IDR (default: false)
 	// Keyframe watchdog: request FIR/PLI when keyframes go stale (SIP → WebRTC)
 	VideoKeyframeWatchdogEnabled    bool // Enable keyframe watchdog (default: true)
 	VideoKeyframeWatchdogIntervalMS int  // Check interval in ms (default: 2000)
@@ -211,7 +194,6 @@ type SIPConfig struct {
 	VideoRecoveryBurstIntervalMS int  // Burst watchdog interval in ms (default: 1000)
 	VideoRecoveryBurstStaleMS    int  // Burst stale threshold for PLI in ms (default: 4000)
 	VideoRecoveryBurstFIRStaleMS int  // Burst stale threshold for FIR in ms (default: 7000)
-	MidCallRenegotiationEnable   bool // Enable SIP mid-call re-INVITE/UPDATE negotiation (default: true)
 	SwitchVideoRenegotiateEnable bool // Send WebRTC renegotiate on accepted @switch MESSAGE immediately; skip blackout (default: false; opt in)
 	// Inbound audio gain (SIP → WebRTC): decode Opus, apply PCM gain, re-encode Opus
 	AudioInboundGainEnable bool    // Enable inbound gain processing (default: false)
@@ -219,6 +201,8 @@ type SIPConfig struct {
 	AudioInboundGainMax    float32 // Maximum allowed gain (default: 3.0)
 	// ICE candidate gathering limits for every gateway PeerConnection (WEBRTC_ICE_*)
 	WebRTCICE WebRTCICEConfig
+	// Max wait in ms for WebRTC H.264 SPS/PPS before sending outbound SIP INVITE (default: 300; 0 disables blocking wait)
+	OfferVideoPrimeMS int
 }
 
 const (
@@ -238,10 +222,17 @@ const (
 	SIPSwitchVideoTransitionBlackout = "blackout" // default: blackout-until-safe-IDR on normalize path
 )
 
+const (
+	DefaultDBMaxConns = 25
+	MinDBMaxConns     = 4
+	MaxDBMaxConns     = 200
+)
+
 // DBConfig holds PostgreSQL database configuration
 type DBConfig struct {
 	Enable                 bool   // Enable database logging
 	DSN                    string // PostgreSQL connection string
+	MaxConns               int    // Maximum pgxpool connections (default: 25)
 	StatsIntervalMS        int    // Stats flush interval in milliseconds
 	LogFullSIP             bool   // Log full SIP messages (req.String())
 	BatchSize              int    // Number of events per batch insert
@@ -272,8 +263,9 @@ type SIPTrunkConfig struct {
 
 // GatewayConfig holds gateway instance configuration
 type GatewayConfig struct {
-	InstanceID  string // Unique instance ID (default: hostname or random)
-	PublicWSURL string // Public WebSocket URL for this instance (e.g., wss://gw-1.../ws)
+	InstanceID     string // Unique instance ID (default: hostname or random)
+	PublicWSURL    string // Public WebSocket URL for this instance (e.g., wss://gw-1.../ws)
+	SingleInstance bool   // Single-instance deployment mode (default: true via Load(); false enables multi-instance redirects/leases)
 }
 
 // SessionDirectoryConfig holds session directory configuration
@@ -334,6 +326,7 @@ func Load() (*Config, error) {
 			LocalPort:                            sipLocalPortNum,
 			LocalIP:                              getEnvWithDefault("SIP_LOCAL_IP", "0.0.0.0"),
 			PublicIP:                             os.Getenv("SIP_PUBLIC_IP"),
+			AutoLocalIP:                          getEnvAsBool("SIP_AUTO_LOCAL_IP", false),
 			ListenTCP:                            getEnvAsBool("SIP_LISTEN_TCP", true),
 			ListenUDP:                            getEnvAsBool("SIP_LISTEN_UDP", false),
 			DebugSIPMessage:                      getEnvAsBool("DEBUG_SIP_MESSAGE", false),
@@ -380,6 +373,7 @@ func Load() (*Config, error) {
 			VideoTSRebase:                        envOnOff("SIP_VIDEO_TS_REBASE", true),
 			VideoTSBase:                          sipVideoTSBaseFromEnv(),
 			VideoSuppressEarlyMedia:              !getEnvAsBool("SIP_VIDEO_FORWARD_EARLY_MEDIA", true),
+			BridgedABREnabled:                    getEnvAsBool("WEBRTC_BRIDGED_ABR_ENABLE", true),
 			WebRTCTWCCEnabled:                    getEnvAsBool("WEBRTC_TWCC_ENABLE", true),
 			WebRTCICE:                            webrtcICEConfigFromEnv(),
 			SwitchVideoGateFailOpenMS:            getEnvAsInt("SIP_SWITCH_VIDEO_GATE_FAIL_OPEN_MS", 3000),
@@ -388,7 +382,6 @@ func Load() (*Config, error) {
 			AudioUseAVPF:                         getEnvAsBool("SIP_AUDIO_USE_AVPF", false),
 			VideoUseAVPF:                         getEnvAsBool("SIP_VIDEO_USE_AVPF", true),
 			VideoFeedbackTransport:               getSIPVideoFeedbackTransport(),
-			VideoPreserveSTAPA:                   getEnvAsBool("SIP_VIDEO_PRESERVE_STAPA", false),
 			VideoKeyframeWatchdogEnabled:         getEnvAsBool("SIP_VIDEO_KEYFRAME_WATCHDOG", true),
 			VideoKeyframeWatchdogIntervalMS:      getEnvAsInt("SIP_VIDEO_KEYFRAME_WATCHDOG_INTERVAL_MS", 2000),
 			VideoKeyframeStaleMS:                 getEnvAsInt("SIP_VIDEO_KEYFRAME_STALE_MS", 4000),
@@ -398,11 +391,11 @@ func Load() (*Config, error) {
 			VideoRecoveryBurstIntervalMS:         getEnvAsInt("SIP_VIDEO_RECOVERY_BURST_INTERVAL_MS", 1000),
 			VideoRecoveryBurstStaleMS:            getEnvAsInt("SIP_VIDEO_RECOVERY_BURST_STALE_MS", 4000),
 			VideoRecoveryBurstFIRStaleMS:         getEnvAsInt("SIP_VIDEO_RECOVERY_BURST_FIR_STALE_MS", 7000),
-			MidCallRenegotiationEnable:           getEnvAsBool("SIP_MIDCALL_RENEGOTIATION_ENABLE", true),
 			SwitchVideoRenegotiateEnable:         getEnvAsBool("SIP_SWITCH_VIDEO_RENEGOTIATE_ENABLE", false),
 			AudioInboundGainEnable:               getEnvAsBool("SIP_AUDIO_INBOUND_GAIN_ENABLE", false),
 			AudioInboundGain:                     clampInboundGain(getEnvAsFloat32("SIP_AUDIO_INBOUND_GAIN", 1.0), getEnvAsFloat32("SIP_AUDIO_INBOUND_GAIN_MAX", 3.0)),
 			AudioInboundGainMax:                  getEnvAsFloat32("SIP_AUDIO_INBOUND_GAIN_MAX", 3.0),
+			OfferVideoPrimeMS:                    offerVideoPrimeMSFromEnv(),
 		},
 		API: APIConfig{
 			Port:                       apiPort,
@@ -419,6 +412,7 @@ func Load() (*Config, error) {
 			TrunkPNAppID:               trunkPNAppID,
 			MobileSIPAuthRegisterURL:   os.Getenv("SIPCLIENT_AUTH_REGISTER_URL"),
 			MobileSIPAuthTimeoutMS:     getEnvAsInt("SIPCLIENT_AUTH_TIMEOUT_MS", 5000),
+			OfferICEGatherTimeoutMS:    offerICEGatherTimeoutMSFromEnv(),
 		},
 		Auth: AuthConfig{
 			Enable:           getEnvAsBool("AUTH_ENABLE", false),
@@ -443,6 +437,7 @@ func Load() (*Config, error) {
 		DB: DBConfig{
 			Enable:                 getEnvAsBool("DB_ENABLE", false),
 			DSN:                    os.Getenv("DB_DSN"),
+			MaxConns:               clampInt(getEnvAsInt("DB_MAX_CONNS", DefaultDBMaxConns), MinDBMaxConns, MaxDBMaxConns),
 			StatsIntervalMS:        getEnvAsInt("DB_STATS_INTERVAL_MS", 5000),
 			LogFullSIP:             getEnvAsBool("DB_LOG_FULL_SIP", false),
 			BatchSize:              getEnvAsInt("DB_BATCH_SIZE", 100),
@@ -467,8 +462,9 @@ func Load() (*Config, error) {
 			RegisterTimeout:    getEnvAsInt("SIP_TRUNK_REGISTER_TIMEOUT_SECONDS", 10),
 		},
 		Gateway: GatewayConfig{
-			InstanceID:  getEnvWithDefault("GATEWAY_INSTANCE_ID", generateInstanceID()),
-			PublicWSURL: os.Getenv("GATEWAY_PUBLIC_WS_URL"),
+			InstanceID:     getEnvWithDefault("GATEWAY_INSTANCE_ID", generateInstanceID()),
+			PublicWSURL:    os.Getenv("GATEWAY_PUBLIC_WS_URL"),
+			SingleInstance: getEnvAsBool("GATEWAY_SINGLE_INSTANCE", true),
 		},
 		SessionDir: SessionDirectoryConfig{
 			TTLSeconds:         getEnvAsInt("SESSION_DIRECTORY_TTL_SECONDS", 7200),
@@ -503,23 +499,6 @@ func Load() (*Config, error) {
 			TTSVoice:    getEnvWithDefault("TRANSLATOR_TTS_VOICE", "th-TH-PremwadeeNeural"),
 			OpusBitrate: getEnvAsInt("TRANSLATOR_OPUS_BITRATE", 24000),
 		},
-		Observability: ObservabilityConfig{
-			Enable:             getEnvAsBool("OTEL_ENABLE", false),
-			Endpoint:           strings.TrimSpace(getEnvWithDefault("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")),
-			Protocol:           strings.ToLower(strings.TrimSpace(getEnvWithDefault("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"))),
-			Headers:            strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")),
-			ServiceName:        strings.TrimSpace(getEnvWithDefault("OTEL_SERVICE_NAME", "webrtc-sip-gateway")),
-			Environment:        strings.TrimSpace(getEnvWithDefault("OTEL_DEPLOYMENT_ENVIRONMENT", "unspecified")),
-			ResourceAttributes: strings.TrimSpace(os.Getenv("OTEL_RESOURCE_ATTRIBUTES")),
-			MetricsIntervalMS:  getEnvAsInt("OTEL_METRIC_EXPORT_INTERVAL_MS", 10000),
-			TracesEnable:       getEnvAsBool("OTEL_TRACES_ENABLE", true),
-			TraceSampleRatio:   getEnvAsFloat64("OTEL_TRACES_SAMPLER_ARG", 0.05),
-			MaxQueueSize:       getEnvAsInt("OTEL_BSP_MAX_QUEUE_SIZE", 2048),
-			MaxExportBatchSize: getEnvAsInt("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512),
-			ScheduleDelayMS:    getEnvAsInt("OTEL_BSP_SCHEDULE_DELAY_MS", 5000),
-			ExportTimeoutMS:    getEnvAsInt("OTEL_EXPORTER_OTLP_TIMEOUT_MS", 3000),
-			ShutdownTimeoutMS:  getEnvAsInt("OTEL_SHUTDOWN_TIMEOUT_MS", 5000),
-		},
 		ChatImage: ChatImageConfig{
 			Enable:                 getEnvAsBool("CHAT_IMAGE_ENABLE", true),
 			Dir:                    strings.TrimSpace(getEnvWithDefault("CHAT_IMAGE_DIR", DefaultChatImageDir)),
@@ -530,94 +509,12 @@ func Load() (*Config, error) {
 			CleanupIntervalSeconds: getEnvAsInt("CHAT_IMAGE_CLEANUP_INTERVAL_SECONDS", DefaultChatImageCleanupIntervalSeconds),
 		},
 	}
-	if err := validateObservabilityEnvironment(); err != nil {
-		return nil, err
-	}
-	if err := cfg.Observability.Validate(); err != nil {
-		return nil, err
-	}
 	return cfg, nil
-}
-
-func validateObservabilityEnvironment() error {
-	for _, key := range []string{"OTEL_ENABLE", "OTEL_TRACES_ENABLE"} {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			if _, err := strconv.ParseBool(value); err != nil {
-				return fmt.Errorf("%s must be a boolean", key)
-			}
-		}
-	}
-	for _, key := range []string{"OTEL_METRIC_EXPORT_INTERVAL_MS", "OTEL_BSP_MAX_QUEUE_SIZE", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "OTEL_BSP_SCHEDULE_DELAY_MS", "OTEL_EXPORTER_OTLP_TIMEOUT_MS", "OTEL_SHUTDOWN_TIMEOUT_MS"} {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			if _, err := strconv.Atoi(value); err != nil {
-				return fmt.Errorf("%s must be an integer", key)
-			}
-		}
-	}
-	if value := strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER_ARG")); value != "" {
-		if _, err := strconv.ParseFloat(value, 64); err != nil {
-			return fmt.Errorf("OTEL_TRACES_SAMPLER_ARG must be a number")
-		}
-	}
-	return nil
-}
-
-// Validate rejects an explicitly enabled but unsafe or ambiguous telemetry
-// configuration before network listeners accept traffic.
-func (c ObservabilityConfig) Validate() error {
-	if !c.Enable {
-		return nil
-	}
-	if c.ServiceName == "" {
-		return fmt.Errorf("OTEL_SERVICE_NAME must not be empty when OTEL_ENABLE=true")
-	}
-	if c.Environment == "" {
-		return fmt.Errorf("OTEL_DEPLOYMENT_ENVIRONMENT must not be empty when OTEL_ENABLE=true")
-	}
-	if c.Protocol != "http/protobuf" && c.Protocol != "grpc" {
-		return fmt.Errorf("OTEL_EXPORTER_OTLP_PROTOCOL must be http/protobuf or grpc")
-	}
-	parsed, err := url.Parse(c.Endpoint)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT must be a valid http or https collector URL")
-	}
-	if c.MetricsIntervalMS < 1000 {
-		return fmt.Errorf("OTEL_METRIC_EXPORT_INTERVAL_MS must be at least 1000")
-	}
-	if c.TraceSampleRatio < 0 || c.TraceSampleRatio > 1 {
-		return fmt.Errorf("OTEL_TRACES_SAMPLER_ARG must be between 0 and 1")
-	}
-	if c.MaxQueueSize <= 0 {
-		return fmt.Errorf("OTEL_BSP_MAX_QUEUE_SIZE must be positive")
-	}
-	if c.MaxExportBatchSize <= 0 || c.MaxExportBatchSize > c.MaxQueueSize {
-		return fmt.Errorf("OTEL_BSP_MAX_EXPORT_BATCH_SIZE must be positive and no greater than OTEL_BSP_MAX_QUEUE_SIZE")
-	}
-	if c.ScheduleDelayMS <= 0 {
-		return fmt.Errorf("OTEL_BSP_SCHEDULE_DELAY_MS must be positive")
-	}
-	if c.ExportTimeoutMS <= 0 {
-		return fmt.Errorf("OTEL_EXPORTER_OTLP_TIMEOUT_MS must be positive")
-	}
-	if c.ShutdownTimeoutMS <= 0 {
-		return fmt.Errorf("OTEL_SHUTDOWN_TIMEOUT_MS must be positive")
-	}
-	return nil
 }
 
 // Display prints the loaded configuration to stdout
 func (c *Config) Display() {
 	fmt.Println("=== Environment Configuration ===")
-	fmt.Println("\nOpenTelemetry:")
-	fmt.Printf("  Enabled: %v\n", c.Observability.Enable)
-	if c.Observability.Enable {
-		fmt.Printf("  Protocol: %s\n", c.Observability.Protocol)
-		fmt.Printf("  Service: %s\n", c.Observability.ServiceName)
-		fmt.Printf("  Environment: %s\n", c.Observability.Environment)
-		fmt.Printf("  Traces: %v (sampleRatio=%.4f)\n", c.Observability.TracesEnable, c.Observability.TraceSampleRatio)
-		fmt.Printf("  Queue: %d (batch=%d)\n", c.Observability.MaxQueueSize, c.Observability.MaxExportBatchSize)
-	}
-
 	// Display TURN Server Configuration
 	fmt.Println("\nTURN Server:")
 	if c.TURN.Server != "" {
@@ -652,6 +549,7 @@ func (c *Config) Display() {
 	fmt.Printf("  Debug SIP Trunk: %v\n", c.SIP.DebugSIPTrunk)
 	fmt.Printf("  SIP Listen TCP: %v\n", c.SIP.ListenTCP)
 	fmt.Printf("  SIP Listen UDP: %v\n", c.SIP.ListenUDP)
+	fmt.Printf("  SIP Auto Local IP: %v\n", c.SIP.AutoLocalIP)
 	fmt.Printf("  Audio Use AVPF: %v\n", c.SIP.AudioUseAVPF)
 	if c.SIP.AudioInboundGainEnable {
 		fmt.Printf("  Inbound Audio Gain: enabled (gain=%.2f, max=%.2f)\n", c.SIP.AudioInboundGain, c.SIP.AudioInboundGainMax)
@@ -660,7 +558,6 @@ func (c *Config) Display() {
 	}
 	fmt.Printf("  Video Use AVPF: %v\n", c.SIP.VideoUseAVPF)
 	fmt.Printf("  Video Feedback Transport: %s\n", c.SIP.VideoFeedbackTransport)
-	fmt.Printf("  Video Preserve STAP-A: %v\n", c.SIP.VideoPreserveSTAPA)
 	fmt.Printf("  Video Keyframe Watchdog: %v (interval=%dms, stale=%dms, firStale=%dms)\n",
 		c.SIP.VideoKeyframeWatchdogEnabled,
 		c.SIP.VideoKeyframeWatchdogIntervalMS,
@@ -695,7 +592,6 @@ func (c *Config) Display() {
 		c.SIP.SwitchDuplicateDebounceEnabled,
 		c.SIP.SwitchDuplicateDebounceMS,
 	)
-	fmt.Printf("  SIP Mid-Call Renegotiation: %v\n", c.SIP.MidCallRenegotiationEnable)
 	fmt.Printf("  @switch WebRTC Renegotiate: %v (on @switch message)\n", c.SIP.SwitchVideoRenegotiateEnable)
 	fmt.Printf("  SIP Video RTP Disorder Monitor: %v (minPackets=%d, maxGap=%d, maxMissing=%d, maxOOO=%d, maxTimeout=%d, consecutive=%d, logInterval=%dms, containment=%v/%dms)\n",
 		c.SIP.VideoRTPDisorderMonitorEnabled,
@@ -728,6 +624,7 @@ func (c *Config) Display() {
 	fmt.Printf("  SIP Video Forward Early Media: %v\n", !c.SIP.VideoSuppressEarlyMedia)
 	fmt.Printf("  WebRTC TWCC: %v\n", c.SIP.WebRTCTWCCEnabled)
 	fmt.Printf("  WebRTC ICE: %s\n", c.SIP.WebRTCICE.Summary())
+	fmt.Printf("  SIP Offer Video Prime Timeout: %dms\n", c.SIP.OfferVideoPrimeMS)
 	fmt.Printf("  @switch Gate Fail-Open: sameStream=%dms cap=%dms infoFIR=%v\n",
 		c.SIP.SwitchVideoGateFailOpenMS, c.SIP.SwitchVideoGateFailOpenCapMS, c.SIP.SwitchVideoInfoFIREnable)
 
@@ -739,6 +636,7 @@ func (c *Config) Display() {
 	fmt.Printf("  CORS Origins: %s\n", c.API.CORSOrigins)
 	fmt.Printf("  Debug WebSocket: %v\n", c.API.DebugWebSocket)
 	fmt.Printf("  Debug TURN/ICE: %v\n", c.API.DebugTURN)
+	fmt.Printf("  Offer ICE Gather Timeout: %dms\n", c.API.OfferICEGatherTimeoutMS)
 	if c.API.MobileSIPAuthRegisterURL != "" {
 		fmt.Printf("  Mobile SIP Auth Register URL: %s\n", c.API.MobileSIPAuthRegisterURL)
 		fmt.Printf("  Mobile SIP Auth Timeout: %d ms\n", c.API.MobileSIPAuthTimeoutMS)
@@ -772,6 +670,7 @@ func (c *Config) Display() {
 	if c.DB.Enable {
 		fmt.Printf("  Enabled: %v\n", c.DB.Enable)
 		fmt.Printf("  DSN: %s\n", maskDSN(c.DB.DSN))
+		fmt.Printf("  Max Conns: %d\n", c.DB.MaxConns)
 		fmt.Printf("  Stats Interval: %d ms\n", c.DB.StatsIntervalMS)
 		fmt.Printf("  Log Full SIP: %v\n", c.DB.LogFullSIP)
 		fmt.Printf("  Batch Size: %d\n", c.DB.BatchSize)
@@ -803,6 +702,7 @@ func (c *Config) Display() {
 	// Display Gateway Configuration
 	fmt.Println("\nGateway Configuration:")
 	fmt.Printf("  Instance ID: %s\n", c.Gateway.InstanceID)
+	fmt.Printf("  Single Instance: %v\n", c.Gateway.SingleInstance)
 	if c.Gateway.PublicWSURL != "" {
 		fmt.Printf("  Public WS URL: %s\n", c.Gateway.PublicWSURL)
 	} else {
@@ -1024,6 +924,24 @@ func sipRTCPFBGuardMSFromEnv() int {
 	return clampInt(v, 0, 5000)
 }
 
+func offerVideoPrimeMSFromEnv() int {
+	v := getEnvAsInt("SIP_OFFER_VIDEO_PRIME_MS", DefaultOfferVideoPrimeMS)
+	if v < 0 {
+		fmt.Printf("Warning: SIP_OFFER_VIDEO_PRIME_MS=%d must be >= 0, clamping to 0\n", v)
+		return 0
+	}
+	return v
+}
+
+func offerICEGatherTimeoutMSFromEnv() int {
+	v := getEnvAsInt("WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS", DefaultOfferICEGatherTimeoutMS)
+	if v <= 0 {
+		fmt.Printf("Warning: WEBRTC_OFFER_ICE_GATHER_TIMEOUT_MS=%d must be > 0, using default: %d\n", v, DefaultOfferICEGatherTimeoutMS)
+		return DefaultOfferICEGatherTimeoutMS
+	}
+	return v
+}
+
 func clampInt(value, min, max int) int {
 	if value < min {
 		return min
@@ -1060,19 +978,6 @@ func getEnvAsFloat32(key string, defaultValue float32) float32 {
 		return defaultValue
 	}
 	return float32(value)
-}
-
-func getEnvAsFloat64(key string, defaultValue float64) float64 {
-	valueStr := os.Getenv(key)
-	if valueStr == "" {
-		return defaultValue
-	}
-	value, err := strconv.ParseFloat(valueStr, 64)
-	if err != nil {
-		fmt.Printf("Warning: Invalid value for %s, using default: %.4f\n", key, defaultValue)
-		return defaultValue
-	}
-	return value
 }
 
 func getEnvAsBool(key string, defaultValue bool) bool {

@@ -2,6 +2,7 @@ import {
   RiAccountCircleLine,
   RiBarChartGroupedLine,
   RiBugLine,
+  RiCastLine,
   RiComputerLine,
   RiFileTextLine,
   RiHistoryLine,
@@ -26,10 +27,12 @@ export type NavPath =
   | '/sessions'
   | '/logs'
   | '/client-diagnostics'
+  | '/multi-stream-test'
   | '/instances'
   | '/session-directory'
   | '/public-accounts'
   | '/settings'
+  | '/sip-servers'
 
 export interface NavItem {
   to: NavPath
@@ -106,6 +109,13 @@ export const NAV_GROUPS: Array<NavGroup> = [
         description:
           'Diagnostic events uploaded by mobile and desktop clients.',
       },
+      {
+        to: '/multi-stream-test',
+        label: 'Multi-Stream Test',
+        icon: RiCastLine,
+        description:
+          'Test camera + screen share (multiVideo) end-to-end over /ws-agent or /ws.',
+      },
     ],
   },
   {
@@ -137,8 +147,15 @@ export const NAV_GROUPS: Array<NavGroup> = [
   },
   {
     label: 'Config',
-    hint: 'Read-only',
+    hint: 'Gateway',
     items: [
+      {
+        to: '/sip-servers',
+        label: 'SIP Servers',
+        icon: RiServerLine,
+        description:
+          'Set the RTP profile for new SIP trunk calls by server, port and transport.',
+      },
       {
         to: '/settings',
         label: 'Configuration',

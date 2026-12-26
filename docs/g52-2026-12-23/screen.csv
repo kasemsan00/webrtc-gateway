@@ -1,0 +1,9 @@
+session,route,direction,requested_seconds,screen_changes,camera_during,camera_restored,max_screen_gap_ms,decoder_messages,fixture_exit
+MgMSCII1XI10,direct,reverse,1800,12958,33189,19,260,96,failed
+HqoFj0ceC4AZ,relay,reverse,1800,12718,33430,10,170,117,pass
+Y0XtiuBrCc0s,direct,reverse,6.5,40,119,129,169,2,pass
+o4iayAFWd5To,relay,queue,6.5,51,117,141,99,0,failed
+yVrPpwRC0FEJ,direct,queue,6.5,52,118,140,132,0,failed
+Dx3svf45SPTX,direct,queue,6.5,47,117,139,123,0,pass
+04FVCNzhHl6p,relay,queue,6.5,51,119,140,109,0,failed
+WWcE6hmexDrf,relay,queue,6.5,51,117,143,136,0,pass

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -126,156 +127,151 @@ func logVideoSameTimestampSplit(sessionID string, d *session.H264SameTimestampSp
 		sessionID, d.Incoming, d.Outgoing, d.FirstMB, d.Packets, d.PreviousPackets, d.Count, d.Wall.Milliseconds())
 }
 
-// startRTPListener starts an RTP listener and returns the port
-// Uses configurable port range from environment variables
-func (s *Server) startRTPListener() (int, error) {
-	// Try ports in configured range
-	for port := s.rtpConfig.PortMin; port <= s.rtpConfig.PortMax; port++ {
-		conn, err := net.ListenUDP("udp", &net.UDPAddr{
-			Port: port,
-			IP:   net.ParseIP("0.0.0.0"),
-		})
-		if err != nil {
-			continue
-		}
+const (
+	rtpPortSlotStep         = 4
+	periodicPLIInitialDelay = 150 * time.Millisecond
+)
 
-		go s.handleRTPPackets(conn)
-
-		udpAddr, ok := conn.LocalAddr().(*net.UDPAddr)
-		if !ok {
-			conn.Close()
-			continue
-		}
-
-		fmt.Printf("RTP listener started on port: %d\n", udpAddr.Port)
-		return udpAddr.Port, nil
+func rtpPortSlotCount(portMin, portMax int) int {
+	if portMax < portMin+(rtpPortSlotStep-1) {
+		return 0
 	}
-
-	return 0, fmt.Errorf("failed to find available RTP port in range %d-%d", s.rtpConfig.PortMin, s.rtpConfig.PortMax)
+	return ((portMax - (rtpPortSlotStep - 1) - portMin) / rtpPortSlotStep) + 1
 }
 
-// handleRTPPackets reads RTP packets and writes them to the audio track
-func (s *Server) handleRTPPackets(conn *net.UDPConn) {
-	buffer := make([]byte, s.rtpConfig.BufferSize)
-	packetCount := 0
-
-	fmt.Printf("🎧 [RTP Audio] Handler started, listening for packets from Asterisk...\n")
-
-	for {
-		n, addr, err := conn.ReadFromUDP(buffer)
-		if err != nil {
-			fmt.Printf("❌ [RTP Audio] Error reading packet: %v\n", err)
-			return
-		}
-
-		packetCount++
-		if packetCount <= 5 || packetCount%1000 == 0 {
-			fmt.Printf("📦 [RTP Audio] Received packet #%d: %d bytes from %s\n", packetCount, n, addr)
-		}
-
-		// Check if audioTrack is nil
-		if s.audioTrack == nil {
-			if packetCount == 1 {
-				fmt.Printf("⚠️ [RTP Audio] AudioTrack is nil, skipping packet\n")
-			}
-			continue
-		}
-
-		if _, err := s.audioTrack.Write(buffer[:n]); err != nil {
-			fmt.Printf("❌ [RTP Audio] Error writing to WebRTC track: %v\n", err)
-			return
-		}
-
-		if packetCount <= 5 {
-			fmt.Printf("✅ [RTP Audio] Packet #%d forwarded to WebRTC successfully\n", packetCount)
-		}
-	}
+func rtpBindIP() net.IP {
+	return rtpBindIPForMode(testing.Testing())
 }
 
-// startRTPListenerForSession starts audio and video RTP listeners for a session
-func (s *Server) startRTPListenerForSession(sess *session.Session) (int, error) {
-	// Try ports in configured range (need 4 ports: audioRTP, audioRTCP, videoRTP, videoRTCP)
-	for port := s.rtpConfig.PortMin; port <= s.rtpConfig.PortMax-3; port += 4 {
+// rtpBindIPForMode returns 127.0.0.1 under `go test` so Windows Defender
+// Firewall never prompts on wildcard binds, while keeping 0.0.0.0 unchanged in
+// production.
+func rtpBindIPForMode(testMode bool) net.IP {
+	if testMode {
+		return net.IPv4(127, 0, 0, 1)
+	}
+	return net.ParseIP("0.0.0.0")
+}
+
+// bindRTPPortQuad allocates 4 consecutive UDP ports (audioRTP, audioRTCP,
+// videoRTP, videoRTCP) starting from an atomic round-robin cursor across
+// [PortMin, PortMax] and wrapping around cleanly.
+func (s *Server) bindRTPPortQuad() (port int, audioConn, audioRTCPConn, videoConn, videoRTCPConn *net.UDPConn, err error) {
+	slotCount := rtpPortSlotCount(s.rtpConfig.PortMin, s.rtpConfig.PortMax)
+	if slotCount <= 0 {
+		return 0, nil, nil, nil, nil, fmt.Errorf("failed to find available RTP port in range %d-%d", s.rtpConfig.PortMin, s.rtpConfig.PortMax)
+	}
+
+	bindIP := rtpBindIP()
+	seq := s.rtpPortCursor.Add(1) - 1
+	startSlot := int(seq % uint64(slotCount))
+
+	for offset := 0; offset < slotCount; offset++ {
+		slot := (startSlot + offset) % slotCount
+		candidatePort := s.rtpConfig.PortMin + slot*rtpPortSlotStep
+
 		// Create audio RTP listener (port)
-		audioConn, err := net.ListenUDP("udp", &net.UDPAddr{
-			Port: port,
-			IP:   net.ParseIP("0.0.0.0"),
+		aConn, err := net.ListenUDP("udp", &net.UDPAddr{
+			Port: candidatePort,
+			IP:   bindIP,
 		})
 		if err != nil {
 			continue
 		}
 
 		// Create audio RTCP listener (port + 1)
-		audioRTCPPort := port + 1
-		audioRTCPConn, err := net.ListenUDP("udp", &net.UDPAddr{
-			Port: audioRTCPPort,
-			IP:   net.ParseIP("0.0.0.0"),
+		aRTCPConn, err := net.ListenUDP("udp", &net.UDPAddr{
+			Port: candidatePort + 1,
+			IP:   bindIP,
 		})
 		if err != nil {
-			audioConn.Close()
+			aConn.Close()
 			continue
 		}
 
 		// Create video RTP listener (port + 2)
-		videoPort := port + 2
-		videoConn, err := net.ListenUDP("udp", &net.UDPAddr{
-			Port: videoPort,
-			IP:   net.ParseIP("0.0.0.0"),
+		vConn, err := net.ListenUDP("udp", &net.UDPAddr{
+			Port: candidatePort + 2,
+			IP:   bindIP,
 		})
 		if err != nil {
-			audioConn.Close()
-			audioRTCPConn.Close()
+			aConn.Close()
+			aRTCPConn.Close()
 			continue
 		}
 
 		// Create video RTCP listener (port + 3)
-		videoRTCPPort := port + 3
-		videoRTCPConn, err := net.ListenUDP("udp", &net.UDPAddr{
-			Port: videoRTCPPort,
-			IP:   net.ParseIP("0.0.0.0"),
+		vRTCPConn, err := net.ListenUDP("udp", &net.UDPAddr{
+			Port: candidatePort + 3,
+			IP:   bindIP,
 		})
 		if err != nil {
-			audioConn.Close()
-			audioRTCPConn.Close()
-			videoConn.Close()
+			aConn.Close()
+			aRTCPConn.Close()
+			vConn.Close()
 			continue
 		}
 
-		// Store connections in session
-		sess.SetRTPConnection(audioConn, port)
-		sess.SetAudioRTCPConnection(audioRTCPConn, audioRTCPPort)
-		sess.SetVideoRTPConnection(videoConn, videoPort)
-		sess.SetVideoRTCPConnection(videoRTCPConn, videoRTCPPort)
-
-		// Rescue channel: some SIP peers deliver video RTP to the dedicated RTCP
-		// port (RTP+1). Demux those into the same SIP→WebRTC video path.
-		videoRTPRescue := make(chan videoUDPIngress, 128)
-
-		// Start forwarding RTP to session's tracks
-		go s.handleAudioRTPPacketsForSession(audioConn, sess)
-		go s.handleVideoRTPPacketsForSession(videoConn, sess, videoRTPRescue)
-
-		// Start forwarding RTCP (dedicated ports) to session handlers
-		go s.handleAudioRTCPPacketsForSession(audioRTCPConn, sess)
-		go s.handleVideoRTCPPacketsForSession(videoRTCPConn, sess, videoRTPRescue)
-
-		// Start periodic PLI sender for fast video start
-		go s.startPeriodicPLIForSession(sess)
-		// Ask the browser for an IDR until one is forwarded, then only as a
-		// long safety net. Linphone recovery is SIP INFO FIR / RTCP FIR/PLI.
-		go s.startProactiveBrowserPLIForSession(sess)
-		// Start keyframe watchdog to recover from stalled decoders (iOS VideoToolbox)
-		go s.startKeyframeWatchdogForSession(sess)
-
-		fmt.Printf("[%s] 📞 Audio RTP listener started on port: %d\n", sess.ID, port)
-		fmt.Printf("[%s] 📞 Audio RTCP listener started on port: %d\n", sess.ID, audioRTCPPort)
-		fmt.Printf("[%s] 📞 Video RTP listener started on port: %d\n", sess.ID, videoPort)
-		fmt.Printf("[%s] 📞 Video RTCP listener started on port: %d\n", sess.ID, videoRTCPPort)
-		sess.MarkMediaForwardReady()
-		return port, nil
+		if offset > 0 {
+			s.rtpPortCursor.CompareAndSwap(seq+1, seq+uint64(offset)+1)
+		}
+		return candidatePort, aConn, aRTCPConn, vConn, vRTCPConn, nil
 	}
 
-	return 0, fmt.Errorf("failed to find available RTP port in range %d-%d", s.rtpConfig.PortMin, s.rtpConfig.PortMax)
+	return 0, nil, nil, nil, nil, fmt.Errorf("failed to find available RTP port in range %d-%d", s.rtpConfig.PortMin, s.rtpConfig.PortMax)
+}
+
+// startRTPListenerForSession starts audio and video RTP listeners for a session
+func (s *Server) startRTPListenerForSession(sess *session.Session) (int, error) {
+	port, audioConn, audioRTCPConn, videoConn, videoRTCPConn, err := s.bindRTPPortQuad()
+	if err != nil {
+		return 0, err
+	}
+
+	audioRTCPPort := port + 1
+	videoPort := port + 2
+	videoRTCPPort := port + 3
+
+	// Store connections in session
+	sess.SetRTPConnection(audioConn, port)
+	sess.SetAudioRTCPConnection(audioRTCPConn, audioRTCPPort)
+	sess.SetVideoRTPConnection(videoConn, videoPort)
+	sess.SetVideoRTCPConnection(videoRTCPConn, videoRTCPPort)
+
+	// Rescue channel: some SIP peers deliver video RTP to the dedicated RTCP
+	// port (RTP+1). Demux those into the same SIP→WebRTC video path.
+	videoRTPRescue := make(chan videoUDPIngress, 128)
+
+	// Start forwarding RTP to session's tracks
+	go s.handleAudioRTPPacketsForSession(audioConn, sess)
+	go s.handleVideoRTPPacketsForSession(videoConn, sess, videoRTPRescue)
+
+	// Start forwarding RTCP (dedicated ports) to session handlers
+	go s.handleAudioRTCPPacketsForSession(audioRTCPConn, sess)
+	go s.handleVideoRTCPPacketsForSession(videoRTCPConn, sess, videoRTPRescue)
+
+	// Start periodic PLI sender for fast video start
+	go s.startPeriodicPLIForSession(sess)
+	// Ask the browser for an IDR until one is forwarded, then only as a
+	// long safety net. Linphone recovery is SIP INFO FIR / RTCP FIR/PLI.
+	go s.startProactiveBrowserPLIForSession(sess)
+	// Start keyframe watchdog to recover from stalled decoders (iOS VideoToolbox)
+	go s.startKeyframeWatchdogForSession(sess)
+
+	fmt.Printf("[%s] 📞 Audio RTP listener started on port: %d\n", sess.ID, port)
+	fmt.Printf("[%s] 📞 Audio RTCP listener started on port: %d\n", sess.ID, audioRTCPPort)
+	fmt.Printf("[%s] 📞 Video RTP listener started on port: %d\n", sess.ID, videoPort)
+	fmt.Printf("[%s] 📞 Video RTCP listener started on port: %d\n", sess.ID, videoRTCPPort)
+	sess.MarkMediaForwardReady()
+	return port, nil
+}
+
+// logAudioWriteError logs the first few consecutive audio write errors, then
+// one in every 500.
+func logAudioWriteError(sessionID string, consecutive int, err error) {
+	if consecutive <= 3 || consecutive%500 == 0 {
+		fmt.Printf("[%s] Error writing to audio track (consecutive=%d): %v\n", sessionID, consecutive, err)
+	}
 }
 
 // handleAudioRTPPacketsForSession reads audio RTP packets and writes them to a session's audio track
@@ -283,7 +279,8 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	buffer := make([]byte, s.rtpConfig.BufferSize)
 	packetCount := 0
 
-	fmt.Printf("[%s] Audio RTP handler started, AudioTrack is nil: %v\n", sess.ID, sess.AudioTrack == nil)
+	fmt.Printf("[%s] Audio RTP handler started, AudioTrack is nil: %v\n", sess.ID, !sess.HasAudioTrack())
+	audioWriteErrors := 0
 
 	// Create ICE credentials for STUN response
 	iceCreds := &ICECredentials{
@@ -295,8 +292,9 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	var lastDTMFEvent uint8 = 255 // Invalid value
 	var lastDTMFEnded bool = true
 
+	readAudio := newPathReader(conn, sess, false)
 	for {
-		n, remoteAddr, err := conn.ReadFromUDP(buffer)
+		n, remoteAddr, err := readAudio(buffer)
 		if err != nil {
 			if sess.GetState() == session.StateEnded {
 				return
@@ -307,6 +305,30 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 
 		// Handle STUN packets (ICE connectivity check)
 		if HandleSTUNPacket(conn, buffer[:n], remoteAddr, iceCreds, sess.ID, "audio") {
+			continue
+		}
+
+		// Muxed RTCP (the gateway offers a=rtcp-mux on audio). An SR/RR parsed
+		// as RTP would go into the Opus track as a garbage packet with a wild
+		// sequence and timestamp, and mark remote audio ready too early.
+		if isRTCPPacketCheck(buffer[:n]) {
+			report := "rr"
+			if buffer[1] == 200 {
+				report = "sr"
+			}
+			sess.NoteInboundRTCP("audio", report)
+			if sess.PathEnabled() {
+				if packets, err := rtcp.Unmarshal(buffer[:n]); err == nil {
+					for _, pkt := range packets {
+						switch r := pkt.(type) {
+						case *rtcp.ReceiverReport:
+							sess.NoteSIPReports(false, r.Reports)
+						case *rtcp.SenderReport:
+							sess.NoteSIPReports(false, r.Reports)
+						}
+					}
+				}
+			}
 			continue
 		}
 
@@ -321,6 +343,7 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			continue
 		}
 
+		sess.NoteSIPIngress(false, buffer[:n], remoteAddr, time.Now())
 		// Learn symmetric RTP endpoint from actual RTP source (for NAT/symmetric RTP handling)
 		// This ensures RTP forwarding goes to the correct port even if it differs from SDP
 		packetCount++
@@ -371,17 +394,21 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		}
 
 		// Regular audio RTP packet (packetCount already incremented above)
-		if packetCount <= 5 || packetCount%1000 == 0 {
+		if packetCount <= 3 || packetCount%1000 == 0 {
 			fmt.Printf("[%s] Audio RTP packet #%d received: %d bytes from %s\n", sess.ID, packetCount, n, remoteAddr.String())
 		}
 
-		if sess.AudioTrack != nil {
+		if sess.HasAudioTrack() {
 			outBuf := buffer[:n]
 			packet := &rtp.Packet{}
 			if err := packet.Unmarshal(buffer[:n]); err != nil {
 				if writeErr := sess.WriteAudioToWebRTC(outBuf); writeErr != nil {
-					fmt.Printf("[%s] Error writing to audio track: %v\n", sess.ID, writeErr)
-					return
+					if sess.GetState() == session.StateEnded {
+						return
+					}
+					audioWriteErrors++
+					logAudioWriteError(sess.ID, audioWriteErrors, writeErr)
+					continue
 				}
 				if sess.TryMarkRemoteAudioReady() {
 					s.notifyRemoteMediaReady(sess, "audio")
@@ -433,11 +460,11 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 
 			// CRITICAL: Rewrite RTP payload type from SIP side to WebRTC side
 			// SIP may use PT=107 (or other), but WebRTC expects PT=111 (registered in MediaEngine)
-			if sess.SIPOpusPT > 0 && sess.SIPOpusPT != 111 {
+			if sipOpusPT := sess.GetSIPOpusPT(); sipOpusPT > 0 && sipOpusPT != 111 {
 				originalPT := outPacket.Header.PayloadType
-				if originalPT != DTMFPayloadType && originalPT == sess.SIPOpusPT {
+				if originalPT != DTMFPayloadType && originalPT == sipOpusPT {
 					outPacket.Header.PayloadType = 111
-					if packetCount <= 5 {
+					if packetCount <= 3 {
 						fmt.Printf("[%s] 🔄 Rewrite audio PT: %d → 111 (packet #%d)\n", sess.ID, originalPT, packetCount)
 					}
 					if rewrittenBuf, marshalErr := outPacket.Marshal(); marshalErr == nil {
@@ -447,9 +474,17 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			}
 
 			if err := sess.WriteAudioToWebRTC(outBuf); err != nil {
-				fmt.Printf("[%s] Error writing to audio track: %v\n", sess.ID, err)
-				return
+				// A transient error (e.g. no track while the PeerConnection is
+				// replaced on resume) must not kill SIP->WebRTC audio for the
+				// rest of the call. Only a finished session stops the loop.
+				if sess.GetState() == session.StateEnded {
+					return
+				}
+				audioWriteErrors++
+				logAudioWriteError(sess.ID, audioWriteErrors, err)
+				continue
 			}
+			audioWriteErrors = 0
 			if sess.TryMarkRemoteAudioReady() {
 				s.notifyRemoteMediaReady(sess, "audio")
 			}
@@ -461,9 +496,10 @@ func (s *Server) handleAudioRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 
 // videoUDPIngress carries a datagram into the SIP→WebRTC video path.
 type videoUDPIngress struct {
-	data []byte
-	addr *net.UDPAddr
-	via  string // "rtp" | "rtcp-rescue"
+	arrived time.Time
+	data    []byte
+	addr    *net.UDPAddr
+	via     string // "rtp" | "rtcp-rescue"
 }
 
 func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
@@ -482,7 +518,7 @@ func isLikelyRTPPacket(data []byte) bool {
 	if (data[0]>>6)&0x03 != 2 {
 		return false
 	}
-	return !isRTCPPacketCheck(data)
+	return data[1] < 192 || data[1] > 223
 }
 
 // handleVideoRTPPacketsForSession reads video RTP packets and writes them to a session's video track
@@ -508,32 +544,28 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		uplinkExtraPLIAttempts = 3
 	)
 
-	fmt.Printf("[%s] Video RTP handler started, VideoTrack is nil: %v\n", sess.ID, sess.VideoTrack == nil)
+	fmt.Printf("[%s] Video RTP handler started, VideoTrack is nil: %v\n", sess.ID, !sess.HasVideoTrack())
 
-	udpPackets := make(chan videoUDPIngress, 128)
+	udpPackets := newVideoQueue(128)
 	udpErr := make(chan error, 1)
 	go func() {
+		readVideo := newPathReader(conn, sess, true)
 		readBuf := make([]byte, s.rtpConfig.BufferSize)
 		for {
-			n, remoteAddr, err := conn.ReadFromUDP(readBuf)
+			n, remoteAddr, err := readVideo(readBuf)
 			if err != nil {
 				udpErr <- err
 				return
 			}
 			pkt := videoUDPIngress{
-				data: append([]byte(nil), readBuf[:n]...),
-				addr: cloneUDPAddr(remoteAddr),
-				via:  "rtp",
+				data:    append([]byte(nil), readBuf[:n]...),
+				addr:    cloneUDPAddr(remoteAddr),
+				via:     "rtp",
+				arrived: time.Now(),
 			}
-			select {
-			case udpPackets <- pkt:
-			default:
-				// Prefer newest media over stalling the UDP reader.
-				select {
-				case <-udpPackets:
-				default:
-				}
-				udpPackets <- pkt
+			sess.NoteSIPIngress(true, pkt.data, remoteAddr, pkt.arrived)
+			if udpPackets.push(pkt, sess.VideoAUNormalizeEnabled && !sess.IsNonH264Video()) {
+				sess.NoteVideoEviction(1)
 			}
 		}
 	}()
@@ -550,9 +582,10 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	var auNormalizer *session.H264AccessUnitNormalizer
 	if sess.VideoAUNormalizeEnabled {
 		auNormalizer = session.NewH264AccessUnitNormalizer(session.H264AccessUnitNormalizerConfig{
+			MobileRecovery:           sess.MobileScreenRecovery.Load,
 			ReuseSameSourceTimestamp: sess.VideoSameTSReuse,
 		}, func(au session.NormalizedH264AccessUnit) {
-			if sess.VideoTrack == nil {
+			if !sess.HasVideoTrack() {
 				if au.IsIDR {
 					sess.RememberSIPVideoIDR(au, false)
 				}
@@ -589,10 +622,11 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		defer sess.BindH264AUNumberer(nil)
 	}
 	reorderBuf := session.NewVideoReorderBuffer(sess.ID, func(data []byte, isKeyframe bool) {
-		if sess.VideoTrack == nil {
+		if !sess.HasVideoTrack() {
 			return
 		}
-		if auNormalizer != nil {
+		nonH264 := sess.IsNonH264Video()
+		if auNormalizer != nil && !nonH264 {
 			packet := &rtp.Packet{}
 			if err := packet.Unmarshal(data); err != nil {
 				fmt.Printf("[%s] h264_au_drop reason=rtp-unmarshal error=%v\n", sess.ID, err)
@@ -601,13 +635,25 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			auNormalizer.Push(packet)
 			return
 		}
-		// Explicit rollback path: preserve the legacy raw reordered stream.
+		// VP8/VP9 passthrough or explicit H.264 rollback path.
 		packet := &rtp.Packet{}
 		if err := packet.Unmarshal(data); err == nil {
 			sess.CacheVideoRTPPacket(packet.SequenceNumber, data)
-			_, _ = sess.WriteVideoToWebRTC(data)
+			if _, err := sess.WriteVideoToWebRTC(data); err == nil && isKeyframe && nonH264 {
+				now := time.Now()
+				isPLIResponse, responseTime, pliSent, pliResponse := sess.RecordKeyframe()
+				sess.MarkSwitchVideoKeyframe(now)
+				sess.MarkSwitchVideoProgress(now, true)
+				fmt.Printf("[%s] sip_video_keyframe codec=%s direction=sip-to-browser seq=%d ts=%d pli_response=%v response_time=%v pli_sent=%d pli_responses=%d\n",
+					sess.ID, sess.GetSIPVideoCodec(), packet.SequenceNumber, packet.Timestamp,
+					isPLIResponse, responseTime, pliSent, pliResponse)
+				if sess.TryMarkRemoteVideoReady(true) {
+					s.notifyRemoteMediaReady(sess, "video")
+				}
+			}
 		}
 	})
+	reorderBuf.OnRelease = sess.ObserveVideoRelease
 	if sess.VideoReorderPacing > 0 {
 		reorderBuf.SetPacing(sess.VideoReorderPacing)
 	}
@@ -630,10 +676,17 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 	idrReplayTicker := time.NewTicker(250 * time.Millisecond)
 	defer idrReplayTicker.Stop()
 	tryWritePendingSIPVideoIDR := func() {
-		if sess.GetState() == session.StateEnded || sess.VideoTrack == nil || !sess.HasPendingSIPVideoIDRWrite() {
+		if sess.GetState() == session.StateEnded || !sess.HasVideoTrack() || !sess.HasPendingSIPVideoIDRWrite() {
 			return
 		}
-		if wrote, reason := sess.WritePendingSIPVideoIDR(sess.WriteVideoToWebRTC); wrote {
+		// Serialized with the reorder buffer's own writes so a replayed IDR
+		// cannot interleave with a batch the timer is releasing.
+		var wrote bool
+		var reason string
+		reorderBuf.Serialize(func() {
+			wrote, reason = sess.WritePendingSIPVideoIDR(sess.WriteVideoToWebRTC)
+		})
+		if wrote {
 			fmt.Printf("[%s] sip_video_idr_flushed reason=%s\n", sess.ID, reason)
 		}
 	}
@@ -680,7 +733,19 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			}
 			fmt.Printf("[%s] Error reading video RTP packet: %v\n", sess.ID, err)
 			return
-		case ingress = <-udpPackets:
+		case <-udpPackets.ready:
+			var ok bool
+			var dropped int
+			ingress, ok, dropped = udpPackets.pop(sess.DropLatePacedVideo)
+			if ok {
+				sess.NoteQueueRead(int(udpPackets.depth.Load()), ingress.arrived)
+			}
+			if dropped > 0 {
+				sess.NoteVideoEviction(dropped)
+			}
+			if !ok {
+				continue
+			}
 		case ingress = <-rescue:
 		case <-idrReplayNotify:
 			continue
@@ -700,7 +765,10 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		packetCount++
 
 		// Check if this is an RTCP packet
-		if n >= 8 && isRTCPPacketCheck(buffer[:n]) {
+		if n >= 2 && buffer[1] >= 192 && buffer[1] <= 223 {
+			if !sess.CheckVideoRTCP(buffer[:n]) {
+				continue
+			}
 			rtcpCount++
 			if rtcpCount <= 10 || rtcpCount%100 == 0 {
 				fmt.Printf("[%s] 📨 Video RTCP packet #%d received: %d bytes from %s\n", sess.ID, rtcpCount, n, remoteAddr.String())
@@ -714,22 +782,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 			continue
 		}
 
-		// Skip non-RTP packets (Asterisk keep-alives, STUN, etc.)
-		// Minimum RTP header is 12 bytes
-		if n < 12 {
-			// Likely a keep-alive or STUN packet - ignore
-			if packetCount <= 10 || packetCount%1000 == 0 {
-				fmt.Printf("[%s] ⏭️ Skipping non-RTP packet #%d (%d bytes) - too small for RTP header\n", sess.ID, packetCount, n)
-			}
-			continue
-		}
-
-		// Check RTP version (must be 2)
-		version := (buffer[0] >> 6) & 0x03
-		if version != 2 {
-			if packetCount <= 10 || packetCount%1000 == 0 {
-				fmt.Printf("[%s] ⏭️ Skipping non-RTP packet #%d (%d bytes) - version=%d (expected 2)\n", sess.ID, packetCount, n, version)
-			}
+		if !sess.CheckVideoRTP(buffer[:n]) {
 			continue
 		}
 		if sess.SuppressEarlyVideo() {
@@ -765,7 +818,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 		sess.UpdateSIPVideoRTPSource(remoteAddr)
 
 		// Debug: Log small RTP packets
-		if n < 50 && packetCount <= 20 {
+		if n < 50 && (packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20)) {
 			pt := buffer[1] & 0x7F
 			fmt.Printf("[%s] ⚠️ Small RTP video packet #%d: %d bytes, PT=%d from %s\n",
 				sess.ID, packetCount, n, pt, remoteAddr.String())
@@ -784,8 +837,8 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 					haveLastVideoTS = false
 					if auNormalizer != nil {
 						auNormalizer.ResetForStreamSwitch(currentGeneration, "ssrc")
-						if !sess.IsSwitchVideoGateActive() {
-							sess.StartSwitchVideoGate(currentGeneration, time.Now(), "ssrc")
+						if !sess.IsSwitchVideoGateActive() && sess.StartSwitchVideoGate(currentGeneration, time.Now(), "ssrc") && s.sessionMgr != nil {
+							sess.RequestK2CameraRefresh(s.sessionMgr.ListSessions)
 						}
 					}
 					sess.TryKickUplinkKeyframeForSwitch("implicit-switch", time.Now())
@@ -799,6 +852,12 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				fmt.Printf("[%s] 📈 sip_video_ssrc_learned ssrc=%d previous=%d\n", sess.ID, ssrc, previousSSRC)
 				sess.StartVideoRTCPFallbackWindow(4*time.Second, "ssrc-learn")
 				_ = sess.FlushPendingBrowserKeyframeRequest("ssrc-learn")
+				if previousSSRC == 0 {
+					// Echo/9999 reflects only an uplink IDR sent after it
+					// started echoing: kick the browser at learn+500ms and
+					// every ~1s until the first return keyframe.
+					sess.StartReturnPathUplinkKicks()
+				}
 
 				// Send FIR first, then a short guarded PLI burst.
 				// Keep startup recovery conservative to avoid RTCP storms during @switch answer.
@@ -840,11 +899,19 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 						lastKeyframe, _ := sess.GetKeyframeTimes()
 						if !lastKeyframe.IsZero() && time.Since(lastKeyframe) <= startupKeyframeFresh {
 							fmt.Printf("[%s] ✅ Startup recovery settled after keyframe; stopping PLI burst\n", sess.ID)
+							sess.StopStartupVideoRecoveryBurstIfActive("keyframe-settled")
 							return
 						}
 
 						sess.SendPLIToAsteriskForced("ssrc-learn")
 						time.Sleep(startupPLIInterval)
+					}
+					if sess.GetState() != session.StateEnded {
+						lastKeyframe, _ := sess.GetKeyframeTimes()
+						if !lastKeyframe.IsZero() && time.Since(lastKeyframe) <= startupKeyframeFresh {
+							fmt.Printf("[%s] ✅ Startup recovery settled after keyframe; stopping PLI burst\n", sess.ID)
+							sess.StopStartupVideoRecoveryBurstIfActive("keyframe-settled")
+						}
 					}
 				}()
 			}
@@ -877,8 +944,19 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 					lastSeq = seq
 					forwardSeq = true
 				default:
-					// Old/reordered packet (or wrap edge mis-order): keep baseline for normal progression.
-					seqOutOfOrder++
+					if haveLastVideoTS && sipVideoTimestampFar(lastVideoTS, packet.Timestamp) {
+						// Sequence went backward with a timestamp from another
+						// timeline: the far end restarted its numbering on the same
+						// SSRC (queue-to-agent handoff). Adopt it so the stream-switch
+						// path below resets the reorder buffer, normalizer and gate.
+						fmt.Printf("[%s] sip_video_seq_restart prev_seq=%d seq=%d prev_ts=%d ts=%d\n",
+							sess.ID, lastSeq, seq, lastVideoTS, packet.Timestamp)
+						lastSeq = seq
+						forwardSeq = true
+					} else {
+						// Old/reordered packet (or wrap edge mis-order): keep baseline for normal progression.
+						seqOutOfOrder++
+					}
 				}
 			}
 
@@ -916,6 +994,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 				rBuf, rRel, rDrop, rTO := reorderBuf.GetStats()
 				rPend := reorderBuf.Pending()
+				sess.VideoQueue(rPend, rDrop, rTO)
 				fmt.Printf("[%s] 📊 SIP→WebRTC video stats: packets=%d gaps=%d missing=%d ooo=%d dup=%d reorder(buf=%d rel=%d drop=%d to=%d pend=%d skip=%d) keyframeAge=%s\n",
 					sess.ID, packetCount, seqGapEvents, seqGapPackets, seqOutOfOrder, seqDuplicates,
 					rBuf, rRel, rDrop, rTO, rPend, reorderBuf.SkipEventCount(), keyframeAge)
@@ -941,45 +1020,51 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 			}
 
-			// With normalization enabled, cache the rewritten outbound packet in the
-			// normalizer callback so browser NACK sequence numbers remain aligned.
+			// With normalization enabled (H.264) or VP8/VP9 reorder-pass, cache the
+			// outbound packet in the callback so browser NACK sequence numbers align.
 			egressData := buffer[:n]
-			if auNormalizer == nil {
+			nonH264 := sess.IsNonH264Video()
+			useAUNormalizer := auNormalizer != nil && !nonH264
+			if !useAUNormalizer && !nonH264 {
 				sess.CacheVideoRTPPacket(packet.SequenceNumber, egressData)
 			}
 
 			if len(packet.Payload) > 0 {
-				nalType := packet.Payload[0] & 0x1F
-				switch nalType {
-				case 5:
-					// Preliminary IDR detection is only for transition hold. Successful
-					// keyframe accounting happens after a complete normalized AU flush.
-					isKeyframe = true
-				case 7:
-					// SPS (Sequence Parameter Set) - cache for SIP→WebRTC injection and log
-					sess.CacheSIPSPS(packet.Payload)
-					if packetCount <= 20 || packetCount%1000 == 0 {
-						fmt.Printf("[%s] 📦 SPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
-					}
-				case 8:
-					// PPS (Picture Parameter Set) - cache for SIP→WebRTC injection and log
-					sess.CacheSIPPPS(packet.Payload)
-					if packetCount <= 20 || packetCount%1000 == 0 {
-						fmt.Printf("[%s] 📦 PPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
-					}
-				case 28:
-					if len(packet.Payload) > 1 {
-						fuHeader := packet.Payload[1]
-						startBit := (fuHeader >> 7) & 0x01
-						fuNalType := fuHeader & 0x1F
-						if fuNalType == 5 && startBit == 1 {
-							// Preliminary FU-A start detection is only for transition hold.
-							isKeyframe = true
+				if nonH264 {
+					isKeyframe = session.IsVideoKeyframe(sess.GetSIPVideoCodec(), packet.Payload)
+				} else {
+					nalType := packet.Payload[0] & 0x1F
+					switch nalType {
+					case 5:
+						// Preliminary IDR detection is only for transition hold. Successful
+						// keyframe accounting happens after a complete normalized AU flush.
+						isKeyframe = true
+					case 7:
+						// SPS (Sequence Parameter Set) - cache for SIP→WebRTC injection and log
+						sess.CacheSIPSPS(packet.Payload)
+						if packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20) || packetCount%1000 == 0 {
+							fmt.Printf("[%s] 📦 SPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
+						}
+					case 8:
+						// PPS (Picture Parameter Set) - cache for SIP→WebRTC injection and log
+						sess.CacheSIPPPS(packet.Payload)
+						if packetCount <= 3 || (sess.DebugVideoPackets() && packetCount <= 20) || packetCount%1000 == 0 {
+							fmt.Printf("[%s] 📦 PPS (parameter set) received in packet #%d (size: %d bytes, seq=%d)\n", sess.ID, packetCount, len(packet.Payload), packet.Header.SequenceNumber)
+						}
+					case 28:
+						if len(packet.Payload) > 1 {
+							fuHeader := packet.Payload[1]
+							startBit := (fuHeader >> 7) & 0x01
+							fuNalType := fuHeader & 0x1F
+							if fuNalType == 5 && startBit == 1 {
+								// Preliminary FU-A start detection is only for transition hold.
+								isKeyframe = true
+							}
 						}
 					}
 				}
 			}
-			if isKeyframe && auNormalizer == nil {
+			if isKeyframe && !useAUNormalizer && !nonH264 {
 				isPLIResponse, responseTime, pliSent, pliResponse := sess.RecordKeyframe()
 				sess.MarkSwitchVideoKeyframe(time.Now())
 				fmt.Printf("[%s] h264_au_normalized direction=sip-to-browser status=legacy-keyframe-start packet=%d pli_response=%v response_time=%v pli_sent=%d pli_responses=%d\n",
@@ -990,7 +1075,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 			}
 
-			if auNormalizer == nil && sess.ShouldHoldSwitchVideoPacket(time.Now(), isKeyframe) {
+			if !useAUNormalizer && sess.ShouldHoldSwitchVideoPacket(time.Now(), isKeyframe) {
 				continue
 			}
 			lastKeyframe, _ := sess.GetKeyframeTimes()
@@ -999,12 +1084,13 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				keyframeAgeDuration = time.Since(lastKeyframe)
 			}
 			updateSwitchSummary(keyframeAgeDuration)
-			// Do not let a bare IDR/FU-A start satisfy switch recovery. The
-			// normalizer callback marks the keyframe only after the AU is complete.
-			sess.MarkSwitchVideoProgress(time.Now(), auNormalizer == nil && isKeyframe)
+			// Do not let a bare H.264 IDR/FU-A start satisfy switch recovery when
+			// AU normalization is active. For VP8/VP9, the reorder callback also
+			// marks the keyframe once written.
+			sess.MarkSwitchVideoProgress(time.Now(), !useAUNormalizer && isKeyframe)
 
 			// Push into sequence reorder; complete-AU validation follows at flush.
-			if sess.VideoTrack != nil {
+			if sess.HasVideoTrack() {
 				reorderBuf.Push(seq, egressData, isKeyframe)
 			} else if packetCount == 1 {
 				fmt.Printf("[%s] WARNING: VideoTrack is nil, cannot forward video RTP!\n", sess.ID)
@@ -1044,7 +1130,7 @@ func (s *Server) handleVideoRTPPacketsForSession(conn *net.UDPConn, sess *sessio
 				}
 			}
 
-			if sess.VideoTrack != nil && auNormalizer == nil {
+			if sess.HasVideoTrack() && auNormalizer == nil {
 				sess.CacheVideoRTPPacket(packet.SequenceNumber, buffer[:n])
 				_, _ = sess.WriteVideoToWebRTC(buffer[:n])
 			}
@@ -1067,12 +1153,6 @@ func isRTCPPacketCheck(data []byte) bool {
 	// RTCP payload types: 200-207
 	payloadType := data[1]
 	return payloadType >= 200 && payloadType <= 207
-}
-
-// seqAhead returns true if a is newer than b for 16-bit RTP sequence numbers.
-func seqAhead(a, b uint16) bool {
-	d := uint16(a - b)
-	return d != 0 && d < 0x8000
 }
 
 // handleRTCPFromSIP parses RTCP packets from SIP/Linphone and forwards PLI/FIR to WebRTC browser
@@ -1109,6 +1189,8 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 		case *rtcp.ReceiverReport:
 			sawSIPVideoReport = true
 			sess.NoteInboundRTCP("video", "rr")
+			sess.NoteSIPReports(true, p.Reports)
+			sess.NoteSIPVideoReceiverReport(p)
 			if rtcpCount <= 3 {
 				fmt.Printf("[%s] Received RR from Linphone (SSRC=%d)\n", sess.ID, p.SSRC)
 			}
@@ -1116,15 +1198,19 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 		case *rtcp.SenderReport:
 			sawSIPVideoReport = true
 			sess.NoteInboundRTCP("video", "sr")
+			sess.NoteSIPReports(true, p.Reports)
 			if rtcpCount <= 3 {
 				fmt.Printf("[%s] Received SR from Linphone (SSRC=%d)\n", sess.ID, p.SSRC)
 			}
 
 		case *rtcp.TransportLayerNack:
-			// Forward NACK from SIP/Linphone to WebRTC browser for packet retransmission
-			fmt.Printf("[%s] 🔄 Received NACK from Linphone/SIP - Forwarding to WebRTC browser (Media SSRC=%d, Nacks=%v)\n",
-				sess.ID, p.MediaSSRC, p.Nacks)
-			sess.SendNACKToWebRTC(p.MediaSSRC, p.Nacks)
+			// Not forwarded: the NACK names the gateway's rewritten uplink SSRC
+			// and sequence numbers, which the browser never sent, and there is
+			// no uplink retransmission cache. Loss is repaired by keyframes.
+			if rtcpCount <= 5 || rtcpCount%200 == 0 {
+				fmt.Printf("[%s] Received NACK from SIP for uplink video (MediaSSRC=%d, Nacks=%v) - not forwarded\n",
+					sess.ID, p.MediaSSRC, p.Nacks)
+			}
 
 		default:
 			if rtcpCount <= 5 {
@@ -1138,6 +1224,11 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 	}
 }
 
+const (
+	proactivePLIThrottledBackoff   = 150 * time.Millisecond
+	proactivePLIThrottledLogMinGap = 2 * time.Second
+)
+
 // startProactiveBrowserPLIForSession asks the browser for an IDR until the
 // first one is forwarded to SIP, then only if none has been forwarded for
 // the safety-net interval and SIP has never asked, or the last SIP FIR/PLI
@@ -1145,22 +1236,52 @@ func (s *Server) handleRTCPFromSIP(data []byte, sess *session.Session, rtcpCount
 // between. RTP already flowing does not cancel it. After a skip the wait
 // is lastIDR+safety, not a short retry.
 func (s *Server) startProactiveBrowserPLIForSession(sess *session.Session) {
+	s.runProactiveBrowserPLILoop(sess, proactivePLIThrottledBackoff, proactivePLIThrottledLogMinGap)
+}
+
+func (s *Server) runProactiveBrowserPLILoop(sess *session.Session, throttledBackoffInterval, throttledLogMinGap time.Duration) {
 	fmt.Printf("[%s] proactive_browser_pli_start initial=%s safety=%s\n",
 		sess.ID,
 		sess.ProactiveBrowserPLIInitial(),
 		sess.ProactiveBrowserPLISafety())
 	started := time.Now()
 	wake := sess.ProactivePLIWakeChan()
+	done := sess.Done()
+	select {
+	case <-done:
+		if sess.GetState() == session.StateEnded {
+			fmt.Printf("[%s] proactive_browser_pli_stop reason=session-ended\n", sess.ID)
+			return
+		}
+		// Unit-test sessions created as &session.Session{} have nil ctx, so
+		// Done() is already closed even though the session has not ended.
+		done = nil
+	default:
+	}
+
 	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
 	if !timer.Stop() {
 		select {
 		case <-timer.C:
 		default:
 		}
 	}
+
+	var throttledBackoff time.Duration
+	throttledActive := false
+	var lastThrottledLog time.Time
+
 	for {
+		if sess.GetState() == session.StateEnded {
+			fmt.Printf("[%s] proactive_browser_pli_stop reason=session-ended\n", sess.ID)
+			return
+		}
 		now := time.Now()
 		wait := sess.ProactiveBrowserPLIWait(now)
+		if throttledBackoff > wait {
+			wait = throttledBackoff
+		}
 		if wait < time.Millisecond {
 			wait = time.Millisecond
 		}
@@ -1174,7 +1295,17 @@ func (s *Server) startProactiveBrowserPLIForSession(sess *session.Session) {
 				default:
 				}
 			}
+			throttledBackoff = 0
 			continue
+		case <-done:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			fmt.Printf("[%s] proactive_browser_pli_stop reason=session-ended\n", sess.ID)
+			return
 		}
 		if sess.GetState() == session.StateEnded {
 			fmt.Printf("[%s] proactive_browser_pli_stop reason=session-ended\n", sess.ID)
@@ -1184,16 +1315,25 @@ func (s *Server) startProactiveBrowserPLIForSession(sess *session.Session) {
 		decision := sess.DecideSessionProactiveBrowserPLI(now)
 		callAge := time.Since(started).Round(time.Millisecond)
 		if !decision.Send {
+			throttledBackoff = 0
+			throttledActive = false
 			fmt.Printf("[%s] proactive_browser_pli skipped reason=%s interval=%s call_age=%s\n",
 				sess.ID, decision.Reason, wait, callAge)
 			continue
 		}
 		if sess.SendProactivePLIToWebRTC() {
+			throttledBackoff = 0
+			throttledActive = false
 			fmt.Printf("[%s] proactive_browser_pli sent reason=%s interval=%s call_age=%s\n",
 				sess.ID, decision.Reason, wait, callAge)
 		} else {
-			fmt.Printf("[%s] proactive_browser_pli throttled reason=%s interval=%s call_age=%s\n",
-				sess.ID, decision.Reason, wait, callAge)
+			throttledBackoff = throttledBackoffInterval
+			if !throttledActive || now.Sub(lastThrottledLog) >= throttledLogMinGap {
+				throttledActive = true
+				lastThrottledLog = now
+				fmt.Printf("[%s] proactive_browser_pli throttled reason=%s interval=%s call_age=%s\n",
+					sess.ID, decision.Reason, wait, callAge)
+			}
 		}
 	}
 }
@@ -1205,7 +1345,7 @@ func (s *Server) startPeriodicPLIForSession(sess *session.Session) {
 	epoch := sess.PeriodicBrowserPLIEpoch()
 	fmt.Printf("[%s] periodic_pli_start epoch=%d\n", sess.ID, epoch)
 
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(periodicPLIInitialDelay)
 
 	pliDeadline := time.Now().Add(session.PeriodicBrowserPLISafetyNet)
 	ticker := time.NewTicker(2 * time.Second)
@@ -1327,23 +1467,28 @@ func (s *Server) startKeyframeWatchdogForSession(sess *session.Session) {
 		lastKeyframe, _ := sess.GetKeyframeTimes()
 		lastSipPLI, lastSipFIR := sess.GetSIPRecoveryTimes()
 		now := time.Now()
+		browserNeeds := sess.BrowserNeedsReturnKeyframe(now)
 		decision := session.DecideKeyframeWatchdog(session.KeyframeWatchdogInput{
-			Now:          now,
-			LastKeyframe: lastKeyframe,
-			LastRTP:      sess.LastSIPVideoRTPAt(),
-			LastSipPLI:   lastSipPLI,
-			LastSipFIR:   lastSipFIR,
-			Stale:        stale,
-			FIRStale:     firStale,
-			Interval:     interval,
-			BurstActive:  burstActive,
-			GateActive:   sess.IsSwitchVideoGateActive(),
-			HealthyIDR:   sess.HasHealthySIPVideoIDR(),
+			Now:                  now,
+			LastKeyframe:         lastKeyframe,
+			LastRTP:              sess.LastSIPVideoRTPAt(),
+			LastSipPLI:           lastSipPLI,
+			LastSipFIR:           lastSipFIR,
+			Stale:                stale,
+			FIRStale:             firStale,
+			Interval:             interval,
+			BurstActive:          burstActive,
+			GateActive:           sess.IsSwitchVideoGateActive(),
+			HealthyIDR:           sess.HasHealthySIPVideoIDR(),
+			BrowserNeedsKeyframe: browserNeeds,
 		})
 
 		keyframeAge := now.Sub(lastKeyframe)
 		if lastKeyframe.IsZero() {
 			keyframeAge = stale + time.Second
+		}
+		if decision.Action != session.KeyframeWatchdogNone && browserNeeds {
+			fmt.Printf("[%s] keyframe_watchdog_client_waiting action=%s keyframeAge=%v\n", sess.ID, decision.Action, keyframeAge)
 		}
 
 		switch decision.Action {
@@ -1411,12 +1556,14 @@ func (s *Server) handleAudioRTCPPacketsForSession(conn *net.UDPConn, sess *sessi
 			switch p := pkt.(type) {
 			case *rtcp.ReceiverReport:
 				sess.NoteInboundRTCP("audio", "rr")
+				sess.NoteSIPReports(false, p.Reports)
 				if rtcpCount <= 3 {
 					fmt.Printf("[%s] 📊 Received audio RR from SIP (SSRC=%d, dedicated port)\n", sess.ID, p.SSRC)
 				}
 
 			case *rtcp.SenderReport:
 				sess.NoteInboundRTCP("audio", "sr")
+				sess.NoteSIPReports(false, p.Reports)
 				if rtcpCount <= 3 {
 					fmt.Printf("[%s] 📊 Received audio SR from SIP (SSRC=%d, dedicated port)\n", sess.ID, p.SSRC)
 				}
@@ -1452,6 +1599,7 @@ func (s *Server) handleVideoRTCPPacketsForSession(conn *net.UDPConn, sess *sessi
 
 		// RTP misdelivered to the RTCP port must not be treated as RTCP (drops keyframes).
 		if isLikelyRTPPacket(buffer[:n]) {
+			sess.NoteSIPIngress(true, buffer[:n], remoteAddr, time.Now())
 			rescueCount++
 			pkt := videoUDPIngress{
 				data: append([]byte(nil), buffer[:n]...),
@@ -1471,7 +1619,7 @@ func (s *Server) handleVideoRTCPPacketsForSession(conn *net.UDPConn, sess *sessi
 			continue
 		}
 
-		if n < 8 || !isRTCPPacketCheck(buffer[:n]) {
+		if !sess.CheckVideoRTCP(buffer[:n]) {
 			continue
 		}
 

@@ -35,19 +35,50 @@ func stripSDPRTCPFeedbackLines(sdp string) string {
 	return strings.Join(out, "\n")
 }
 
+// primarySDPSectionTracker classifies SDP lines by section while walking a
+// body top to bottom. Only the first m=audio and the first m=video are the
+// call's primary streams; any later m-line (a second video, an unknown media
+// type) is reported as "other" so it cannot overwrite what was read from the
+// primary ones.
+type primarySDPSectionTracker struct {
+	audioSeen bool
+	videoSeen bool
+	section   string
+}
+
+// observe returns the section the line belongs to: "" for session level,
+// "audio" or "video" for the primary sections, "other" for everything else.
+// isMLine reports whether the line itself opens a section.
+func (t *primarySDPSectionTracker) observe(line string) (section string, isMLine bool) {
+	if !strings.HasPrefix(line, "m=") {
+		return t.section, false
+	}
+	kind := ""
+	if fields := strings.Fields(line); len(fields) > 0 {
+		kind = strings.TrimPrefix(strings.ToLower(fields[0]), "m=")
+	}
+	switch {
+	case kind == "audio" && !t.audioSeen:
+		t.audioSeen = true
+		t.section = "audio"
+	case kind == "video" && !t.videoSeen:
+		t.videoSeen = true
+		t.section = "video"
+	default:
+		t.section = "other"
+	}
+	return t.section, true
+}
+
 func sdpVideoHasRTCPFeedback(sdp string) bool {
-	currentMedia := ""
+	var tracker primarySDPSectionTracker
 	for _, raw := range strings.Split(sdp, "\n") {
 		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "m=") {
-			fields := strings.Fields(line)
-			currentMedia = ""
-			if len(fields) > 0 {
-				currentMedia = strings.TrimPrefix(strings.ToLower(fields[0]), "m=")
-			}
+		section, isMLine := tracker.observe(line)
+		if isMLine {
 			continue
 		}
-		if currentMedia == "video" && isSDPRTCPFeedbackLine(line) {
+		if section == "video" && isSDPRTCPFeedbackLine(line) {
 			return true
 		}
 	}
@@ -117,13 +148,13 @@ func insertAfterMLine(lines []string, attr string) []string {
 // Plain RTP version (no SRTP/crypto) since Asterisk doesn't use encryption
 // WebRTC side will still use SRTP (handled by pion/webrtc automatically)
 func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
-	sessionID := time.Now().UnixNano() / 1000000 // Use milliseconds like Linphone
-	videoPort := rtpPort + 2                     // Video on next even port
+	sdpSessionID, sdpSessionVersion := sess.NextSDPOriginVersion(time.Now().UnixMilli())
+	videoPort := rtpPort + 2 // Video on next even port
 
 	// Determine Opus payload type to use
 	// For incoming calls: use the PT negotiated from INVITE SDP (e.g., 107)
 	// For outbound calls: default to 111 (will be set when parsing 200 OK answer)
-	opusPT := sess.SIPOpusPT
+	opusPT := sess.GetSIPOpusPT()
 	if opusPT == 0 {
 		opusPT = 111 // Default for outbound calls
 	}
@@ -137,16 +168,18 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 	// Allow forcing AVP (disabling AVPF) via env to quickly test interoperability.
 	forceAVP := strings.ToLower(os.Getenv("SIP_FORCE_AVP"))
 
+	profile := s.dialogProfile(sess)
+	audioAVPF, videoAVPF := profile == "AVPF" || profile == "Audio AVPF", profile == "AVPF" || profile == "Video AVPF"
 	// Determine audio profile (AVP or AVPF)
 	audioProfile := "RTP/AVP"
-	if s.config.AudioUseAVPF {
+	if audioAVPF {
 		audioProfile = "RTP/AVPF"
 	}
 
 	// Determine video profile (AVP or AVPF)
 	videoProfile := "RTP/AVP"
 	rtcpFbLines := ""
-	if s.config.VideoUseAVPF {
+	if videoAVPF {
 		videoProfile = "RTP/AVPF"
 		rtcpFbLines = sipVideoRTCPFeedbackSDP
 	}
@@ -172,10 +205,11 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 	// - Android can send very small SPS/PPS early (often inside STAP-A) that indicate a different level
 	//   than our previous hardcoded profile-level-id. Mismatch can lead to black screen.
 	includeVideo := sess.SIPOfferIncludeVideo()
-	defaultProfileLevelID := "42E01F"
+	videoCodec := sess.GetSIPVideoCodec()
+	defaultProfileLevelID := "42E028"
 	videoProfileLevelID := defaultProfileLevelID
 	videoFmtp := fmt.Sprintf("a=fmtp:%d profile-level-id=%s;packetization-mode=1", videoPT, videoProfileLevelID)
-	if includeVideo {
+	if includeVideo && videoCodec == session.VideoCodecH264 {
 		if sps, pps, ok := sess.GetCachedSPSPPS(); ok {
 			// Derive profile-level-id from SPS if possible.
 			// SPS layout: [NAL header][profile_idc][constraints][level_idc]...
@@ -208,6 +242,8 @@ func (s *Server) createSDPOffer(rtpPort int, sess *session.Session) []byte {
 		sdpUsername = "-" // RFC 4566 fallback when username is unavailable
 	}
 
+	sdpIP := s.advertiseIPForSession(sess)
+
 	sdp := fmt.Sprintf(`v=0
 o=%s %d %d IN IP4 %s
 s=Talk
@@ -221,27 +257,43 @@ a=fmtp:101 0-16
 a=ptime:20
 a=rtcp-mux
 a=sendrecv
-`, sdpUsername, sessionID, sessionID, s.publicAddress,
-		s.publicAddress,
+`, sdpUsername, sdpSessionID, sdpSessionVersion, sdpIP,
+		sdpIP,
 		rtpPort, audioProfile,
 		opusPT, opusPT, opusPT)
 
 	if includeVideo {
-		sdp += fmt.Sprintf(`m=video %d %s %d
+		switch videoCodec {
+		case session.VideoCodecVP8:
+			sdp += fmt.Sprintf(`m=video %d %s %d
+a=rtpmap:%d VP8/90000
+a=rtcp-mux
+%sa=sendrecv
+`, videoPort, videoProfile, videoPT, videoPT, rtcpFbLines)
+		case session.VideoCodecVP9:
+			sdp += fmt.Sprintf(`m=video %d %s %d
+a=rtpmap:%d VP9/90000
+a=fmtp:%d profile-id=0
+a=rtcp-mux
+%sa=sendrecv
+`, videoPort, videoProfile, videoPT, videoPT, videoPT, rtcpFbLines)
+		default:
+			sdp += fmt.Sprintf(`m=video %d %s %d
 a=rtpmap:%d H264/90000
 %s
 a=rtcp-mux
 %sa=sendrecv
 `, videoPort, videoProfile, videoPT, videoPT, videoFmtp, rtcpFbLines)
+		}
 	}
 
 	profileNote := "AVP"
-	if s.config.AudioUseAVPF || s.config.VideoUseAVPF {
+	if audioAVPF || videoAVPF {
 		var profiles []string
-		if s.config.AudioUseAVPF {
+		if audioAVPF {
 			profiles = append(profiles, "Audio=AVPF")
 		}
-		if s.config.VideoUseAVPF {
+		if videoAVPF {
 			profiles = append(profiles, "Video=AVPF")
 		}
 		profileNote = fmt.Sprintf("AVPF (%s)", strings.Join(profiles, ", "))
@@ -251,7 +303,7 @@ a=rtcp-mux
 	} else {
 		fmt.Printf("SDP offer prepared: opusPT=%d profile=%s video=%v bytes=%d\n", opusPT, profileNote, includeVideo, len(sdp))
 	}
-	if includeVideo && s.config.VideoUseAVPF {
+	if includeVideo && videoAVPF {
 		fmt.Printf("📋 AVPF SDP Details: Profile=%s, RTCP Feedback: ccm fir / nack / nack pli\n", videoProfile)
 	}
 	return []byte(sdp)
@@ -266,14 +318,21 @@ func (s *Server) createSDPAnswerForInvite(rtpPort int, sess *session.Session, in
 	videoRtcpMux := false
 	videoPacketizationMode := sipVideoPacketizationMode(inviteSDP) == 1
 	sess.SetSIPOfferIncludeVideo(session.AnalyzeOfferVideo(string(inviteSDP)).HasVideoMLine)
-	if videoPT, ok := parseH264PayloadType(inviteSDP); ok {
+	preferredVideoCodec := ""
+	if sess.HasExplicitSIPVideoCodec() {
+		preferredVideoCodec = sess.GetSIPVideoCodec()
+	}
+	if codec, videoPT, ok := parseSIPVideoCodecAndPT(inviteSDP, preferredVideoCodec); ok {
+		sess.SetSIPVideoCodec(codec)
 		sess.SetSIPVideoPayloadType(videoPT)
 	} else {
 		sess.SetSIPVideoPayloadType(0)
 	}
 
 	if len(inviteSDP) > 0 {
-		currentMedia := ""
+		// Profile and rtcp-mux come from the primary audio and video m-lines
+		// only. A second m=video is a separate stream with its own settings.
+		var tracker primarySDPSectionTracker
 		lines := strings.Split(string(inviteSDP), "\n")
 		for _, line := range lines {
 			line = strings.TrimSpace(line)
@@ -281,20 +340,16 @@ func (s *Server) createSDPAnswerForInvite(rtpPort int, sess *session.Session, in
 				continue
 			}
 
-			if strings.HasPrefix(line, "m=audio ") {
-				currentMedia = "audio"
+			currentMedia, isMLine := tracker.observe(line)
+			if isMLine {
 				parts := strings.Fields(line)
 				if len(parts) >= 3 {
-					audioProfile = parts[2]
-				}
-				continue
-			}
-
-			if strings.HasPrefix(line, "m=video ") {
-				currentMedia = "video"
-				parts := strings.Fields(line)
-				if len(parts) >= 3 {
-					videoProfile = parts[2]
+					switch currentMedia {
+					case "audio":
+						audioProfile = parts[2]
+					case "video":
+						videoProfile = parts[2]
+					}
 				}
 				continue
 			}
@@ -312,36 +367,26 @@ func (s *Server) createSDPAnswerForInvite(rtpPort int, sess *session.Session, in
 		}
 	}
 
-	base := s.createSDPOffer(rtpPort, sess)
-	sdp := string(base)
-
-	sdp = replaceSDPMediaProfile(sdp, "audio", rtpPort, audioProfile)
-	videoPort := rtpPort + 2
-	sdp = replaceSDPMediaProfile(sdp, "video", videoPort, videoProfile)
-
-	if !audioRtcpMux {
-		sdp = rewriteSDPMediaSection(sdp, "audio", stripRTCPMuxLines)
-	}
-	if !videoRtcpMux {
-		rtcpPort := videoPort + 1
-		sdp = rewriteSDPMediaSection(sdp, "video", func(lines []string) []string {
-			return insertAfterMLine(stripRTCPMuxLines(lines), fmt.Sprintf("a=rtcp:%d", rtcpPort))
-		})
-	}
-
 	// RFC 6184 defaults an omitted packetization-mode to 0. An answer must not
 	// introduce mode 1 when the offer did not advertise it. The WebRTC→SIP
 	// forwarding path converts FU-A to Single NAL Unit packets for mode-0 peers.
 	answerPacketizationMode := uint8(1)
 	if !videoPacketizationMode {
 		answerPacketizationMode = 0
-		sdp = strings.ReplaceAll(sdp, ";packetization-mode=1", ";packetization-mode=0")
 	}
 	sess.SetSIPVideoPacketizationMode(answerPacketizationMode)
 
-	if videoProfile != "RTP/AVPF" {
-		sdp = stripSDPRTCPFeedbackLines(sdp)
+	negotiated := session.SIPNegotiatedMedia{
+		AudioProfile:           audioProfile,
+		VideoProfile:           videoProfile,
+		AudioRTCPMux:           audioRtcpMux,
+		VideoRTCPMux:           videoRtcpMux,
+		VideoPacketizationMode: answerPacketizationMode,
 	}
+	sess.SetSIPNegotiatedMedia(negotiated)
+
+	base := s.createSDPOffer(rtpPort, sess)
+	sdp := constrainSDPToNegotiatedDialog(string(base), rtpPort, negotiated)
 
 	fmt.Printf("[%s] 📋 Inbound SDP answer constrained to offer (audio=%s video=%s audio_mux=%v video_mux=%v offer_pmode1=%v answer_pmode1=%v)\n",
 		sess.ID,
@@ -356,23 +401,158 @@ func (s *Server) createSDPAnswerForInvite(rtpPort int, sess *session.Session, in
 	return []byte(sdp)
 }
 
+func constrainSDPToNegotiatedDialog(sdp string, rtpPort int, m session.SIPNegotiatedMedia) string {
+	if m.AudioProfile != "" {
+		sdp = replaceSDPMediaProfile(sdp, "audio", rtpPort, m.AudioProfile)
+	}
+	videoPort := rtpPort + 2
+	if m.VideoProfile != "" {
+		sdp = replaceSDPMediaProfile(sdp, "video", videoPort, m.VideoProfile)
+	}
+	if !m.AudioRTCPMux {
+		sdp = rewriteSDPMediaSection(sdp, "audio", stripRTCPMuxLines)
+	}
+	if !m.VideoRTCPMux {
+		rtcpPort := videoPort + 1
+		sdp = rewriteSDPMediaSection(sdp, "video", func(lines []string) []string {
+			return insertAfterMLine(stripRTCPMuxLines(lines), fmt.Sprintf("a=rtcp:%d", rtcpPort))
+		})
+	}
+	if m.VideoPacketizationMode == 0 {
+		sdp = strings.ReplaceAll(sdp, ";packetization-mode=1", ";packetization-mode=0")
+	}
+	if m.VideoProfile == "RTP/AVPF" {
+		if !sdpVideoHasRTCPFeedback(sdp) {
+			sdp = rewriteSDPMediaSection(sdp, "video", appendVideoRTCPFeedbackLines)
+		}
+	} else if m.VideoProfile != "" {
+		sdp = stripSDPRTCPFeedbackLines(sdp)
+	}
+	return sdp
+}
+
+func appendVideoRTCPFeedbackLines(lines []string) []string {
+	fbLines := strings.Split(strings.TrimSuffix(sipVideoRTCPFeedbackSDP, "\n"), "\n")
+	out := make([]string, 0, len(lines)+len(fbLines))
+	inserted := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inserted && (trimmed == "a=sendrecv" || trimmed == "a=sendonly" || trimmed == "a=recvonly" || trimmed == "a=inactive") {
+			out = append(out, fbLines...)
+			inserted = true
+		}
+		out = append(out, line)
+	}
+	if !inserted {
+		out = append(out, fbLines...)
+	}
+	return out
+}
+
+func parseSDPOrigin(sdp []byte) (sessID, ver int64, ok bool) {
+	for _, raw := range strings.Split(string(sdp), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if !strings.HasPrefix(line, "o=") {
+			continue
+		}
+		fields := strings.Fields(line[2:])
+		if len(fields) < 6 {
+			return 0, 0, false
+		}
+		id, err1 := strconv.ParseInt(fields[1], 10, 64)
+		v, err2 := strconv.ParseInt(fields[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			return 0, 0, false
+		}
+		return id, v, true
+	}
+	return 0, 0, false
+}
+
+func rewriteSDPOrigin(sdp []byte, sessID, ver int64) []byte {
+	lines := strings.Split(string(sdp), "\n")
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if !strings.HasPrefix(trimmed, "o=") {
+			continue
+		}
+		fields := strings.Fields(trimmed[2:])
+		if len(fields) < 6 {
+			break
+		}
+		fields[1] = strconv.FormatInt(sessID, 10)
+		fields[2] = strconv.FormatInt(ver, 10)
+		updated := "o=" + strings.Join(fields, " ")
+		if strings.HasSuffix(raw, "\r") {
+			updated += "\r"
+		}
+		lines[i] = updated
+		return []byte(strings.Join(lines, "\n"))
+	}
+	return sdp
+}
+
+func stripSDPOriginNumbers(sdp []byte) string {
+	return string(rewriteSDPOrigin(sdp, 1, 1))
+}
+
+func finalizeInboundAnswerSDP(sess *session.Session, candidate []byte) (wire []byte, changed bool) {
+	if sess == nil {
+		return candidate, false
+	}
+	prev := sess.LastWireSIPAnswer()
+	if len(prev) == 0 {
+		sess.RememberLastWireSIPAnswer(candidate)
+		return candidate, false
+	}
+	if stripSDPOriginNumbers(prev) == stripSDPOriginNumbers(candidate) {
+		return prev, false
+	}
+	prevID, prevVer, okPrev := parseSDPOrigin(prev)
+	_, candVer, okCand := parseSDPOrigin(candidate)
+	if !okPrev || !okCand || candVer <= prevVer {
+		id, ver := sess.NextSDPOriginVersion(time.Now().UnixMilli())
+		if okPrev && id != prevID {
+			id = prevID
+		}
+		candidate = rewriteSDPOrigin(candidate, id, ver)
+	}
+	sess.RememberLastWireSIPAnswer(candidate)
+	return candidate, true
+}
+
 func sipVideoPacketizationMode(sdp []byte) uint8 {
-	currentMedia := ""
+	h264PT, hasH264PT := parseH264PayloadType(sdp)
+	var tracker primarySDPSectionTracker
 	for _, rawLine := range strings.Split(string(sdp), "\n") {
 		line := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(line, "m=video ") {
-			currentMedia = "video"
+		currentMedia, isMLine := tracker.observe(line)
+		if isMLine {
 			continue
 		}
-		if strings.HasPrefix(line, "m=") {
-			currentMedia = "other"
+		if currentMedia != "video" || !sdpFmtpHasParameter(line, "packetization-mode", "1") {
 			continue
 		}
-		if currentMedia == "video" && sdpFmtpHasParameter(line, "packetization-mode", "1") {
-			return 1
+		if hasH264PT {
+			if pt, ok := parseFmtpPayloadType(line); !ok || pt != h264PT {
+				continue
+			}
 		}
+		return 1
 	}
 	return 0
+}
+
+func parseFmtpPayloadType(line string) (uint8, bool) {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 2 || !strings.HasPrefix(strings.ToLower(fields[0]), "a=fmtp:") {
+		return 0, false
+	}
+	pt, err := strconv.ParseUint(fields[0][len("a=fmtp:"):], 10, 8)
+	if err != nil {
+		return 0, false
+	}
+	return uint8(pt), true
 }
 
 func sdpFmtpHasParameter(line, key, value string) bool {
@@ -391,46 +571,81 @@ func sdpFmtpHasParameter(line, key, value string) bool {
 
 // parseAsteriskSDPAndSetEndpoints parses Asterisk's SDP answer to extract RTP ports
 // and configures the session for forwarding WebRTC → Asterisk
-func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.Session) {
-	sdpStr := string(sdpBody)
-	lines := strings.Split(sdpStr, "\n")
-
-	// Store full SDP for debugging if video is rejected
-	fullSDP := sdpStr
-
-	var asteriskIP string
-	var audioPort, videoPort int
-	var videoProfile string
-	hasRtcpFb := sdpVideoHasRTCPFeedback(sdpStr)
-
+// parseSDPMediaEndpoints returns the IPv4 c= address, the audio and video
+// ports, and the video profile of the call's primary streams: the first
+// m=audio and the first m=video. The address is the last c= seen at session
+// level or inside those two sections. Later m-lines (a second video stream,
+// other media types) and their c= lines are ignored, so they cannot move the
+// primary RTP destinations.
+func parseSDPMediaEndpoints(lines []string) (ip string, audioPort, videoPort int, videoProfile string) {
+	var tracker primarySDPSectionTracker
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 
-		// Get connection IP from c= line
-		if strings.HasPrefix(line, "c=IN IP4 ") {
-			asteriskIP = strings.TrimPrefix(line, "c=IN IP4 ")
+		section, isMLine := tracker.observe(line)
+		if section == "other" {
+			continue
 		}
-
-		// Get audio port from m=audio line
-		if strings.HasPrefix(line, "m=audio ") {
+		if isMLine {
 			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				fmt.Sscanf(parts[1], "%d", &audioPort)
-			}
-		}
-
-		// Get video port and profile from m=video line
-		if strings.HasPrefix(line, "m=video ") {
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				fmt.Sscanf(parts[1], "%d", &videoPort)
-				// Extract profile (RTP/AVP or RTP/AVPF)
+			switch section {
+			case "audio":
+				if len(parts) >= 2 {
+					fmt.Sscanf(parts[1], "%d", &audioPort)
+				}
+			case "video":
+				if len(parts) >= 2 {
+					fmt.Sscanf(parts[1], "%d", &videoPort)
+				}
 				if len(parts) >= 3 {
 					videoProfile = parts[2]
 				}
 			}
+			continue
+		}
+		if strings.HasPrefix(line, "c=IN IP4 ") {
+			ip = strings.TrimPrefix(line, "c=IN IP4 ")
 		}
 	}
+	return ip, audioPort, videoPort, videoProfile
+}
+
+// updateAsteriskEndpointsFromMidCallOffer follows Asterisk when a re-INVITE or
+// UPDATE moves its media (new c= address or m= port). Hold offers using
+// c=0.0.0.0 or port 0 leave the current endpoints alone.
+func (s *Server) updateAsteriskEndpointsFromMidCallOffer(sdpBody []byte, sess *session.Session) {
+	if sess == nil || len(sdpBody) == 0 {
+		return
+	}
+	ipStr, audioPort, videoPort, _ := parseSDPMediaEndpoints(strings.Split(string(sdpBody), "\n"))
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if sess.UpdateAsteriskEndpointsFromOffer(ip, audioPort, videoPort) {
+		fmt.Printf("[%s] sip_midcall_media_moved ip=%s audio=%d video=%d\n", sess.ID, ip, audioPort, videoPort)
+	}
+}
+
+func seedSIPVideoSPSPPSFromSDP(sdpBody []byte, sess *session.Session, source string) bool {
+	if sess == nil || len(sdpBody) == 0 {
+		return false
+	}
+	sps, pps, ok := session.ExtractH264SpropParameterSets(string(sdpBody))
+	if !ok {
+		return false
+	}
+	return sess.SeedSIPCachedSPSPPSFromSDP(sps, pps, source)
+}
+
+func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.Session) {
+	sdpStr := string(sdpBody)
+	lines := strings.Split(sdpStr, "\n")
+
+	seedSIPVideoSPSPPSFromSDP(sdpBody, sess, "sip-sdp")
+
+	// Store full SDP for debugging if video is rejected
+	fullSDP := sdpStr
+
+	hasRtcpFb := sdpVideoHasRTCPFeedback(sdpStr)
+	asteriskIP, audioPort, videoPort, videoProfile := parseSDPMediaEndpoints(lines)
 
 	if asteriskIP != "" && audioPort > 0 {
 		audioAddr := &net.UDPAddr{
@@ -452,14 +667,15 @@ func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.S
 
 		// Check if video was rejected (port=0)
 		if videoPort == 0 {
-			fmt.Printf("[%s] ❌ CRITICAL: Asterisk rejected video (port=0) - Video stream will not work!\n", sess.ID)
+			codecHint := strings.ToLower(sess.GetSIPVideoCodec())
+			fmt.Printf("[%s] ❌ CRITICAL: Asterisk rejected video (port=0, codec=%s) - Video stream will not work!\n", sess.ID, sess.GetSIPVideoCodec())
 			if s.config.VideoUseAVPF {
 				fmt.Printf("[%s] ⚠️ AVPF was offered but Asterisk rejected video\n", sess.ID)
 				fmt.Printf("[%s] 📋 Full SDP Answer from Asterisk (for debugging):\n%s\n", sess.ID, fullSDP)
 				fmt.Printf("[%s] 💡 TROUBLESHOOTING: Check Asterisk configuration:\n", sess.ID)
 				fmt.Printf("[%s]    - For res_pjsip: Set 'use_avpf=yes' in endpoint config\n", sess.ID)
 				fmt.Printf("[%s]    - For chan_sip: Set 'videosupport=yes' in peer config\n", sess.ID)
-				fmt.Printf("[%s]    - Ensure H.264 codec is enabled: 'allow=h264' or 'allow=!all,allow=h264'\n", sess.ID)
+				fmt.Printf("[%s]    - Ensure %s codec is enabled: 'allow=%s' or 'allow=!all,allow=%s'\n", sess.ID, sess.GetSIPVideoCodec(), codecHint, codecHint)
 				fmt.Printf("[%s]    - Verify Asterisk version supports AVPF (Asterisk 13+ recommended)\n", sess.ID)
 				fmt.Printf("[%s]    - Check Asterisk logs: 'asterisk -rvvv' or 'core show settings'\n", sess.ID)
 			} else {
@@ -467,7 +683,7 @@ func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.S
 				fmt.Printf("[%s] 💡 TROUBLESHOOTING: Check Asterisk configuration:\n", sess.ID)
 				fmt.Printf("[%s]    - For res_pjsip: Set 'videosupport=yes' in endpoint config\n", sess.ID)
 				fmt.Printf("[%s]    - For chan_sip: Set 'videosupport=yes' in peer config\n", sess.ID)
-				fmt.Printf("[%s]    - Ensure H.264 codec is enabled: 'allow=h264' or 'allow=!all,allow=h264'\n", sess.ID)
+				fmt.Printf("[%s]    - Ensure %s codec is enabled: 'allow=%s' or 'allow=!all,allow=%s'\n", sess.ID, sess.GetSIPVideoCodec(), codecHint, codecHint)
 			}
 		}
 
@@ -522,19 +738,158 @@ func parseOpusPayloadType(sdpBody []byte) uint8 {
 	return 0 // Not found
 }
 
+type sipOfferedVideoCodec struct {
+	codec string
+	pt    uint8
+}
+
+// parseSIPVideoCodecs returns the supported video codecs (H264, VP8, VP9) in
+// the primary m=video section in SDP payload order. For VP9, profile-id=0 (or
+// omitted profile-id) is preferred over non-zero profiles.
+func parseSIPVideoCodecs(sdpBody []byte) []sipOfferedVideoCodec {
+	var tracker primarySDPSectionTracker
+	var payloadOrder []uint8
+	rtpmap := make(map[uint8]string)
+	fmtp := make(map[uint8]string)
+
+	for _, rawLine := range strings.Split(string(sdpBody), "\n") {
+		line := strings.TrimSpace(rawLine)
+		currentMedia, isMLine := tracker.observe(line)
+		if isMLine {
+			if currentMedia == "video" {
+				fields := strings.Fields(line)
+				for _, f := range fields[3:] {
+					if pt, err := strconv.ParseUint(f, 10, 8); err == nil {
+						payloadOrder = append(payloadOrder, uint8(pt))
+					}
+				}
+			}
+			continue
+		}
+		if currentMedia != "video" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		switch {
+		case strings.HasPrefix(lower, "a=rtpmap:"):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				ptText := strings.TrimPrefix(strings.ToLower(fields[0]), "a=rtpmap:")
+				if pt, err := strconv.ParseUint(ptText, 10, 8); err == nil {
+					rtpmap[uint8(pt)] = fields[1]
+				}
+			}
+		case strings.HasPrefix(lower, "a=fmtp:"):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				ptText := strings.TrimPrefix(strings.ToLower(fields[0]), "a=fmtp:")
+				if pt, err := strconv.ParseUint(ptText, 10, 8); err == nil {
+					fmtp[uint8(pt)] = strings.Join(fields[1:], " ")
+				}
+			}
+		}
+	}
+
+	if len(payloadOrder) == 0 {
+		for pt := range rtpmap {
+			payloadOrder = append(payloadOrder, pt)
+		}
+	}
+
+	// Find preferred VP9 PT (profile-id=0 or omitted).
+	var preferredVP9PT uint8
+	for _, pt := range payloadOrder {
+		if !strings.EqualFold(rtpmap[pt], "VP9/90000") {
+			continue
+		}
+		if sipVP9ProfileID(fmtp[pt]) == "0" {
+			preferredVP9PT = pt
+			break
+		}
+		if preferredVP9PT == 0 {
+			preferredVP9PT = pt
+		}
+	}
+
+	seen := make(map[string]bool, 3)
+	var out []sipOfferedVideoCodec
+	for _, pt := range payloadOrder {
+		enc := rtpmap[pt]
+		var codec string
+		switch {
+		case strings.EqualFold(enc, "H264/90000"):
+			codec = session.VideoCodecH264
+		case strings.EqualFold(enc, "VP8/90000"):
+			codec = session.VideoCodecVP8
+		case strings.EqualFold(enc, "VP9/90000"):
+			codec = session.VideoCodecVP9
+			if preferredVP9PT != 0 {
+				pt = preferredVP9PT
+			}
+		}
+		if codec != "" && !seen[codec] {
+			seen[codec] = true
+			out = append(out, sipOfferedVideoCodec{codec: codec, pt: pt})
+		}
+	}
+	return out
+}
+
+func sipVP9ProfileID(fmtpLine string) string {
+	for _, parameter := range strings.Split(fmtpLine, ";") {
+		parts := strings.SplitN(strings.TrimSpace(parameter), "=", 2)
+		if len(parts) == 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "profile-id") {
+			return strings.TrimSpace(parts[1])
+		}
+	}
+	return "0"
+}
+
+func parseSIPVideoCodecNames(sdpBody []byte) []string {
+	codecs := parseSIPVideoCodecs(sdpBody)
+	if len(codecs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(codecs))
+	for _, c := range codecs {
+		names = append(names, c.codec)
+	}
+	return names
+}
+
+// parseSIPVideoCodecAndPT extracts the negotiated video codec and payload type
+// from the primary m=video section. When preferredCodec is non-empty, that
+// codec is matched first; otherwise H.264 is preferred for backward
+// compatibility, falling back to the first offered VP8/VP9 codec.
+func parseSIPVideoCodecAndPT(sdpBody []byte, preferredCodec string) (string, uint8, bool) {
+	codecs := parseSIPVideoCodecs(sdpBody)
+	if len(codecs) == 0 {
+		return "", 0, false
+	}
+	if canonical := session.NormalizeVideoCodecName(preferredCodec); canonical != "" {
+		for _, c := range codecs {
+			if c.codec == canonical {
+				return c.codec, c.pt, true
+			}
+		}
+	}
+	for _, c := range codecs {
+		if c.codec == session.VideoCodecH264 {
+			return c.codec, c.pt, true
+		}
+	}
+	return codecs[0].codec, codecs[0].pt, true
+}
+
 // parseH264PayloadType returns the RTP payload type mapped to H.264 in the
 // video media section. SIP answers must preserve this mapping for strict
 // chan_sip peers, and WebRTC->SIP RTP must use the same negotiated value.
 func parseH264PayloadType(sdpBody []byte) (uint8, bool) {
-	currentMedia := ""
+	var tracker primarySDPSectionTracker
 	for _, rawLine := range strings.Split(string(sdpBody), "\n") {
 		line := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(line, "m=") {
-			fields := strings.Fields(line)
-			currentMedia = ""
-			if len(fields) > 0 {
-				currentMedia = strings.TrimPrefix(strings.ToLower(fields[0]), "m=")
-			}
+		currentMedia, isMLine := tracker.observe(line)
+		if isMLine {
 			continue
 		}
 		if currentMedia != "video" || !strings.HasPrefix(strings.ToLower(line), "a=rtpmap:") {

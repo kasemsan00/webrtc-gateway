@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"webrtc-sip-gateway/internal/policy"
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
@@ -25,42 +26,50 @@ import (
 
 // Server represents the HTTP/WebSocket API server
 type Server struct {
-	sessionMgr         *session.Manager
-	sipMaker           SIPCallMaker
-	tokenVerifier      TokenVerifier
-	adminPassword      string
-	publicRegistry     PublicAccountRegistry
-	trunkManager       TrunkManager
-	logStore           logstore.LogStore
-	pushService        *push.Service
-	mobileProvisioner  MobileSIPProvisioner
-	config             config.APIConfig
-	turnConfig         config.TURNConfig
-	gatewayConfig      config.GatewayConfig
-	translatorCfg      config.TranslatorConfig
-	translatorClient   *translator.Client
-	runtimeConfig      *config.Config
-	upgrader           websocket.Upgrader
-	wsClients          map[string]*WSClient
-	wsConnections      map[*WSClient]struct{}
-	agentTrunkBindings map[int64]map[*WSClient]struct{} // agent WS refcount per trunk
-	agentTrunkOpLocks  sync.Map                         // trunk ID -> *sync.Mutex; never held with mu during network I/O
-	trunkStreams       map[int]chan []byte
-	trunkStreamSeq     int
-	sessionStreams     map[int]chan []byte
-	sessionStreamSeq   int
-	wsClientStreams    map[int]chan []byte
-	wsClientStreamSeq  int
-	incomingCounters   map[string]int64
-	diagnosticLimits   map[string]*diagnosticRateState
-	chatImageStore     *chatimage.Store
-	chatImageLimits    map[string]*chatImageRateState
-	bridgedChatEcho    bridgedChatEchoGuard // drops the PBX copy of a body just relayed to a bridged session
-	healthProviders    map[string]OperationalHealthProvider
-	mediaTelemetry     map[string]mediaRecoveryCounters
-	startTime          time.Time
-	mu                 sync.RWMutex
-	mobileOps          map[string]bool // reservations; mu is released before provisioning/SIP I/O
+	liveWatch     watchRegistry
+	activeRoutes  activeRouteCache
+	wsHistory     []connectionRecord
+	MediaPolicies *policy.Cache
+	desktopLeases map[string]*desktopLease // protected by mu
+
+	sessionMgr            *session.Manager
+	sipMaker              SIPCallMaker
+	tokenVerifier         TokenVerifier
+	adminPassword         string
+	publicRegistry        PublicAccountRegistry
+	trunkManager          TrunkManager
+	logStore              logstore.LogStore
+	pushService           *push.Service
+	incomingPushes        sync.Map // ringing calls a phone was pushed about: sessionID -> incomingPushRecord
+	mobileProvisioner     MobileSIPProvisioner
+	config                config.APIConfig
+	turnConfig            config.TURNConfig
+	gatewayConfig         config.GatewayConfig
+	translatorCfg         config.TranslatorConfig
+	translatorClient      *translator.Client
+	runtimeConfig         *config.Config
+	offerICEGatherTimeout time.Duration
+	offerICEHasNAT1To1    bool
+	offerICENAT1To1Set    bool
+	upgrader              websocket.Upgrader
+	wsClients             map[string]*WSClient
+	wsConnections         map[*WSClient]struct{}
+	agentTrunkBindings    map[int64]map[*WSClient]struct{} // agent WS refcount per trunk
+	agentTrunkOpLocks     sync.Map                         // trunk ID -> *sync.Mutex; never held with mu during network I/O
+	trunkStreams          map[int]chan []byte
+	trunkStreamSeq        int
+	sessionStreams        map[int]chan []byte
+	sessionStreamSeq      int
+	wsClientStreams       map[int]chan []byte
+	wsClientStreamSeq     int
+	diagnosticLimits      map[string]*diagnosticRateState
+	chatImageStore        *chatimage.Store
+	chatImageLimits       map[string]*chatImageRateState
+	bridgedChatEcho       bridgedChatEchoGuard // drops the PBX copy of a body just relayed to a bridged session
+	healthProviders       map[string]OperationalHealthProvider
+	startTime             time.Time
+	mu                    sync.RWMutex
+	mobileOps             map[string]bool // reservations; mu is released before provisioning/SIP I/O
 }
 
 // TokenVerifier verifies bearer JWT tokens.
@@ -120,6 +129,11 @@ type SIPCallMaker interface {
 
 // WSClient represents a WebSocket client connection
 type WSClient struct {
+	lastMessage, lastPong time.Time
+	fastDialV1            bool // protected by Server.mu
+	screenRecoveryV1      bool // per device socket, protected by Server.mu
+	desktopKey            [32]byte
+
 	conn            *websocket.Conn
 	clientID        string // UUID assigned at connect, stable across session assignment
 	sessionID       string // legacy/current session; ownedSessionIDs is authoritative for multi-call agents
@@ -131,6 +145,8 @@ type WSClient struct {
 	availability    string
 	callState       string
 	multiCall       bool
+	multiVideo      bool // opted in to a second (screen) video stream; never set on /ws-public
+	sfuVideo        bool // opted in to additional SFU participant video streams
 	activeCalls     int
 	send            chan []byte
 	ConnectedAt     time.Time
@@ -138,7 +154,9 @@ type WSClient struct {
 	publicOnly      bool                 // true for unauthenticated /ws-public clients
 	agentOnly       bool                 // true for /ws-agent clients; JWT is optional
 	agentDeviceOnly bool                 // true for JWT /ws-agent-device clients
-	devicePlatform  string               // android|ios from upgrade query when present
+	clientInfo      session.ClientInfo
+	legacyNative    bool
+	devicePlatform  string // android|ios from upgrade query when present
 }
 
 func (c *WSClient) isAgentPresence() bool {
@@ -147,6 +165,18 @@ func (c *WSClient) isAgentPresence() bool {
 
 // WSMessage represents a WebSocket message
 type WSMessage struct {
+	ClientPlatform   string               `json:"clientPlatform,omitempty"`
+	ClientVersion    string               `json:"clientVersion,omitempty"`
+	ClientOS         string               `json:"clientOS,omitempty"`
+	VideoPolicy      *keyframePolicy      `json:"videoPolicy,omitempty"`
+	VideoMetricsV1   bool                 `json:"videoMetricsV1,omitempty"`
+	ClientVideo      *session.ClientVideo `json:"clientVideo,omitempty"`
+	FastDialV1       bool                 `json:"fastDialV1,omitempty"`
+	ScreenRecoveryV1 bool                 `json:"screenRecoveryV1,omitempty"`
+	DesktopResume    bool                 `json:"desktopResume,omitempty"`
+	ResumeToken      string               `json:"resumeToken,omitempty"`
+	Capabilities     *desktopCapabilities `json:"capabilities,omitempty"`
+
 	RequestID    string          `json:"requestId,omitempty"`
 	Type         string          `json:"type"`
 	SessionID    string          `json:"sessionId,omitempty"`
@@ -160,12 +190,25 @@ type WSMessage struct {
 	Availability string          `json:"availability,omitempty"`
 	CallState    string          `json:"callState,omitempty"`
 	MultiCall    bool            `json:"multiCall,omitempty"`
-	ActiveCalls  int             `json:"activeCalls,omitempty"`
-	Held         *bool           `json:"held,omitempty"`
-	Reason       string          `json:"reason,omitempty"`
-	ReasonSource string          `json:"reasonSource,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	Operation    string          `json:"operation,omitempty"`
+	// MultiVideo opts the connection in to a second (screen) video stream.
+	MultiVideo bool `json:"multiVideo,omitempty"`
+	// SFUVideo opts the connection in to additional SFU participant video streams.
+	SFUVideo bool `json:"sfuVideo,omitempty"`
+	// Stream messages (stream_update, stream_update_result, stream_state).
+	// Role is "screen" or "participant"; Action is "add" or "remove"; Active is
+	// the stream's state in stream_state.
+	Role         string `json:"role,omitempty"`
+	StreamID     string `json:"streamId,omitempty"`
+	Label        string `json:"label,omitempty"`
+	Action       string `json:"action,omitempty"`
+	Active       *bool  `json:"active,omitempty"`
+	ActiveCalls  int    `json:"activeCalls,omitempty"`
+	Held         *bool  `json:"held,omitempty"`
+	EndReason    string `json:"endReason,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	ReasonSource string `json:"reasonSource,omitempty"`
+	Error        string `json:"error,omitempty"`
+	Operation    string `json:"operation,omitempty"`
 	// OperationSessionID correlates recoverable operation errors without using
 	// SessionID, which legacy SDKs interpret as a terminal call failure.
 	OperationSessionID string `json:"operationSessionId,omitempty"`
@@ -206,6 +249,10 @@ type WSMessage struct {
 	IsFinal        *bool  `json:"isFinal,omitempty"`
 	// Session resume redirect
 	RedirectURL string `json:"redirectUrl,omitempty"` // Server response: resume_redirect with new WS URL
+	// Call transfer: targetSessionId selects attended transfer (the caller's
+	// other call); statusCode carries the SIP status in transfer_progress.
+	TargetSessionID string `json:"targetSessionId,omitempty"`
+	StatusCode      int    `json:"statusCode,omitempty"`
 }
 
 // NewServer creates a new API server
@@ -222,8 +269,10 @@ func NewServer(cfg config.APIConfig, turnCfg config.TURNConfig, gatewayCfg confi
 		gatewayConfig:  gatewayCfg,
 		translatorCfg:  translatorCfg,
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  1024,
-			WriteBufferSize: 1024,
+			HandshakeTimeout: 10 * time.Second,
+			ReadBufferSize:   4096,
+			WriteBufferSize:  4096,
+			WriteBufferPool:  &sync.Pool{},
 			CheckOrigin: func(r *http.Request) bool {
 				// Allow all origins for now (controlled by CORS config)
 				return true
@@ -235,11 +284,9 @@ func NewServer(cfg config.APIConfig, turnCfg config.TURNConfig, gatewayCfg confi
 		trunkStreams:       make(map[int]chan []byte),
 		sessionStreams:     make(map[int]chan []byte),
 		wsClientStreams:    make(map[int]chan []byte),
-		incomingCounters:   make(map[string]int64),
 		diagnosticLimits:   make(map[string]*diagnosticRateState),
 		chatImageLimits:    make(map[string]*chatImageRateState),
 		healthProviders:    make(map[string]OperationalHealthProvider),
-		mediaTelemetry:     make(map[string]mediaRecoveryCounters),
 		startTime:          time.Now(),
 	}
 }
@@ -302,9 +349,65 @@ func (s *Server) SetRuntimeConfig(cfg *config.Config) {
 	s.runtimeConfig = cfg
 }
 
+// SetOfferICEGatherTimeout sets the maximum wait budget for initial offer->answer
+// ICE candidate gathering. Passing <= 0 falls back to APIConfig or DefaultOfferICEGatherTimeout.
+func (s *Server) SetOfferICEGatherTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	if d <= 0 {
+		s.offerICEGatherTimeout = 0
+		return
+	}
+	s.offerICEGatherTimeout = d
+}
+
+// SetOfferICEHasNAT1To1 records whether WEBRTC_ICE_NAT1TO1_IPS is configured so
+// initial offer ICE gathering can return as soon as a public/1:1 host candidate
+// is ready (with short TURN relay grace when TURN is also enabled).
+func (s *Server) SetOfferICEHasNAT1To1(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.offerICEHasNAT1To1 = enabled
+	s.offerICENAT1To1Set = true
+}
+
+func (s *Server) effectiveOfferICEGatherTimeout() time.Duration {
+	if s == nil {
+		return session.DefaultOfferICEGatherTimeout
+	}
+	if s.offerICEGatherTimeout > 0 {
+		return s.offerICEGatherTimeout
+	}
+	if s.config.OfferICEGatherTimeoutMS > 0 {
+		return time.Duration(s.config.OfferICEGatherTimeoutMS) * time.Millisecond
+	}
+	return session.DefaultOfferICEGatherTimeout
+}
+
+func (s *Server) effectiveOfferICEHasNAT1To1() bool {
+	if s == nil {
+		return false
+	}
+	if s.offerICENAT1To1Set {
+		return s.offerICEHasNAT1To1
+	}
+	return s.runtimeConfig != nil && len(s.runtimeConfig.SIP.WebRTCICE.NAT1To1IPs) > 0
+}
+
+func (s *Server) effectiveOfferICEHasTURN() bool {
+	if s == nil {
+		return false
+	}
+	return strings.TrimSpace(s.turnConfig.Server) != ""
+}
+
 // Start starts the HTTP server with graceful shutdown support
 func (s *Server) Start(ctx context.Context) error {
 	s.startStatsCollector(ctx)
+	s.startBandwidth(ctx)
+	s.startRouteSummaries(ctx)
 	s.startChatImageStore(ctx)
 	router := s.newRouter()
 
@@ -340,7 +443,7 @@ func (s *Server) newRouter() *mux.Router {
 
 	// Enable CORS
 	router.Use(s.corsMiddleware)
-	router.Use(s.telemetryHTTPMiddleware)
+	router.Use(s.requestLogMiddleware)
 
 	// WebSocket endpoint
 	if s.config.EnableWS {
@@ -352,6 +455,7 @@ func (s *Server) newRouter() *mux.Router {
 		fmt.Printf("Public WebSocket endpoint enabled: /ws-public\n")
 	}
 	if s.config.EnableAgentWS {
+		router.HandleFunc("/api/agent-video-profile", s.handleAgentVideoProfile).Methods("GET", "OPTIONS")
 		router.HandleFunc("/ws-agent", s.handleAgentWebSocket)
 		fmt.Printf("Agent WebSocket endpoint enabled: /ws-agent\n")
 	}
@@ -393,20 +497,30 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dtmf/{sessionId}", s.handleDTMF).Methods("POST", "OPTIONS")
 		api.HandleFunc("/switch", s.handleSwitch).Methods("POST", "OPTIONS")
 		api.HandleFunc("/sessions/history", s.handleListSessionHistory).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/{sessionId}/live", s.handleLiveWatch).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/{sessionId}/changes", s.handleWatchChanges).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/overview", s.handleGetSessionOverview).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/events", s.handleListSessionEvents).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/payloads", s.handleListSessionPayloads).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/dialogs", s.handleListSessionDialogs).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/stats", s.handleListSessionStats).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/{sessionId}/diagnostics", s.handleGetSessionDiagnostics).Methods("GET", "OPTIONS")
 		api.HandleFunc("/payloads/{payloadId}", s.handleGetPayload).Methods("GET", "OPTIONS")
 		api.HandleFunc("/gateway/instances", s.handleListGatewayInstances).Methods("GET", "OPTIONS")
 		api.HandleFunc("/session-directory", s.handleListSessionDirectory).Methods("GET", "OPTIONS")
 		api.HandleFunc("/public-accounts", s.handleListPublicAccounts).Methods("GET", "OPTIONS")
+		api.HandleFunc("/ws-clients/history", s.listConnectionHistory).Methods("GET", "OPTIONS")
 		api.HandleFunc("/ws-clients", s.handleListWSClients).Methods("GET", "OPTIONS")
 		api.HandleFunc("/ws-clients/stream", s.handleWSClientsStream).Methods("GET", "OPTIONS")
 		api.HandleFunc("/dashboard", s.handleDashboard).Methods("GET", "OPTIONS")
 		api.HandleFunc("/health/details", s.handleDetailedHealth).Methods("GET", "OPTIONS")
 		api.HandleFunc("/dashboard/summary", s.handleDashboardSummary).Methods("GET", "OPTIONS")
+		api.HandleFunc("/media-inventory", s.handleInventory).Methods("GET", "PUT", "OPTIONS")
+		api.HandleFunc("/sip-servers", s.handleMedia).Methods("GET", "POST", "PUT", "OPTIONS")
+		api.HandleFunc("/sip-call-profile", s.handleCallProfile).Methods("GET", "OPTIONS")
+		api.HandleFunc("/config/bandwidth", s.handleBandwidth).Methods("GET", "PUT", "OPTIONS")
+		api.HandleFunc("/config/bandwidth/live", s.handleBandwidthLive).Methods("GET", "OPTIONS")
+		api.HandleFunc("/config/keyframes", s.handleKeyframes).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/config", s.handleGetConfig).Methods("GET", "OPTIONS")
 		api.HandleFunc("/client-diagnostics", s.handleClientDiagnostics).Methods("POST", "OPTIONS")
 		api.HandleFunc("/trunks", s.handleListTrunks).Methods("GET", "OPTIONS")

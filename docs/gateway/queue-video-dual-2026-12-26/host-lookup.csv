@@ -1,0 +1,5 @@
+phase,calls,pbx,utc_start,utc_until,resolve_error,resolve_warning,queue_started,managed,stopped,parser,other_err,other_warn,median_dial_to_ivr_ms,median_answer_to_video_ms,median_echo_to_video_ms,numeric_sdp_matches
+before,6,15,2026-12-26T11:31:56Z,2026-12-26T11:38:31Z,30,30,4,4,4,0,0,0,248,311,305,8
+before,5,22,2026-12-26T11:39:26Z,2026-12-26T11:42:38Z,16,16,3,3,3,0,0,0,253,290,285,7
+after,6,15,2026-12-26T11:48:40.456433432Z,2026-12-26T11:55:04.290849262Z,0,0,4,4,4,0,0,0,207,298,259.5,8
+after,5,22,2026-12-26T11:55:41.068222808Z,2026-12-26T11:59:32.230925076Z,0,0,3,3,3,0,0,0,208,328.5,271.5,7

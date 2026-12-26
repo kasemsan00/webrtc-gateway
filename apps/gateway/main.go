@@ -15,6 +15,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata"
+	"webrtc-sip-gateway/internal/policy"
 
 	"webrtc-sip-gateway/internal/api"
 	"webrtc-sip-gateway/internal/auth"
@@ -36,24 +38,6 @@ var (
 	sipPort        = flag.Int("sip-port", 5060, "Port to listen for SIP Traffic")
 	gatewayVersion = "development"
 )
-
-type telemetryHealthAdapter struct{ runtime *telemetry.Runtime }
-
-func (a telemetryHealthAdapter) OperationalHealth() api.HealthComponentResponse {
-	snapshot := a.runtime.Health()
-	lastSuccess, lastFailure := "", ""
-	if snapshot.LastSuccessAt != nil {
-		lastSuccess = snapshot.LastSuccessAt.Format(time.RFC3339Nano)
-	}
-	if snapshot.LastFailureAt != nil {
-		lastFailure = snapshot.LastFailureAt.Format(time.RFC3339Nano)
-	}
-	return api.NewHealthComponentResponse(snapshot.State, snapshot.Reason, lastSuccess, lastFailure, map[string]uint64{
-		"depth": snapshot.Queue.Depth, "capacity": snapshot.Queue.Capacity,
-		"accepted": snapshot.Queue.Accepted, "dropped": snapshot.Queue.Dropped,
-		"exported": snapshot.Queue.Exported, "failed": snapshot.Queue.Failed,
-	})
-}
 
 func main() {
 	// Parse command line flags
@@ -79,33 +63,23 @@ func main() {
 	// Display configuration
 	cfg.Display()
 
-	// Create cancellable context for graceful shutdown before initializing
-	// process-scoped telemetry. No listener can accept traffic before this point.
+	// Create cancellable context for graceful shutdown before any listener can
+	// accept traffic.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	telemetryRuntime, err := telemetry.New(ctx, cfg.Observability, cfg.Gateway.InstanceID, gatewayVersion)
-	if err != nil {
-		log.Fatalf("Failed to initialize OpenTelemetry: %v", err)
-	}
 	structuredLogger := telemetry.NewStructuredLogger(logger.Writer(), telemetry.StructuredLogConfig{
 		Format: telemetry.LogFormatJSON,
 		Resource: telemetry.ResourceIdentity{
-			ServiceName: cfg.Observability.ServiceName, ServiceVersion: gatewayVersion,
-			Environment: cfg.Observability.Environment, GatewayInstanceID: cfg.Gateway.InstanceID,
+			ServiceName: "webrtc-sip-gateway", ServiceVersion: gatewayVersion,
+			Environment: "unspecified", GatewayInstanceID: cfg.Gateway.InstanceID,
 		},
 		Sanitizer: telemetry.NewSanitizer(1024),
 	})
 	telemetry.SetStructuredLogger(structuredLogger)
 	_ = structuredLogger.Log(ctx, telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "gateway", Name: "gateway.started", Outcome: "success", Reason: "none"})
-	telemetry.RecordGatewayStart(ctx)
 	defer func() {
 		_ = structuredLogger.Log(context.Background(), telemetry.LogEvent{Severity: telemetry.SeverityInfo, Component: "gateway", Name: "gateway.stopped", Outcome: "success", Reason: "none"})
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Duration(cfg.Observability.ShutdownTimeoutMS)*time.Millisecond)
-		defer shutdownCancel()
-		if err := telemetryRuntime.Shutdown(shutdownCtx); err != nil {
-			log.Printf("OpenTelemetry shutdown incomplete: reason=shutdown_deadline")
-		}
 	}()
 
 	if cfg.SIP.AudioInboundGainEnable {
@@ -151,21 +125,28 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize log store: %v", err)
 	}
+	if cfg.Gateway.SingleInstance {
+		if configurable, ok := store.(logstore.SingleInstanceConfigurable); ok {
+			configurable.SetSingleInstance(true)
+		}
+	}
 	if err := store.Start(ctx); err != nil {
 		log.Fatalf("Failed to start log store: %v", err)
 	}
 	defer store.Stop()
 
 	// HTTP/WebSocket API mode with multiple sessions
-	runAPIMode(ctx, cfg, unicast, store, telemetryRuntime)
+	runAPIMode(ctx, cfg, unicast, store)
 }
 
 // runAPIMode runs the gateway with HTTP/WebSocket API
-func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, store logstore.LogStore, telemetryRuntime *telemetry.Runtime) {
+func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, store logstore.LogStore) {
 	fmt.Println("\n=== Running in API Mode (HTTP/WebSocket) ===")
 
 	// Register gateway instance for redirect lookup
-	if cfg.Gateway.InstanceID == "" || cfg.Gateway.PublicWSURL == "" {
+	if cfg.Gateway.SingleInstance {
+		log.Printf("⚡ Single-instance mode active (GATEWAY_SINGLE_INSTANCE=true): skipping gateway instance registry heartbeat & redirects")
+	} else if cfg.Gateway.InstanceID == "" || cfg.Gateway.PublicWSURL == "" {
 		log.Printf("⚠️ Warning: GATEWAY_INSTANCE_ID or GATEWAY_PUBLIC_WS_URL not set; trunk redirects disabled")
 	} else {
 		ttlSeconds := 120
@@ -196,15 +177,21 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 
 	// Create session manager
 	sessionMgr := session.NewManager(cfg)
+	defer func() {
+		if err := sessionMgr.Close(); err != nil {
+			log.Printf("⚠️ Warning: failed to close session manager: %v", err)
+		}
+	}()
 	sessionMgr.StartCleanup(ctx, 30*time.Second)
 
 	// Initialize SIP server (with nil audio track - sessions will have their own)
-	sipServer, err := sip.NewServer(cfg.SIP, cfg.RTP, nil, unicastAddress, cfg.SIP.LocalPort)
+	sipServer, err := sip.NewServer(cfg.SIP, cfg.RTP, unicastAddress, cfg.SIP.LocalPort)
 	if err != nil {
 		log.Fatalf("Failed to create SIP server: %v", err)
 	}
 	sipServer.SetLogStore(store)
 	sipServer.SetLogFullSIP(cfg.DB.LogFullSIP)
+	sipServer.SetOfferVideoPrimeTimeout(time.Duration(cfg.SIP.OfferVideoPrimeMS) * time.Millisecond)
 
 	// Create SIP client if configured
 	if err := sipServer.CreateClient(); err != nil {
@@ -218,6 +205,7 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 		sipServer.GetPublicAddress(),
 		sipServer.GetSIPPort(),
 	)
+	publicRegistry.SetAutoLocalIP(cfg.SIP.AutoLocalIP)
 	publicRegistry.Start()
 	defer publicRegistry.Stop()
 	sipServer.SetPublicAccountRegistry(publicRegistry)
@@ -227,7 +215,12 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 	if cfg.DB.Enable && cfg.SIPTrunk.Enable {
 		dbInterface := store.GetDB()
 		if dbInterface != nil {
+			sipServer.MediaPolicies = policy.Start(ctx, dbInterface, cfg.Gateway.InstanceID)
 			trunkManager = sip.NewTrunkManager(dbInterface, cfg, sipServer.GetUserAgent(), cfg.Gateway.InstanceID)
+			trunkManager.MediaPolicies = sipServer.MediaPolicies
+			if cfg.Gateway.SingleInstance {
+				trunkManager.SetSingleInstance(true)
+			}
 			if err := trunkManager.Start(); err != nil {
 				log.Printf("⚠️ Warning: TrunkManager failed to start: %v", err)
 			} else {
@@ -250,11 +243,15 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 		trunkMgrInterface = trunkManager
 	}
 	apiServer := api.NewServer(cfg.API, cfg.TURN, cfg.Gateway, cfg.Translator, sessionMgr, sipServer, publicRegistry, trunkMgrInterface, store)
+	// Calls ended by ICE (failed, or reconnect grace expired) send BYE.
+	sessionMgr.SetICEEndedHandler(apiServer.HandleICEEnded)
 	if trunkManager != nil {
 		apiServer.AttachTrunkListChangeCallback(trunkManager)
 	}
+	apiServer.MediaPolicies = sipServer.MediaPolicies
 	apiServer.SetRuntimeConfig(cfg)
-	apiServer.SetOperationalHealthProvider("telemetry", telemetryHealthAdapter{runtime: telemetryRuntime})
+	apiServer.SetOfferICEGatherTimeout(time.Duration(cfg.API.OfferICEGatherTimeoutMS) * time.Millisecond)
+	apiServer.SetOfferICEHasNAT1To1(len(cfg.SIP.WebRTCICE.NAT1To1IPs) > 0)
 	if cfg.Auth.FrontendPassword != "" {
 		apiServer.SetAdminPassword(cfg.Auth.FrontendPassword)
 		log.Printf("Admin REST password auth enabled")

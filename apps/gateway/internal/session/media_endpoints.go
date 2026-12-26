@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"time"
@@ -10,6 +11,9 @@ import (
 // Socket closes are performed outside the session lock to keep lock hold time short.
 func (s *Session) CloseMediaTransports() {
 	s.DisableInboundGain()
+	s.CloseAuxVideo("media-transports-closed")
+	s.CloseSFUScreenUplink("media-transports-closed")
+	s.CloseAllSFUParticipants("media-transports-closed")
 
 	s.mu.Lock()
 	audioRTP := s.RTPConn
@@ -94,6 +98,7 @@ func (s *Session) SetAsteriskEndpoints(audioAddr, videoAddr *net.UDPAddr) {
 	videoDestBecameReady := s.AsteriskVideoAddr == nil && videoAddr != nil
 	s.AsteriskAudioAddr = audioAddr
 	s.AsteriskVideoAddr = videoAddr
+	s.wakeFirstVideoLocked()
 	if videoDestBecameReady && s.sipVideoDestReadyAt.IsZero() {
 		s.sipVideoDestReadyAt = time.Now()
 	}
@@ -103,6 +108,49 @@ func (s *Session) SetAsteriskEndpoints(audioAddr, videoAddr *net.UDPAddr) {
 	if videoDestBecameReady {
 		s.KickUplinkKeyframeForSIPDecoder("sip-video-dest-ready")
 	}
+}
+
+// UpdateAsteriskEndpointsFromOffer moves the SIP media destinations when a
+// mid-call offer names a different address or port. An unspecified address
+// (hold) or audio port 0 is ignored; video port 0 keeps the current video
+// destination. It reports whether anything changed.
+func (s *Session) UpdateAsteriskEndpointsFromOffer(ip net.IP, audioPort, videoPort int) bool {
+	if ip == nil || ip.IsUnspecified() || audioPort <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	audio := cloneUDPAddr(s.AsteriskAudioAddr)
+	video := cloneUDPAddr(s.AsteriskVideoAddr)
+	s.mu.RUnlock()
+
+	newAudio := &net.UDPAddr{IP: ip, Port: audioPort}
+	newVideo := video
+	if videoPort > 0 {
+		newVideo = &net.UDPAddr{IP: ip, Port: videoPort}
+	}
+	if sameUDPAddr(audio, newAudio) && sameUDPAddr(video, newVideo) {
+		return false
+	}
+	s.SetAsteriskEndpoints(newAudio, newVideo)
+	if !sameUDPAddr(video, newVideo) {
+		// The learned video RTCP address belongs to the old endpoint, and
+		// RTCP/RTP learning only follows a new IP inside the trust window.
+		// Forget it and reopen the window so SIP-leg PLI/FIR reach the new one.
+		s.mu.Lock()
+		s.AsteriskVideoRTCPAddr = nil
+		s.VideoRTCPLearnedAt = time.Time{}
+		s.VideoRTCPSource = "unknown"
+		s.SymmetricRTPTrustUntil = time.Now().Add(symmetricRTPTrustWindow)
+		s.mu.Unlock()
+	}
+	return true
+}
+
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Port == b.Port && a.IP.Equal(b.IP)
 }
 
 func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
@@ -141,6 +189,7 @@ func (s *Session) UpdateAsteriskVideoEndpointFromRTP(remoteAddr *net.UDPAddr) {
 	// If no endpoint set yet, set it directly
 	if s.AsteriskVideoAddr == nil {
 		s.AsteriskVideoAddr = cloneUDPAddr(remoteAddr)
+		s.wakeFirstVideoLocked()
 		s.UpdatedAt = now
 		updatedVideoEndpoint = true
 		kickUplink = true
@@ -414,6 +463,7 @@ func (s *Session) ResetMediaState() {
 	s.uplinkKeyframeKickOnFirstSIPRTCP = false
 	s.remoteVideoSSRCLearnedAt = time.Time{}
 	s.sipFarEndVideoSeenUnixNano.Store(0)
+	s.wakeFirstVideoLocked()
 	s.sipVideoDestReadyAt = time.Time{}
 	s.bridgedPeerAnsweredAt = time.Time{}
 	s.PendingBrowserKeyframeRequest = false
@@ -422,7 +472,6 @@ func (s *Session) ResetMediaState() {
 	s.LastUplinkKeyframe = time.Time{}
 	s.uplinkIDRAccepted = false
 	s.uplinkIDRInFlight = false
-	s.uplinkIDRInFlightTS = 0
 	s.uplinkIDRCompleteAt = time.Time{}
 	s.uplinkVideoPackets = 0
 	s.uplinkVideoWindowStart = time.Time{}
@@ -438,8 +487,14 @@ func (s *Session) ResetMediaState() {
 	s.openedVideoSource = ""
 	s.bridgedKeyframeAt = time.Time{}
 	s.switchVideoInfoFIRAt = time.Time{}
+	s.returnRecoveryUplinkKickAt = time.Time{}
+	s.returnRecoveryUplinkKicks = 0
+	s.lastClientKeyframeRequestAt = time.Time{}
+	s.clientKeyframeEpisodeAt = time.Time{}
+	s.returnPathKickArmed = false
 	s.uplinkVideoPacketSeen = false
 	s.lastUplinkPacketMarker = false
+	s.lastUplinkPacketAt = time.Time{}
 	s.pendingSIPRTCPKind = ""
 	s.pendingSIPRTCPTrigger = ""
 	s.pendingSIPRTCPForce = false
@@ -490,7 +545,6 @@ func (s *Session) ResetMediaState() {
 	s.SwitchVideoBlackoutMaxWait = time.Time{}
 	s.SwitchVideoFirstKeyframeAt = time.Time{}
 	s.SymmetricRTPTrustUntil = time.Now().Add(symmetricRTPTrustWindow)
-	s.PLIBurstUntil = time.Time{}
 
 	// Reset negotiated SIP media endpoints so a new call cannot reuse stale addresses.
 	s.AsteriskAudioAddr = nil
@@ -499,7 +553,6 @@ func (s *Session) ResetMediaState() {
 	// NOTE: Do NOT clear CachedSPS/CachedPPS here.
 	// We keep Offer/SDP-derived SPS/PPS as a fallback so SIP SDP can include sprop-parameter-sets
 	// even before RTP starts flowing. Early RTP parsing will still overwrite within the first packets.
-	s.LastSPSPPSInjectionTime = time.Time{}
 	s.uplinkSPSPPSTimestamp = 0
 	s.uplinkSPSPPSTimestampSet = false
 	s.uplinkParameterObservation = uplinkParameterObservation{}
@@ -521,9 +574,18 @@ func (s *Session) ResetMediaState() {
 	s.switchKeyframeIDRPending = false
 	s.switchKeyframeBurstGen++
 	s.switchEpochAt = time.Time{}
-	s.proactivePLINotBefore = time.Time{}
 	s.sipInfoFIRAt = time.Time{}
 	s.sipAnswerSDP = nil
+	s.RemoteAudioDirection = ""
+	s.RemoteVideoDirection = ""
+	s.MidCallHasActiveVideo = false
+	s.midCallMediaSeeded = false
+	s.sipMediaLayout = nil
+	s.sdpSessionID = 0
+	s.sdpSessionVersion = 0
+	s.lastWireSIPAnswer = nil
+	s.sipMediaNegotiated = false
+	s.sipNegotiatedMedia = SIPNegotiatedMedia{}
 	s.lastBrowserPLIReason = ""
 	s.mode0NeedsIDR = false
 	s.mode0PLIAt = time.Time{}
@@ -712,6 +774,7 @@ func (s *Session) CacheSIPSPS(sps []byte) {
 	s.mu.Lock()
 	s.SIPCachedSPS = make([]byte, len(sps))
 	copy(s.SIPCachedSPS, sps)
+	s.sipSPSPPSFromRTP = true
 	seeder, seedSPS, seedPPS := s.maybeSeedH264AUNormalizerFromSIPCacheLocked()
 	s.mu.Unlock()
 	if seeder != nil {
@@ -728,11 +791,48 @@ func (s *Session) CacheSIPPPS(pps []byte) {
 	s.mu.Lock()
 	s.SIPCachedPPS = make([]byte, len(pps))
 	copy(s.SIPCachedPPS, pps)
+	s.sipSPSPPSFromRTP = true
 	seeder, seedSPS, seedPPS := s.maybeSeedH264AUNormalizerFromSIPCacheLocked()
 	s.mu.Unlock()
 	if seeder != nil {
 		seeder(seedSPS, seedPPS)
 	}
+}
+
+// SeedSIPCachedSPSPPSFromSDP seeds SIP-side cached SPS/PPS from remote SIP SDP
+// (INVITE, 183, or 200 OK) when live SIP RTP has not yet populated parameter
+// sets. A later SDP (e.g. 200 OK after 183 early media) may overwrite an
+// earlier SDP-seeded pair, but live RTP-learned SPS/PPS are never overwritten.
+// Also seeds any bound H264AccessUnitNormalizer so the first IDR can decode
+// immediately even if the SIP peer omits in-band SPS/PPS.
+func (s *Session) SeedSIPCachedSPSPPSFromSDP(sps, pps []byte, source string) bool {
+	if s == nil || len(sps) <= 1 || len(pps) <= 1 {
+		return false
+	}
+	s.mu.Lock()
+	if s.sipSPSPPSFromRTP {
+		s.mu.Unlock()
+		return false
+	}
+	if bytes.Equal(s.SIPCachedSPS, sps) && bytes.Equal(s.SIPCachedPPS, pps) {
+		s.mu.Unlock()
+		return false
+	}
+	s.SIPCachedSPS = append([]byte(nil), sps...)
+	s.SIPCachedPPS = append([]byte(nil), pps...)
+	seeder := s.h264AUParameterSetSeeder
+	var seedSPS, seedPPS []byte
+	if seeder != nil {
+		seedSPS = append([]byte(nil), s.SIPCachedSPS...)
+		seedPPS = append([]byte(nil), s.SIPCachedPPS...)
+	}
+	id := s.ID
+	s.mu.Unlock()
+	if seeder != nil {
+		seeder(seedSPS, seedPPS)
+	}
+	fmt.Printf("[%s] 💾 Seeded SIP SPS/PPS from SDP (%s) (SPS=%d bytes, PPS=%d bytes)\n", id, source, len(sps), len(pps))
+	return true
 }
 
 // ClearSIPVideoParameterSets clears parameter sets learned from SIP-side RTP
@@ -746,6 +846,7 @@ func (s *Session) ClearSIPVideoParameterSets() {
 func (s *Session) clearSIPVideoParameterSetsLocked() {
 	s.SIPCachedSPS = nil
 	s.SIPCachedPPS = nil
+	s.sipSPSPPSFromRTP = false
 }
 
 // GetSIPCachedSPSPPS returns copies of SIP-side cached SPS/PPS (thread-safe).

@@ -1,0 +1,5 @@
+run,side,phase,from_ms,to_ms,plc_ms,silent_ms,audio_packets,audio_loss,audio_jitter_ms,video_jitter_ms,audio_buffer_ms,ice_rtt_ms
+controlDNS2205F9,client,start,,-6238,20.04,0.0,2,0,0,0,10.0,17.0
+controlDNS2205F9,client,start,-6238,-6138,20.04,0.0,7,0,0,6.0,38.0,17.0
+controlDNS2205F9,client,live,6162,6624,12.0,0.0,646,0,11.0,2.0,53.64,20.0
+controlDNS2205F9,agent,live,6170,6632,5.48,0.0,338,0,10.0,2.0,42.73,13.0

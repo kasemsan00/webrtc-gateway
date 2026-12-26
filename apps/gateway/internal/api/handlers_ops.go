@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"webrtc-sip-gateway/internal/logstore"
+	"webrtc-sip-gateway/internal/session"
 )
 
 // PublicAccountResponse represents a public SIP account for REST responses
@@ -85,6 +86,8 @@ type DashboardSummaryTerminalTrunkResponse struct {
 }
 
 type DashboardSummaryResponse struct {
+	Results          []DashboardSummaryTerminalOutcomeResponse `json:"results"`
+	Clients          []logstore.ClientCount                    `json:"clients"`
 	Period           string                                    `json:"period"`
 	AnchorDate       string                                    `json:"anchorDate"`
 	Timezone         string                                    `json:"timezone"`
@@ -101,6 +104,11 @@ type DashboardSummaryResponse struct {
 
 // WSClientResponse represents a connected WebSocket client
 type WSClientResponse struct {
+	CallStates  map[string]string `json:"callStates,omitempty"`
+	SessionIDs  []string          `json:"sessionIds,omitempty"`
+	LastPong    string            `json:"lastPong,omitempty"`
+	LastMessage string            `json:"lastMessage,omitempty"`
+	session.ClientInfo
 	ClientID              string `json:"clientId"`
 	SessionID             string `json:"sessionId,omitempty"`
 	ConnectedAt           string `json:"connectedAt"`
@@ -117,8 +125,10 @@ type WSClientResponse struct {
 	AgentOnly             bool   `json:"agentOnly,omitempty"`
 	AgentDeviceOnly       bool   `json:"agentDeviceOnly,omitempty"`
 	MultiCall             bool   `json:"multiCall,omitempty"`
+	MultiVideo            bool   `json:"multiVideo,omitempty"`
 	ActiveCalls           int    `json:"activeCalls,omitempty"`
 	PresenceMode          string `json:"presenceMode,omitempty"`
+	DevicePlatform        string `json:"devicePlatform,omitempty"`
 	AgentTrunkRefCount    int    `json:"agentTrunkRefCount,omitempty"`
 }
 
@@ -275,6 +285,9 @@ func (s *Server) handleListWSClients(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RUnlock()
 
+	for i := range clients {
+		s.populateClientCalls(&clients[i])
+	}
 	s.respondJSON(w, http.StatusOK, clients)
 }
 
@@ -496,7 +509,13 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
+	results := make([]DashboardSummaryTerminalOutcomeResponse, 0, len(summary.Results))
+	for _, c := range summary.Results {
+		results = append(results, DashboardSummaryTerminalOutcomeResponse{Outcome: c.Outcome, Direction: c.Direction, Count: c.Count})
+	}
 	s.respondJSON(w, http.StatusOK, DashboardSummaryResponse{
+		Results:    results,
+		Clients:    summary.Clients,
 		Period:     period,
 		AnchorDate: normalizedAnchor,
 		Timezone:   "Asia/Bangkok",

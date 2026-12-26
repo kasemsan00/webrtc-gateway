@@ -40,6 +40,10 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, http.StatusNotFound, "Session not found")
 			return
 		}
+		if err := sess.EnsurePeerConnection(); err != nil {
+			s.respondError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to initialize peer connection: %v", err))
+			return
+		}
 	} else {
 		sess, err = s.sessionMgr.CreateSession(s.turnConfig)
 		if err != nil {
@@ -49,19 +53,17 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	payloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
 		Timestamp:   time.Now(),
 		Kind:        "webrtc_sdp_offer",
 		ContentType: "application/sdp",
 		BodyText:    req.SDP,
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "rest",
 		Name:      "rest_offer_received",
-		PayloadID: payloadID,
 	})
 
 	// Best-effort: cache H.264 SPS/PPS from Offer SDP (if present) so SIP SDP can include sprop-parameter-sets.
@@ -86,6 +88,9 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		s.respondError(w, http.StatusBadRequest, fmt.Sprintf("Failed to set offer: %v", err))
 		return
 	}
+	if flushed := sess.FlushPendingRemoteICE(); flushed > 0 {
+		log.Printf("[%s] 🧊 Flushed %d queued remote ICE candidates after REST offer SetRemoteDescription", sess.ID, flushed)
+	}
 
 	s.logEvent(&logstore.Event{
 		Timestamp: time.Now(),
@@ -95,11 +100,18 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 	})
 
 	videoPacketizationMode := sess.GetSIPVideoPacketizationMode()
-	if err := session.PreferWebRTCH264PacketizationMode(sess.PeerConnection, req.SDP, videoPacketizationMode); err != nil {
-		s.respondError(w, http.StatusBadRequest, fmt.Sprintf("Failed to select H264 packetization mode: %v", err))
+	effectiveVideoMode, err := session.PreferWebRTCH264PacketizationModeForSession(sess, sess.PeerConnection, req.SDP, videoPacketizationMode)
+	if err != nil {
+		s.respondError(w, http.StatusBadRequest, fmt.Sprintf("Failed to select WebRTC video codec: %v", err))
 		return
 	}
-	fmt.Printf("[%s] 🎬 WebRTC H264 answer restricted to packetization-mode=%d (SIP leg)\n", sess.ID, videoPacketizationMode)
+	if sess.IsNonH264Video() {
+		fmt.Printf("[%s] 🎬 WebRTC video answer selected codec=%s\n", sess.ID, sess.GetSIPVideoCodec())
+	} else if effectiveVideoMode != videoPacketizationMode {
+		fmt.Printf("[%s] 🎬 WebRTC H264 answer fell back from mode=%d to packetization-mode=%d (forwarding FU-A directly)\n", sess.ID, videoPacketizationMode, effectiveVideoMode)
+	} else {
+		fmt.Printf("[%s] 🎬 WebRTC H264 answer restricted to packetization-mode=%d (SIP leg)\n", sess.ID, effectiveVideoMode)
+	}
 
 	// Create answer
 	answer, err := sess.PeerConnection.CreateAnswer(nil)
@@ -114,9 +126,11 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wait for ICE gathering to complete
-	gatherComplete := webrtc.GatheringCompletePromise(sess.PeerConnection)
-	<-gatherComplete
+	// Wait for ICE gathering with deployment-aware early return and bounded timeout.
+	gatherTimeout := s.effectiveOfferICEGatherTimeout()
+	if !session.WaitForOfferICEGatheringComplete(ctx, sess.PeerConnection, s.effectiveOfferICEHasNAT1To1(), s.effectiveOfferICEHasTURN(), gatherTimeout) {
+		log.Printf("[%s] ⏱️ [REST Offer] ICE gathering wait reached %s; sending answer with candidates gathered so far", sess.ID, gatherTimeout)
+	}
 
 	sess.UpdateState(session.StateConnecting)
 	s.logEvent(&logstore.Event{
@@ -133,19 +147,17 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		SDP:       sess.PeerConnection.LocalDescription().SDP,
 		SessionID: sess.ID,
 	}
-	answerPayloadID := s.storePayload(ctx, &logstore.PayloadRecord{
+	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
 		Timestamp:   time.Now(),
 		Kind:        "webrtc_sdp_answer",
 		ContentType: "application/sdp",
 		BodyText:    response.SDP,
-	})
-	s.logEvent(&logstore.Event{
+	}, &logstore.Event{
 		Timestamp: time.Now(),
 		SessionID: sess.ID,
 		Category:  "rest",
 		Name:      "rest_answer_sent",
-		PayloadID: answerPayloadID,
 	})
 	s.respondJSON(w, http.StatusOK, response)
 }
@@ -207,7 +219,14 @@ func (s *Server) handleCall(w http.ResponseWriter, r *http.Request) {
 			trunkID = resolved
 		}
 
-		validation := s.validateTrunkReadyForOutboundCall(ctx, trunkID)
+		claims, hasClaims := AuthClaimsFromContext(ctx)
+		var claimUsername *string
+		if hasClaims {
+			username := claims.PreferredUsername
+			claimUsername = &username
+		}
+
+		validation, claimed := s.validateAndClaimTrunkForOutboundCall(ctx, trunkID, claimUsername)
 		if validation.notFound {
 			s.respondError(w, http.StatusNotFound, validation.reason)
 			return
@@ -218,16 +237,14 @@ func (s *Server) handleCall(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Require an authenticated user to use a trunk.
-		claims, hasClaims := AuthClaimsFromContext(ctx)
 		if s.tokenVerifier != nil && !hasClaims {
 			s.respondError(w, http.StatusUnauthorized, "Token authentication required to use trunk")
 			return
 		}
 
-		// Record who is using this trunk.
-		if hasClaims {
-			username := claims.PreferredUsername
-			if err := s.trunkManager.SetTrunkInUseBy(ctx, trunkID, &username); err != nil {
+		// Fallback when trunkManager does not support atomic validate+claim.
+		if hasClaims && !claimed {
+			if err := s.trunkManager.SetTrunkInUseBy(ctx, trunkID, claimUsername); err != nil {
 				log.Printf("⚠️ [REST Call] Failed to set in_use_by for trunk %d: %v", trunkID, err)
 			}
 		}
@@ -285,10 +302,16 @@ func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request) {
 
 	// Send SIP BYE
 	if s.sipMaker != nil {
-		s.sipMaker.Hangup(sess)
+		_ = s.sipMaker.Hangup(sess)
+	}
+	if sess.GetState() != session.StateEnded {
+		sess.UpdateState(session.StateEnded)
 	}
 
 	ctx := r.Context()
+
+	// Release public account refcount if applicable (before deleting session)
+	s.releasePublicAccountRef(sess)
 
 	// Clear in_use_by for trunk sessions.
 	authMode, _, trunkID, _, _, _, _ := sess.GetSIPAuthContext()
@@ -328,44 +351,82 @@ func sessionAnsweredAt(sess *session.Session) *string {
 	return &formatted
 }
 
+func sessionScreenShareSummary(sess *session.Session) (active bool, direction string, confirmed bool) {
+	if sess == nil {
+		return false, "", false
+	}
+	if sfuScreen := sess.SFUScreenUplink(); sfuScreen != nil {
+		return true, "sending", sfuScreen.PeerConfirmed()
+	}
+	aux := sess.AuxVideo()
+	if aux == nil || aux.IsPrimaryVideo() {
+		return false, "", false
+	}
+	hasUp := aux.HasUplink()
+	hasDown := aux.HasDownlink()
+	switch {
+	case hasUp && hasDown:
+		return true, "both", aux.PeerConfirmed()
+	case hasUp:
+		return true, "sending", aux.PeerConfirmed()
+	case hasDown:
+		return true, "receiving", false
+	default:
+		return false, "", false
+	}
+}
+
 // handleListSessions returns all active sessions
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	sessions := s.sessionMgr.ListSessions()
 
+	ids := make([]string, len(sessions))
+	for i, sess := range sessions {
+		ids[i] = sess.ID
+	}
+	profiles := s.activeSessionProfiles(r, ids)
 	response := make([]SessionResponse, len(sessions))
 	for i, sess := range sessions {
 		direction, from, to, sipCallID := sess.GetCallInfo()
 		authMode, _, trunkID, _, sipUsername, _, _ := sess.GetSIPAuthContext()
 		snap := sess.Snapshot()
+		screenActive, screenDir, screenConfirmed := sessionScreenShareSummary(sess)
+		audioCodec, videoCodec := sess.GetMediaCodecs()
 
 		durationSec := int64(time.Since(sess.CreatedAt).Seconds())
 
 		var trunkName string
 		if authMode == "trunk" && trunkID > 0 && s.trunkManager != nil {
-			if trunk, err := s.trunkManager.GetTrunkByIDFromDB(r.Context(), trunkID); err == nil {
-				trunkName = trunk.Name
-			}
+			trunkName = s.resolveTrunkName(r.Context(), trunkID)
 		}
 
 		response[i] = SessionResponse{
-			ID:                 sess.ID,
-			State:              string(sess.GetState()),
-			Direction:          direction,
-			From:               from,
-			To:                 to,
-			SIPCallID:          sipCallID,
-			AuthMode:           authMode,
-			TrunkID:            trunkID,
-			TrunkName:          trunkName,
-			SIPUsername:        sipUsername,
-			DurationSec:        durationSec,
-			CreatedAt:          sess.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-			UpdatedAt:          sess.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
-			TranslatorEnabled:  snap.TranslatorEnabled,
-			TranslatorSrcLang:  snap.TranslatorSrcLang,
-			TranslatorTgtLang:  snap.TranslatorTgtLang,
-			TranslatorTTSVoice: snap.TranslatorTTSVoice,
-			AnsweredAt:         sessionAnsweredAt(sess),
+			Media:                profiles[sess.ID],
+			ID:                   sess.ID,
+			State:                string(sess.GetState()),
+			Direction:            direction,
+			From:                 from,
+			To:                   to,
+			SIPCallID:            sipCallID,
+			AuthMode:             authMode,
+			TrunkID:              trunkID,
+			TrunkName:            trunkName,
+			SIPUsername:          sipUsername,
+			ClientInfo:           sess.ClientInfo(),
+			Pulse:                sess.MediaPulse(time.Now(), false),
+			DurationSec:          durationSec,
+			CreatedAt:            sess.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+			UpdatedAt:            sess.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+			TranslatorEnabled:    snap.TranslatorEnabled,
+			TranslatorSrcLang:    snap.TranslatorSrcLang,
+			TranslatorTgtLang:    snap.TranslatorTgtLang,
+			TranslatorTTSVoice:   snap.TranslatorTTSVoice,
+			ScreenShareActive:    screenActive,
+			ScreenShareDirection: screenDir,
+			ScreenShareConfirmed: screenConfirmed,
+			AudioCodec:           audioCodec,
+			VideoCodec:           videoCodec,
+			AnsweredAt:           sessionAnsweredAt(sess),
 		}
 	}
 
@@ -391,35 +452,42 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	direction, from, to, sipCallID := sess.GetCallInfo()
 	authMode, _, trunkID, _, sipUsername, _, _ := sess.GetSIPAuthContext()
 	snap := sess.Snapshot()
+	screenActive, screenDir, screenConfirmed := sessionScreenShareSummary(sess)
+	audioCodec, videoCodec := sess.GetMediaCodecs()
 
 	durationSec := int64(time.Since(sess.CreatedAt).Seconds())
 
 	var trunkName string
 	if authMode == "trunk" && trunkID > 0 && s.trunkManager != nil {
-		if trunk, err := s.trunkManager.GetTrunkByIDFromDB(r.Context(), trunkID); err == nil {
-			trunkName = trunk.Name
-		}
+		trunkName = s.resolveTrunkName(r.Context(), trunkID)
 	}
 
 	response := SessionResponse{
-		ID:                 sess.ID,
-		State:              string(sess.GetState()),
-		Direction:          direction,
-		From:               from,
-		To:                 to,
-		SIPCallID:          sipCallID,
-		AuthMode:           authMode,
-		TrunkID:            trunkID,
-		TrunkName:          trunkName,
-		SIPUsername:        sipUsername,
-		DurationSec:        durationSec,
-		CreatedAt:          sess.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:          sess.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		TranslatorEnabled:  snap.TranslatorEnabled,
-		TranslatorSrcLang:  snap.TranslatorSrcLang,
-		TranslatorTgtLang:  snap.TranslatorTgtLang,
-		TranslatorTTSVoice: snap.TranslatorTTSVoice,
-		AnsweredAt:         sessionAnsweredAt(sess),
+		ID:                   sess.ID,
+		State:                string(sess.GetState()),
+		Direction:            direction,
+		From:                 from,
+		To:                   to,
+		SIPCallID:            sipCallID,
+		AuthMode:             authMode,
+		TrunkID:              trunkID,
+		TrunkName:            trunkName,
+		SIPUsername:          sipUsername,
+		ClientInfo:           sess.ClientInfo(),
+		Pulse:                sess.MediaPulse(time.Now(), false),
+		DurationSec:          durationSec,
+		CreatedAt:            sess.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		UpdatedAt:            sess.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		TranslatorEnabled:    snap.TranslatorEnabled,
+		TranslatorSrcLang:    snap.TranslatorSrcLang,
+		TranslatorTgtLang:    snap.TranslatorTgtLang,
+		TranslatorTTSVoice:   snap.TranslatorTTSVoice,
+		ScreenShareActive:    screenActive,
+		ScreenShareDirection: screenDir,
+		ScreenShareConfirmed: screenConfirmed,
+		AudioCodec:           audioCodec,
+		VideoCodec:           videoCodec,
+		AnsweredAt:           sessionAnsweredAt(sess),
 	}
 
 	s.respondJSON(w, http.StatusOK, response)

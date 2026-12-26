@@ -1,11 +1,10 @@
 package sip
 
 import (
-	"crypto/rand"
 	"fmt"
 	"net"
 
-	"github.com/pion/stun"
+	"github.com/pion/stun/v4"
 )
 
 // ICE-lite implementation for SIP-to-RTP gateway
@@ -13,29 +12,8 @@ import (
 
 // ICECredentials holds ICE-lite credentials for a session
 type ICECredentials struct {
-	LocalUfrag  string
-	LocalPwd    string
-	RemoteUfrag string
-	RemotePwd   string
-}
-
-// GenerateICECredentials generates random ICE credentials
-func GenerateICECredentials() *ICECredentials {
-	return &ICECredentials{
-		LocalUfrag: generateRandomString(8),  // 8 chars
-		LocalPwd:   generateRandomString(22), // 22+ chars as per RFC
-	}
-}
-
-// generateRandomString generates a random alphanumeric string
-func generateRandomString(length int) string {
-	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	bytes := make([]byte, length)
-	rand.Read(bytes)
-	for i := range bytes {
-		bytes[i] = charset[int(bytes[i])%len(charset)]
-	}
-	return string(bytes)
+	LocalUfrag string
+	LocalPwd   string
 }
 
 // IsSTUNPacket checks if a packet is a STUN message
@@ -60,9 +38,10 @@ func HandleSTUNBindingRequest(data []byte, remoteAddr *net.UDPAddr, creds *ICECr
 	fmt.Printf("[ICE] Received STUN Binding Request from %s (tx=%x)\n", remoteAddr.String(), msg.TransactionID[:4])
 
 	// Build response with the SAME transaction ID as the request
-	response := new(stun.Message)
-	response.SetType(stun.BindingSuccess)
+	response := stun.New()
+	response.Type = stun.BindingSuccess
 	response.TransactionID = msg.TransactionID // Use request's transaction ID
+	response.WriteHeader()
 
 	// Add XOR-MAPPED-ADDRESS
 	xorAddr := &stun.XORMappedAddress{

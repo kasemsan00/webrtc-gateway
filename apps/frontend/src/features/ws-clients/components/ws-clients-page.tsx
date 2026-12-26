@@ -1,3 +1,6 @@
+import { ClientBadge } from '@/components/ClientBadge'
+import { ownedCalls, hasCall } from '../types'
+import { ConnectionHistory } from './connection-history'
 // apps/frontend/src/features/ws-clients/components/ws-clients-page.tsx
 import {
   RiLoader4Line,
@@ -11,7 +14,10 @@ import {
   fetchWSClients,
   subscribeWSClientEvents,
 } from '../services/ws-clients-api'
-import { resolveWSClientPresenceLabel } from '../types'
+import {
+  resolveWSClientCapabilities,
+  resolveWSClientPresenceLabel,
+} from '../types'
 import type {
   WSClient,
   WSClientPresenceLabel,
@@ -45,8 +51,6 @@ import { trunkSearchFrom } from '@/lib/operations-navigation'
 import { useNow } from '@/lib/use-now'
 import { useVisibilityRealtimeReload } from '@/lib/use-visibility-realtime-reload'
 
-const ACTIVE_CALL_STATES = new Set(['incall', 'connecting', 'ringing'])
-
 type ModeFilter = 'all' | WSClientPresenceLabel
 
 const MODE_HELP: Record<WSClientPresenceLabel, string> = {
@@ -78,12 +82,17 @@ function matchesSearch(client: WSClient, query: string) {
   const q = query.toLowerCase()
   return [
     client.clientId,
+    client.clientPlatform,
+    client.clientVersion,
+    client.clientOS,
+    ...ownedCalls(client),
     client.sessionId,
     client.sipUsername,
     client.sipDomain,
     client.authSubject,
     client.resolvedTrunkPublicId,
     client.callState,
+    ...resolveWSClientCapabilities(client),
   ].some((value) => value && value.toLowerCase().includes(q))
 }
 
@@ -92,7 +101,11 @@ export function WSClientsPage() {
   const [initialLoading, setInitialLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(() =>
+    typeof window === 'undefined'
+      ? ''
+      : (new URLSearchParams(window.location.search).get('search') ?? ''),
+  )
   const [mode, setMode] = useState<ModeFilter>('all')
   const [onlyInCall, setOnlyInCall] = useState(false)
   const [hangupTarget, setHangupTarget] = useState<CallTarget | null>(null)
@@ -149,8 +162,8 @@ export function WSClientsPage() {
     let unresolved = 0
     for (const c of clients) {
       byMode[resolveWSClientPresenceLabel(c)] += 1
-      if (c.sessionId && ACTIVE_CALL_STATES.has(c.callState ?? '')) inCall += 1
-      if (!c.trunkResolved) unresolved += 1
+      if (hasCall(c)) inCall += 1
+      if (!c.publicOnly && !c.trunkResolved) unresolved += 1
     }
     return { byMode, inCall, unresolved }
   }, [clients])
@@ -161,11 +174,7 @@ export function WSClientsPage() {
         .filter(
           (c) => mode === 'all' || resolveWSClientPresenceLabel(c) === mode,
         )
-        .filter(
-          (c) =>
-            !onlyInCall ||
-            (!!c.sessionId && ACTIVE_CALL_STATES.has(c.callState ?? '')),
-        )
+        .filter((c) => !onlyInCall || hasCall(c))
         .filter((c) => matchesSearch(c, query.trim()))
         .sort((a, b) => b.connectedAt.localeCompare(a.connectedAt)),
     [clients, mode, onlyInCall, query],
@@ -175,7 +184,7 @@ export function WSClientsPage() {
     () => [
       {
         accessorKey: 'clientId',
-        header: 'Client',
+        header: 'Client ID',
         cell: ({ row }) => (
           <IdCell
             value={row.original.clientId}
@@ -229,6 +238,7 @@ export function WSClientsPage() {
         header: 'Trunk',
         cell: ({ row }) => {
           const c = row.original
+          if (c.publicOnly) return <span>Public</span>
           if (!c.trunkResolved) {
             return (
               <Badge
@@ -280,6 +290,26 @@ export function WSClientsPage() {
       },
       {
         id: 'call',
+        header: 'Platform / activity',
+        cell: ({ row }) => {
+          const c = row.original
+          return (
+            <div className="text-xs">
+              <ClientBadge client={c} detail />
+              <div>
+                Message{' '}
+                {c.lastMessage
+                  ? new Date(c.lastMessage).toLocaleTimeString()
+                  : '—'}{' '}
+                · Pong{' '}
+                {c.lastPong ? new Date(c.lastPong).toLocaleTimeString() : '—'}
+              </div>
+            </div>
+          )
+        },
+      },
+      {
+        id: 'calls',
         header: 'Call',
         cell: ({ row }) => {
           const c = row.original
@@ -293,18 +323,25 @@ export function WSClientsPage() {
                     · {c.activeCalls} call{c.activeCalls === 1 ? '' : 's'}
                   </span>
                 ) : null}
-                {c.multiCall ? (
-                  <Badge variant="outline" className="ml-1 text-[9px]">
-                    multi-call
+                {resolveWSClientCapabilities(c).map((capability) => (
+                  <Badge
+                    key={capability}
+                    variant="outline"
+                    className="ml-1 text-[9px]"
+                  >
+                    {capability}
                   </Badge>
-                ) : null}
+                ))}
               </p>
-              {c.sessionId ? (
-                <SessionIdLink
-                  sessionId={c.sessionId}
-                  maxWidth="max-w-[120px]"
-                />
-              ) : null}
+              {ownedCalls(c).map((id) => (
+                <div key={id}>
+                  <SessionIdLink sessionId={id} maxWidth="max-w-[120px]" />{' '}
+                  {c.callStates?.[id]}
+                </div>
+              ))}
+              {(ownedCalls(c).length > 1 || (c.activeCalls ?? 0) > 1) && (
+                <div>Choose the session to control</div>
+              )}
             </div>
           )
         },
@@ -346,14 +383,17 @@ export function WSClientsPage() {
         header: () => <div className="text-right">Actions</div>,
         cell: ({ row }) => {
           const c = row.original
-          const inCall =
-            !!c.sessionId && ACTIVE_CALL_STATES.has(c.callState ?? '')
-          const target = c.sessionId
-            ? {
-                sessionId: c.sessionId,
-                label: c.sipUsername ? `client ${c.sipUsername}` : undefined,
-              }
-            : null
+          const inCall = hasCall(c)
+          const target =
+            c.sessionId &&
+            ownedCalls(c).length === 1 &&
+            ownedCalls(c)[0] === c.sessionId &&
+            (c.activeCalls ?? 0) <= 1
+              ? {
+                  sessionId: c.sessionId,
+                  label: c.sipUsername ? `client ${c.sipUsername}` : undefined,
+                }
+              : null
           return (
             <div className="flex justify-end gap-1">
               {inCall && target ? (
@@ -427,7 +467,7 @@ export function WSClientsPage() {
     <div className="flex flex-wrap items-center gap-2">
       <Input
         className="h-7 w-full text-xs sm:w-56"
-        placeholder="Search client, SIP user, session, subject…"
+        placeholder="Search client, platform, SIP user, session…"
         aria-label="Search WebSocket clients"
         value={query}
         onChange={(e) => setQuery(e.target.value)}
@@ -475,6 +515,7 @@ export function WSClientsPage() {
       </Header>
 
       <div className="flex-1 overflow-y-auto p-4">
+        <ConnectionHistory query={query} />
         <div className="mb-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <span>
             <strong className="text-foreground tabular-nums">

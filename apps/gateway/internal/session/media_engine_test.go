@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/pion/webrtc/v4"
+
+	"webrtc-sip-gateway/internal/config"
 )
 
 func TestPreferWebRTCH264PacketizationModeAnswersWithSIPModeOnly(t *testing.T) {
@@ -98,10 +100,7 @@ func newH264DualModeOfferer(t *testing.T) *webrtc.PeerConnection {
 		}
 	}
 
-	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine)).NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pc := newLoopbackPeerConnectionWithMediaEngine(t, mediaEngine)
 	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
 		"video",
@@ -124,10 +123,7 @@ func newGatewayH264Answerer(t *testing.T) *webrtc.PeerConnection {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine)).NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pc := newLoopbackPeerConnectionWithMediaEngine(t, mediaEngine)
 	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
 		"video",
@@ -161,10 +157,7 @@ func TestCustomMediaEngineAnswersBrowserLikeOffer(t *testing.T) {
 }
 
 func testCustomMediaEngineAnswersBrowserLikeOffer(t *testing.T, addAudio, addVideo bool) {
-	offerer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	offerer := newLoopbackPeerConnection(t)
 	defer offerer.Close()
 
 	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
@@ -200,10 +193,7 @@ func testCustomMediaEngineAnswersBrowserLikeOffer(t *testing.T, addAudio, addVid
 	if err != nil {
 		t.Fatal(err)
 	}
-	answerer, err := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine)).NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	answerer := newLoopbackPeerConnectionWithMediaEngine(t, mediaEngine)
 	defer answerer.Close()
 
 	if addAudio {
@@ -261,10 +251,7 @@ func TestPreferWebRTCH264PacketizationModeSkipsAudioOnlyOffer(t *testing.T) {
 }
 
 func TestPreferWebRTCH264PacketizationModeAnswersAudioOnlyBrowserOffer(t *testing.T) {
-	offerer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	offerer := newLoopbackPeerConnection(t)
 	defer offerer.Close()
 
 	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
@@ -319,3 +306,104 @@ func TestPreferWebRTCH264PacketizationModeAnswersAudioOnlyBrowserOffer(t *testin
 		t.Fatalf("browser must accept the audio-only answer: %v\n%s", err, answer.SDP)
 	}
 }
+
+func TestPreferWebRTCH264PacketizationModeFallsBackFromMode0ToMode1(t *testing.T) {
+	// Android Hardware H.264 encoder offers only packetization-mode=1; an inbound
+	// SIP INVITE omitting packetization-mode negotiates SIP mode=0.
+	offerME := &webrtc.MediaEngine{}
+	if err := offerME.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
+		PayloadType: 102,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+	offerer, err := webrtc.NewAPI(webrtc.WithMediaEngine(offerME)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offerer.Close()
+	if _, err := offerer.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := offerer.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	answerer := newGatewayH264Answerer(t)
+	defer answerer.Close()
+	if err := answerer.SetRemoteDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	if err := PreferWebRTCH264PacketizationMode(answerer, offer.SDP, 0); err != nil {
+		t.Fatalf("mode=0 must fall back to mode=1 when offer only has mode=1: %v", err)
+	}
+	answer, err := answerer.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(answer.SDP, "m=video 0 ") {
+		t.Fatalf("expected video to be accepted via mode=1 fallback, got:\n%s", answer.SDP)
+	}
+	if !strings.Contains(answer.SDP, "packetization-mode=1") {
+		t.Fatalf("expected packetization-mode=1 in answer SDP, got:\n%s", answer.SDP)
+	}
+}
+
+// createCustomMediaEngine creates a MediaEngine with custom RTCPFeedback support.
+// TWCC feedback is included. Pair it with newGatewayWebRTCAPI so the header
+// extension and sender interceptor exist.
+func createCustomMediaEngine() (*webrtc.MediaEngine, error) {
+	return createCustomMediaEngineWithTWCC(true)
+}
+
+func TestNewGatewayWebRTCAPIBuildsIndependentPerPCMediaEngines(t *testing.T) {
+	// With DisableMediaEngineCopy(true), each call to newGatewayWebRTCAPI creates
+	// its own dedicated MediaEngine so concurrent PeerConnections remain isolated.
+	api1, err := newGatewayWebRTCAPI(true, "pc-1", config.WebRTCICEConfig{})
+	if err != nil {
+		t.Fatalf("api1: %v", err)
+	}
+	api2, err := newGatewayWebRTCAPI(false, "pc-2", config.WebRTCICEConfig{})
+	if err != nil {
+		t.Fatalf("api2: %v", err)
+	}
+
+	pc1, err := api1.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("pc1: %v", err)
+	}
+	defer pc1.Close()
+	pc2, err := api2.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatalf("pc2: %v", err)
+	}
+	defer pc2.Close()
+
+	if _, err := pc1.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc2.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo); err != nil {
+		t.Fatal(err)
+	}
+
+	offer1, err := pc1.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer2, err := pc2.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(offer1.SDP, "transport-cc") {
+		t.Fatalf("expected pc1 (twcc=true) to advertise transport-cc:\n%s", offer1.SDP)
+	}
+	if strings.Contains(offer2.SDP, "transport-cc") {
+		t.Fatalf("expected pc2 (twcc=false) to omit transport-cc:\n%s", offer2.SDP)
+	}
+}
+

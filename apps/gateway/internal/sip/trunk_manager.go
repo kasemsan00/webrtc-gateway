@@ -7,7 +7,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+	"webrtc-sip-gateway/internal/policy"
 
 	"webrtc-sip-gateway/internal/config"
 
@@ -143,31 +145,67 @@ type Trunk struct {
 	UpdatedAt time.Time
 }
 
+type trunkIdentityKey struct {
+	username string
+	domain   string
+	port     int
+}
+
+const (
+	asyncDBWriteConcurrency = 32
+	asyncDBWriteTimeout     = 3 * time.Second
+)
+
 // TrunkManager manages SIP trunk registrations with DB-based lease
 type TrunkManager struct {
-	db         trunkDB
-	cfg        *config.Config
-	userAgent  *sipgo.UserAgent
-	sipClient  *sipgo.Client
-	instanceID string
-	publicIP   string
-	localPort  int
+	MediaPolicies *policy.Cache
+	db            trunkDB
+	cfg           *config.Config
+	userAgent     *sipgo.UserAgent
+	sipClient     *sipgo.Client
+	instanceID    string
+	publicIP      string
+	autoLocalIP   bool
+	localPort     int
 
-	mu             sync.RWMutex
-	trunks         map[int64]*Trunk                 // All loaded trunks
-	trunkByPublic  map[string]int64                 // public_id -> trunk ID
-	ownedLeases    map[int64]bool                   // Trunks we currently own
-	registrations  map[int64]*sip.ClientTransaction // Active registration transactions
-	refreshWorkers map[int64]chan struct{}          // Stop signals for refresh workers
-	leaseRetryRuns map[int64]int                    // Consecutive lease-renew transient failures
+	mu                sync.RWMutex
+	singleInstance    bool
+	stopping          bool
+	asyncDBSem        chan struct{}
+	inUseByGen        map[int64]uint64             // Monotonic per-trunk generation for in_use_by mutations
+	inUseByFlushedGen map[int64]uint64             // Highest inUseByGen successfully persisted to DB
+	inUseByWriteMu    map[int64]*sync.Mutex        // Per-trunk mutex serializing in_use_by DB writes
+	trunks            map[int64]*Trunk             // All loaded trunks (CoW immutable once stored)
+	trunkByPublic     map[string]int64             // normalized public_id -> trunk ID
+	trunksByUsername  map[string][]int64           // lowercased trimmed username -> sorted trunk IDs
+	trunksByIdentity  map[trunkIdentityKey][]int64 // lowercased trimmed (username, domain, port) -> sorted trunk IDs
+	ownedLeases       map[int64]bool               // Trunks we currently own
+	refreshWorkers    map[int64]chan struct{}      // Stop signals for refresh workers
+	leaseRetryRuns    map[int64]int                // Consecutive lease-renew transient failures
 	// registrationAnnounced is log state only: true after this process has
 	// completed a healthy REGISTER. Cleared on error, lease loss, or unregister
 	// so the next success is a visible recovery. It does not affect SIP.
 	registrationAnnounced map[int64]bool
+	// needsReRegister marks trunks whose credentials, enabled state, or push
+	// contact changed since the last successful SIP REGISTER so
+	// EnsureTrunkRegistered cannot skip re-registration.
+	needsReRegister map[int64]bool
+	// trunkConfigGen is a monotonic per-trunk generation incremented whenever
+	// registration-relevant credentials, endpoint, transport, enabled state, or
+	// push contact change. registerTrunk snapshots this before sending REGISTER
+	// so updateRegistrationSuccessWithContact will not clear needsReRegister if
+	// a newer config update landed while REGISTER was in flight.
+	trunkConfigGen map[int64]uint64
+	// registeredPushContacts records the push contact parameters included in
+	// the last successful SIP REGISTER for each trunk.
+	registeredPushContacts map[int64]TrunkPushContact
 
 	registrarIdentities  map[int64]*registrarIdentity
 	registrarGenerations map[int64]uint64
 	resolver             registrarEndpointResolver
+	// registerRetries holds backoff for owned trunks whose last REGISTER
+	// failed; the lease heartbeat retries them.
+	registerRetries map[int64]*registerRetry
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -202,6 +240,88 @@ type TrunkInviteMatchResult struct {
 
 const trunkManagerDBTimeout = 5 * time.Second
 
+const sipTrunkSelectColumns = `id, public_id, name, domain, port, username, password, transport, enabled, is_default,
+		       lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
+		       last_online_platform, last_online_at,
+		       pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at`
+
+const sipTrunkUpsertNoOpSafeSQL = `
+	WITH upserted AS (
+		INSERT INTO sip_trunks (
+			public_id, name, domain, port, username, password, transport, enabled, is_default
+		)
+		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, false)
+		ON CONFLICT (name) DO UPDATE
+		SET domain = EXCLUDED.domain,
+		    port = EXCLUDED.port,
+		    username = EXCLUDED.username,
+		    password = EXCLUDED.password,
+		    transport = EXCLUDED.transport,
+		    enabled = true,
+		    updated_at = NOW()
+		WHERE (sip_trunks.domain, sip_trunks.port, sip_trunks.username, sip_trunks.password, sip_trunks.transport, sip_trunks.enabled)
+		   IS DISTINCT FROM (EXCLUDED.domain, EXCLUDED.port, EXCLUDED.username, EXCLUDED.password, EXCLUDED.transport, true)
+		RETURNING ` + sipTrunkSelectColumns + `
+	)
+	SELECT ` + sipTrunkSelectColumns + `
+	FROM upserted
+	UNION ALL
+	SELECT ` + sipTrunkSelectColumns + `
+	FROM sip_trunks
+	WHERE name = $1
+	  AND NOT EXISTS (SELECT 1 FROM upserted)
+	LIMIT 1
+`
+
+type trunkRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanTrunkRow(row trunkRowScanner, trunk *Trunk) error {
+	return row.Scan(
+		&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
+		&trunk.Username, &trunk.Password, &trunk.Transport,
+		&trunk.Enabled, &trunk.IsDefault,
+		&trunk.LeaseOwner, &trunk.LeaseUntil,
+		&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
+		&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
+		&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
+		&trunk.CreatedAt, &trunk.UpdatedAt,
+		&trunk.FcmToken, &trunk.FcmUpdatedAt,
+	)
+}
+
+func dbContextWithTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, trunkManagerDBTimeout)
+}
+
+func trunkPushContactFromTrunk(trunk *Trunk) TrunkPushContact {
+	if trunk == nil {
+		return TrunkPushContact{}
+	}
+	return TrunkPushContact{
+		PNAppID: trimStringPtr(trunk.PNAppID),
+		PNType:  trimStringPtr(trunk.PNType),
+		PNToken: trimStringPtr(trunk.PNToken),
+	}
+}
+
+func trunkRegistrationConfigChanged(previous, updated *Trunk) bool {
+	if previous == nil || updated == nil {
+		return false
+	}
+	return trunkRegistrarIdentityChanged(previous, updated) ||
+		previous.Password != updated.Password ||
+		previous.Enabled != updated.Enabled ||
+		trunkPushContactFromTrunk(previous) != trunkPushContactFromTrunk(updated)
+}
+
 // TrunkListChangeFunc is invoked when trunk list rows change in ways visible to admin UI.
 type TrunkListChangeFunc func(eventType string, trunkIDs []int64)
 
@@ -217,32 +337,473 @@ func (tm *TrunkManager) emitTrunkListChange(eventType string, trunkIDs ...int64)
 }
 
 func (tm *TrunkManager) dbContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(tm.ctx, trunkManagerDBTimeout)
+	base := tm.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	return context.WithTimeout(base, trunkManagerDBTimeout)
+}
+
+func (tm *TrunkManager) leaseTTLDuration() time.Duration {
+	if tm != nil && tm.cfg != nil && tm.cfg.SIPTrunk.LeaseTTLSeconds > 0 {
+		return time.Duration(tm.cfg.SIPTrunk.LeaseTTLSeconds) * time.Second
+	}
+	return 60 * time.Second
 }
 
 // NewTrunkManager creates a new trunk manager
 func NewTrunkManager(db *pgxpool.Pool, cfg *config.Config, userAgent *sipgo.UserAgent, instanceID string) *TrunkManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &TrunkManager{
-		db:                    db,
-		cfg:                   cfg,
-		userAgent:             userAgent,
-		instanceID:            instanceID,
-		publicIP:              cfg.SIP.PublicIP,
-		localPort:             cfg.SIP.LocalPort,
-		trunks:                make(map[int64]*Trunk),
-		trunkByPublic:         make(map[string]int64),
-		ownedLeases:           make(map[int64]bool),
-		registrations:         make(map[int64]*sip.ClientTransaction),
-		refreshWorkers:        make(map[int64]chan struct{}),
-		leaseRetryRuns:        make(map[int64]int),
-		registrationAnnounced: make(map[int64]bool),
-		registrarIdentities:   make(map[int64]*registrarIdentity),
-		registrarGenerations:  make(map[int64]uint64),
-		resolver:              defaultRegistrarResolver{},
-		ctx:                   ctx,
-		cancel:                cancel,
+		db:                     db,
+		cfg:                    cfg,
+		userAgent:              userAgent,
+		instanceID:             instanceID,
+		publicIP:               cfg.SIP.PublicIP,
+		autoLocalIP:            cfg.SIP.AutoLocalIP,
+		localPort:              cfg.SIP.LocalPort,
+		asyncDBSem:             make(chan struct{}, asyncDBWriteConcurrency),
+		inUseByGen:             make(map[int64]uint64),
+		inUseByFlushedGen:      make(map[int64]uint64),
+		inUseByWriteMu:         make(map[int64]*sync.Mutex),
+		trunks:                 make(map[int64]*Trunk),
+		trunkByPublic:          make(map[string]int64),
+		trunksByUsername:       make(map[string][]int64),
+		trunksByIdentity:       make(map[trunkIdentityKey][]int64),
+		ownedLeases:            make(map[int64]bool),
+		refreshWorkers:         make(map[int64]chan struct{}),
+		leaseRetryRuns:         make(map[int64]int),
+		registrationAnnounced:  make(map[int64]bool),
+		needsReRegister:        make(map[int64]bool),
+		trunkConfigGen:         make(map[int64]uint64),
+		registeredPushContacts: make(map[int64]TrunkPushContact),
+		registrarIdentities:    make(map[int64]*registrarIdentity),
+		registrarGenerations:   make(map[int64]uint64),
+		resolver:               defaultRegistrarResolver{},
+		ctx:                    ctx,
+		cancel:                 cancel,
 	}
+}
+
+// SetSingleInstance enables or disables single-instance mode.
+// When enabled, TrunkManager eliminates DB lease churn and uses 0-sync-DB RAM
+// fast paths for outbound call claim, trunk heartbeat, and registration checks.
+func (tm *TrunkManager) SetSingleInstance(enabled bool) {
+	if tm == nil {
+		return
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.singleInstance = enabled
+	if enabled {
+		tm.markLoadedEnabledTrunksOwnedLocked()
+	}
+}
+
+// IsSingleInstance reports whether single-instance mode is enabled.
+func (tm *TrunkManager) IsSingleInstance() bool {
+	if tm == nil {
+		return false
+	}
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.singleInstance
+}
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneTimePtr(p *time.Time) *time.Time {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneTrunk(trunk *Trunk) *Trunk {
+	if trunk == nil {
+		return nil
+	}
+	copied := *trunk
+	copied.LeaseOwner = cloneStringPtr(trunk.LeaseOwner)
+	copied.LeaseUntil = cloneTimePtr(trunk.LeaseUntil)
+	copied.LastRegisteredAt = cloneTimePtr(trunk.LastRegisteredAt)
+	copied.LastUnregisteredAt = cloneTimePtr(trunk.LastUnregisteredAt)
+	copied.LastError = cloneStringPtr(trunk.LastError)
+	copied.InUseBy = cloneStringPtr(trunk.InUseBy)
+	copied.NotifyUserID = cloneStringPtr(trunk.NotifyUserID)
+	copied.LastOnlinePlatform = cloneStringPtr(trunk.LastOnlinePlatform)
+	copied.LastOnlineAt = cloneTimePtr(trunk.LastOnlineAt)
+	copied.PNAppID = cloneStringPtr(trunk.PNAppID)
+	copied.PNType = cloneStringPtr(trunk.PNType)
+	copied.PNToken = cloneStringPtr(trunk.PNToken)
+	copied.PNUpdatedAt = cloneTimePtr(trunk.PNUpdatedAt)
+	copied.FcmToken = cloneStringPtr(trunk.FcmToken)
+	copied.FcmUpdatedAt = cloneTimePtr(trunk.FcmUpdatedAt)
+	return &copied
+}
+
+func trunkPublicIDIndexKey(publicID string) string {
+	if normalized, ok := NormalizeTrunkPublicID(publicID); ok {
+		return normalized
+	}
+	return strings.TrimSpace(publicID)
+}
+
+func makeTrunkUsernameKey(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+func makeTrunkIdentityKey(username, domain string, port int) trunkIdentityKey {
+	return trunkIdentityKey{
+		username: makeTrunkUsernameKey(username),
+		domain:   normalizeSIPHost(domain),
+		port:     normalizeSIPPort(port),
+	}
+}
+
+func insertSortedInt64(ids []int64, target int64) []int64 {
+	i := sort.Search(len(ids), func(idx int) bool { return ids[idx] >= target })
+	if i < len(ids) && ids[i] == target {
+		return ids
+	}
+	ids = append(ids, 0)
+	copy(ids[i+1:], ids[i:])
+	ids[i] = target
+	return ids
+}
+
+func removeSortedInt64(ids []int64, target int64) []int64 {
+	i := sort.Search(len(ids), func(idx int) bool { return ids[idx] >= target })
+	if i >= len(ids) || ids[i] != target {
+		return ids
+	}
+	copy(ids[i:], ids[i+1:])
+	return ids[:len(ids)-1]
+}
+
+// rebuildTrunkIndexesLocked rebuilds all secondary indexes from tm.trunks.
+// Caller must hold tm.mu.Lock().
+func (tm *TrunkManager) rebuildTrunkIndexesLocked() {
+	if tm.trunks == nil {
+		tm.trunks = make(map[int64]*Trunk)
+	}
+	tm.trunkByPublic = make(map[string]int64, len(tm.trunks))
+	tm.trunksByUsername = make(map[string][]int64, len(tm.trunks))
+	tm.trunksByIdentity = make(map[trunkIdentityKey][]int64, len(tm.trunks))
+	for id, trunk := range tm.trunks {
+		if trunk == nil {
+			continue
+		}
+		if pubKey := trunkPublicIDIndexKey(trunk.PublicID); pubKey != "" {
+			tm.trunkByPublic[pubKey] = id
+		}
+		if userKey := makeTrunkUsernameKey(trunk.Username); userKey != "" {
+			tm.trunksByUsername[userKey] = insertSortedInt64(tm.trunksByUsername[userKey], id)
+		}
+		identKey := makeTrunkIdentityKey(trunk.Username, trunk.Domain, trunk.Port)
+		if identKey.username != "" && identKey.domain != "" {
+			tm.trunksByIdentity[identKey] = insertSortedInt64(tm.trunksByIdentity[identKey], id)
+		}
+	}
+}
+
+// ensureTrunkIndexesLocked initializes secondary indexes if they have not been
+// built yet (e.g. when a test constructs &TrunkManager{trunks: ...} directly).
+// Caller must hold tm.mu.Lock().
+func (tm *TrunkManager) ensureTrunkIndexesLocked() {
+	if tm.trunks == nil {
+		tm.trunks = make(map[int64]*Trunk)
+	}
+	if tm.trunksByUsername != nil && tm.trunksByIdentity != nil {
+		if tm.trunkByPublic == nil {
+			tm.trunkByPublic = make(map[string]int64, len(tm.trunks))
+			for id, trunk := range tm.trunks {
+				if trunk != nil {
+					if pubKey := trunkPublicIDIndexKey(trunk.PublicID); pubKey != "" {
+						tm.trunkByPublic[pubKey] = id
+					}
+				}
+			}
+		}
+		return
+	}
+	tm.rebuildTrunkIndexesLocked()
+}
+
+// setTrunkLocked stores a CoW-safe *Trunk in tm.trunks and updates all secondary indexes.
+// Caller must hold tm.mu.Lock().
+func (tm *TrunkManager) setTrunkLocked(trunk *Trunk) {
+	if trunk == nil {
+		return
+	}
+	tm.ensureTrunkIndexesLocked()
+
+	previous := tm.trunks[trunk.ID]
+	if previous != nil {
+		oldPub := trunkPublicIDIndexKey(previous.PublicID)
+		newPub := trunkPublicIDIndexKey(trunk.PublicID)
+		if oldPub != "" && oldPub != newPub && tm.trunkByPublic[oldPub] == trunk.ID {
+			delete(tm.trunkByPublic, oldPub)
+		}
+		oldUser := makeTrunkUsernameKey(previous.Username)
+		newUser := makeTrunkUsernameKey(trunk.Username)
+		if oldUser != "" && oldUser != newUser {
+			if updated := removeSortedInt64(tm.trunksByUsername[oldUser], trunk.ID); len(updated) == 0 {
+				delete(tm.trunksByUsername, oldUser)
+			} else {
+				tm.trunksByUsername[oldUser] = updated
+			}
+		}
+		oldIdent := makeTrunkIdentityKey(previous.Username, previous.Domain, previous.Port)
+		newIdent := makeTrunkIdentityKey(trunk.Username, trunk.Domain, trunk.Port)
+		if oldIdent.username != "" && oldIdent.domain != "" && oldIdent != newIdent {
+			if updated := removeSortedInt64(tm.trunksByIdentity[oldIdent], trunk.ID); len(updated) == 0 {
+				delete(tm.trunksByIdentity, oldIdent)
+			} else {
+				tm.trunksByIdentity[oldIdent] = updated
+			}
+		}
+	}
+
+	tm.trunks[trunk.ID] = trunk
+	if pubKey := trunkPublicIDIndexKey(trunk.PublicID); pubKey != "" {
+		tm.trunkByPublic[pubKey] = trunk.ID
+	}
+	if userKey := makeTrunkUsernameKey(trunk.Username); userKey != "" {
+		tm.trunksByUsername[userKey] = insertSortedInt64(tm.trunksByUsername[userKey], trunk.ID)
+	}
+	identKey := makeTrunkIdentityKey(trunk.Username, trunk.Domain, trunk.Port)
+	if identKey.username != "" && identKey.domain != "" {
+		tm.trunksByIdentity[identKey] = insertSortedInt64(tm.trunksByIdentity[identKey], trunk.ID)
+	}
+}
+
+// removeTrunkLocked deletes trunkID from tm.trunks and all secondary indexes.
+// Caller must hold tm.mu.Lock().
+func (tm *TrunkManager) removeTrunkLocked(trunkID int64, extraPublicID string) {
+	previous, existed := tm.trunks[trunkID]
+	delete(tm.trunks, trunkID)
+
+	if tm.trunkByPublic != nil {
+		if existed && previous != nil {
+			if oldPub := trunkPublicIDIndexKey(previous.PublicID); oldPub != "" && tm.trunkByPublic[oldPub] == trunkID {
+				delete(tm.trunkByPublic, oldPub)
+			}
+		}
+		if extraPub := trunkPublicIDIndexKey(extraPublicID); extraPub != "" && tm.trunkByPublic[extraPub] == trunkID {
+			delete(tm.trunkByPublic, extraPub)
+		}
+	}
+	if !existed || previous == nil {
+		return
+	}
+	if tm.trunksByUsername != nil {
+		if oldUser := makeTrunkUsernameKey(previous.Username); oldUser != "" {
+			if updated := removeSortedInt64(tm.trunksByUsername[oldUser], trunkID); len(updated) == 0 {
+				delete(tm.trunksByUsername, oldUser)
+			} else {
+				tm.trunksByUsername[oldUser] = updated
+			}
+		}
+	}
+	if tm.trunksByIdentity != nil {
+		oldIdent := makeTrunkIdentityKey(previous.Username, previous.Domain, previous.Port)
+		if oldIdent.username != "" && oldIdent.domain != "" {
+			if updated := removeSortedInt64(tm.trunksByIdentity[oldIdent], trunkID); len(updated) == 0 {
+				delete(tm.trunksByIdentity, oldIdent)
+			} else {
+				tm.trunksByIdentity[oldIdent] = updated
+			}
+		}
+	}
+}
+
+// updateTrunkCoWLocked clones the cached *Trunk for trunkID, applies mutate to
+// the clone, and atomically swaps it into tm.trunks (updating secondary indexes
+// if any indexed field changed). Never mutates an already-stored *Trunk in place.
+// Caller must hold tm.mu.Lock().
+func (tm *TrunkManager) updateTrunkCoWLocked(trunkID int64, mutate func(*Trunk)) *Trunk {
+	current, ok := tm.trunks[trunkID]
+	if !ok || current == nil {
+		return nil
+	}
+	updated := cloneTrunk(current)
+	mutate(updated)
+	if updated.PublicID != current.PublicID ||
+		updated.Username != current.Username ||
+		updated.Domain != current.Domain ||
+		updated.Port != current.Port {
+		tm.setTrunkLocked(updated)
+	} else {
+		tm.trunks[trunkID] = updated
+	}
+	return updated
+}
+
+// markLoadedEnabledTrunksOwnedLocked marks every loaded enabled trunk as owned
+// by this instance in single-instance mode without DB lease writes.
+// Caller must hold tm.mu.Lock().
+func (tm *TrunkManager) markLoadedEnabledTrunksOwnedLocked() {
+	if tm.ownedLeases == nil {
+		tm.ownedLeases = make(map[int64]bool, len(tm.trunks))
+	}
+	for id := range tm.ownedLeases {
+		if trunk, ok := tm.trunks[id]; !ok || trunk == nil || !trunk.Enabled {
+			delete(tm.ownedLeases, id)
+		}
+	}
+	for id, trunk := range tm.trunks {
+		if trunk == nil || !trunk.Enabled {
+			continue
+		}
+		tm.ownedLeases[id] = true
+		if trunk.LeaseOwner == nil || *trunk.LeaseOwner != tm.instanceID {
+			tm.updateTrunkCoWLocked(id, func(t *Trunk) {
+				lo := tm.instanceID
+				t.LeaseOwner = &lo
+			})
+		}
+	}
+}
+
+func (tm *TrunkManager) getAsyncDBSem() chan struct{} {
+	tm.mu.RLock()
+	sem := tm.asyncDBSem
+	tm.mu.RUnlock()
+	if sem != nil {
+		return sem
+	}
+	tm.mu.Lock()
+	if tm.asyncDBSem == nil {
+		tm.asyncDBSem = make(chan struct{}, asyncDBWriteConcurrency)
+	}
+	sem = tm.asyncDBSem
+	tm.mu.Unlock()
+	return sem
+}
+
+func (tm *TrunkManager) withLocalLeaseOwner(trunk *Trunk) *Trunk {
+	if trunk == nil {
+		return nil
+	}
+	if trunk.LeaseOwner != nil && *trunk.LeaseOwner == tm.instanceID {
+		return trunk
+	}
+	copied := cloneTrunk(trunk)
+	lo := tm.instanceID
+	copied.LeaseOwner = &lo
+	return copied
+}
+
+func (tm *TrunkManager) bumpInUseByGenLocked(trunkID int64) uint64 {
+	if tm.inUseByGen == nil {
+		tm.inUseByGen = make(map[int64]uint64)
+	}
+	tm.inUseByGen[trunkID]++
+	return tm.inUseByGen[trunkID]
+}
+
+func (tm *TrunkManager) getInUseByWriteMu(trunkID int64) *sync.Mutex {
+	tm.mu.RLock()
+	if tm.inUseByWriteMu != nil {
+		if mu := tm.inUseByWriteMu[trunkID]; mu != nil {
+			tm.mu.RUnlock()
+			return mu
+		}
+	}
+	tm.mu.RUnlock()
+
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.inUseByWriteMu == nil {
+		tm.inUseByWriteMu = make(map[int64]*sync.Mutex)
+	}
+	mu := tm.inUseByWriteMu[trunkID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		tm.inUseByWriteMu[trunkID] = mu
+	}
+	return mu
+}
+
+func (tm *TrunkManager) enqueueAsyncInUseByUpdate(trunkID int64, claimUsername *string, expectedGen uint64) {
+	if tm == nil || tm.db == nil {
+		return
+	}
+	sem := tm.getAsyncDBSem()
+	select {
+	case sem <- struct{}{}:
+	default:
+		fmt.Printf("⚠️ [TrunkManager] Async in_use_by DB write dropped for trunk %d: concurrency limit reached\n", trunkID)
+		return
+	}
+
+	tm.mu.Lock()
+	if tm.stopping || (tm.inUseByFlushedGen != nil && tm.inUseByFlushedGen[trunkID] >= expectedGen) {
+		tm.mu.Unlock()
+		<-sem
+		return
+	}
+	tm.wg.Add(1)
+	tm.mu.Unlock()
+
+	fallbackVal := cloneStringPtr(claimUsername)
+	go func() {
+		defer tm.wg.Done()
+		defer func() { <-sem }()
+
+		writeMu := tm.getInUseByWriteMu(trunkID)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
+		tm.mu.RLock()
+		currentGen := uint64(0)
+		if tm.inUseByGen != nil {
+			currentGen = tm.inUseByGen[trunkID]
+		}
+		flushedGen := uint64(0)
+		if tm.inUseByFlushedGen != nil {
+			flushedGen = tm.inUseByFlushedGen[trunkID]
+		}
+		if currentGen != 0 && flushedGen >= currentGen {
+			tm.mu.RUnlock()
+			return
+		}
+		valToWrite := fallbackVal
+		targetGen := expectedGen
+		if currentGen > targetGen {
+			targetGen = currentGen
+		}
+		if trunk, ok := tm.trunks[trunkID]; ok && trunk != nil {
+			valToWrite = cloneStringPtr(trunk.InUseBy)
+		}
+		tm.mu.RUnlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), asyncDBWriteTimeout)
+		defer cancel()
+		if _, err := tm.db.Exec(ctx, `
+			UPDATE sip_trunks SET in_use_by = $1, updated_at = NOW() WHERE id = $2
+		`, valToWrite, trunkID); err != nil {
+			fmt.Printf("⚠️ [TrunkManager] Async in_use_by update failed for trunk %d: %v\n", trunkID, err)
+			return
+		}
+
+		tm.mu.Lock()
+		if tm.inUseByFlushedGen == nil {
+			tm.inUseByFlushedGen = make(map[int64]uint64)
+		}
+		if targetGen > tm.inUseByFlushedGen[trunkID] {
+			tm.inUseByFlushedGen[trunkID] = targetGen
+		}
+		tm.mu.Unlock()
+	}()
 }
 
 // BuildMobileTrunkName returns the deterministic DB trunk name for a mobile auth subject.
@@ -282,41 +843,9 @@ func (tm *TrunkManager) UpsertMobileTrunk(ctx context.Context, payload MobileTru
 		transport = "tcp"
 	)
 
-	trunk := &Trunk{}
-	err = tm.db.QueryRow(ctx, `
-		INSERT INTO sip_trunks (
-			public_id, name, domain, port, username, password, transport, enabled, is_default
-		)
-		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, false)
-		ON CONFLICT (name) DO UPDATE
-		SET domain = EXCLUDED.domain,
-		    port = EXCLUDED.port,
-		    username = EXCLUDED.username,
-		    password = EXCLUDED.password,
-		    transport = EXCLUDED.transport,
-		    enabled = true,
-		    updated_at = NOW()
-		RETURNING id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		          lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		          last_online_platform, last_online_at,
-		          pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
-	`, name, domain, port, username, password, transport, true).Scan(
-		&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-		&trunk.Username, &trunk.Password, &trunk.Transport,
-		&trunk.Enabled, &trunk.IsDefault,
-		&trunk.LeaseOwner, &trunk.LeaseUntil,
-		&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-		&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-		&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-		&trunk.CreatedAt, &trunk.UpdatedAt,
-		&trunk.FcmToken, &trunk.FcmUpdatedAt,
-	)
+	trunk, err := tm.upsertTrunkByName(ctx, name, domain, port, username, password, transport, "upsert mobile trunk failed")
 	if err != nil {
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "check constraint") {
-			return nil, fmt.Errorf("%w: %v", ErrTrunkValidation, err)
-		}
-		return nil, fmt.Errorf("upsert mobile trunk failed: %w", err)
+		return nil, err
 	}
 
 	tm.cacheUpsertedTrunk(trunk)
@@ -395,41 +924,9 @@ func (tm *TrunkManager) UpsertAgentTrunk(ctx context.Context, payload AgentTrunk
 
 	const transport = "tcp"
 
-	trunk := &Trunk{}
-	err = tm.db.QueryRow(ctx, `
-		INSERT INTO sip_trunks (
-			public_id, name, domain, port, username, password, transport, enabled, is_default
-		)
-		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, false)
-		ON CONFLICT (name) DO UPDATE
-		SET domain = EXCLUDED.domain,
-		    port = EXCLUDED.port,
-		    username = EXCLUDED.username,
-		    password = EXCLUDED.password,
-		    transport = EXCLUDED.transport,
-		    enabled = true,
-		    updated_at = NOW()
-		RETURNING id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		          lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		          last_online_platform, last_online_at,
-		          pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
-	`, name, domain, port, username, password, transport, true).Scan(
-		&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-		&trunk.Username, &trunk.Password, &trunk.Transport,
-		&trunk.Enabled, &trunk.IsDefault,
-		&trunk.LeaseOwner, &trunk.LeaseUntil,
-		&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-		&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-		&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-		&trunk.CreatedAt, &trunk.UpdatedAt,
-		&trunk.FcmToken, &trunk.FcmUpdatedAt,
-	)
+	trunk, err := tm.upsertTrunkByName(ctx, name, domain, port, username, password, transport, "upsert agent trunk failed")
 	if err != nil {
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "check constraint") {
-			return nil, fmt.Errorf("%w: %v", ErrTrunkValidation, err)
-		}
-		return nil, fmt.Errorf("upsert agent trunk failed: %w", err)
+		return nil, err
 	}
 
 	tm.cacheUpsertedTrunk(trunk)
@@ -460,45 +957,40 @@ func (tm *TrunkManager) UpsertAgentDeviceTrunk(ctx context.Context, payload Agen
 
 	const transport = "tcp"
 
+	trunk, err := tm.upsertTrunkByName(ctx, name, domain, port, username, password, transport, "upsert agent-device trunk failed")
+	if err != nil {
+		return nil, err
+	}
+
+	tm.cacheUpsertedTrunk(trunk)
+
+	return trunk, nil
+}
+
+func (tm *TrunkManager) upsertTrunkByName(ctx context.Context, name, domain string, port int, username, password, transport, errPrefix string) (*Trunk, error) {
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
 	trunk := &Trunk{}
-	err = tm.db.QueryRow(ctx, `
-		INSERT INTO sip_trunks (
-			public_id, name, domain, port, username, password, transport, enabled, is_default
-		)
-		VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, false)
-		ON CONFLICT (name) DO UPDATE
-		SET domain = EXCLUDED.domain,
-		    port = EXCLUDED.port,
-		    username = EXCLUDED.username,
-		    password = EXCLUDED.password,
-		    transport = EXCLUDED.transport,
-		    enabled = true,
-		    updated_at = NOW()
-		RETURNING id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		          lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		          last_online_platform, last_online_at,
-		          pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
-	`, name, domain, port, username, password, transport, true).Scan(
-		&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-		&trunk.Username, &trunk.Password, &trunk.Transport,
-		&trunk.Enabled, &trunk.IsDefault,
-		&trunk.LeaseOwner, &trunk.LeaseUntil,
-		&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-		&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-		&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-		&trunk.CreatedAt, &trunk.UpdatedAt,
-		&trunk.FcmToken, &trunk.FcmUpdatedAt,
+	err := scanTrunkRow(
+		tm.db.QueryRow(dbCtx, sipTrunkUpsertNoOpSafeSQL, name, domain, port, username, password, transport, true),
+		trunk,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Rare concurrent first-insert race where ON CONFLICT saw a newly committed
+		// identical row invisible to the CTE's statement snapshot; re-read with fresh snapshot.
+		err = scanTrunkRow(
+			tm.db.QueryRow(dbCtx, `SELECT `+sipTrunkSelectColumns+` FROM sip_trunks WHERE name = $1 LIMIT 1`, name),
+			trunk,
+		)
+	}
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "check constraint") {
 			return nil, fmt.Errorf("%w: %v", ErrTrunkValidation, err)
 		}
-		return nil, fmt.Errorf("upsert agent-device trunk failed: %w", err)
+		return nil, fmt.Errorf("%s: %w", errPrefix, err)
 	}
-
-	tm.cacheUpsertedTrunk(trunk)
-
 	return trunk, nil
 }
 
@@ -510,24 +1002,31 @@ func (tm *TrunkManager) cacheUpsertedTrunk(trunk *Trunk) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	if tm.trunks == nil {
-		tm.trunks = make(map[int64]*Trunk)
-	}
-	if tm.trunkByPublic == nil {
-		tm.trunkByPublic = make(map[string]int64)
-	}
-
 	previous := tm.trunks[trunk.ID]
+	configChanged := trunkRegistrationConfigChanged(previous, trunk)
 	if trunk.Enabled {
-		tm.trunks[trunk.ID] = trunk
-		if trunk.PublicID != "" {
-			tm.trunkByPublic[trunk.PublicID] = trunk.ID
+		toCache := trunk
+		if tm.singleInstance {
+			toCache = tm.withLocalLeaseOwner(trunk)
+			if tm.ownedLeases == nil {
+				tm.ownedLeases = make(map[int64]bool)
+			}
+			tm.ownedLeases[trunk.ID] = true
+		}
+		tm.setTrunkLocked(toCache)
+		if configChanged {
+			if tm.needsReRegister == nil {
+				tm.needsReRegister = make(map[int64]bool)
+			}
+			tm.needsReRegister[trunk.ID] = true
+			tm.bumpTrunkConfigGenLocked(trunk.ID)
 		}
 	} else {
-		delete(tm.trunks, trunk.ID)
-		if trunk.PublicID != "" {
-			delete(tm.trunkByPublic, trunk.PublicID)
-		}
+		tm.removeTrunkLocked(trunk.ID, trunk.PublicID)
+		delete(tm.ownedLeases, trunk.ID)
+		delete(tm.needsReRegister, trunk.ID)
+		delete(tm.registeredPushContacts, trunk.ID)
+		tm.bumpTrunkConfigGenLocked(trunk.ID)
 	}
 
 	if trunkRegistrarIdentityChanged(previous, trunk) || !trunk.Enabled {
@@ -546,8 +1045,13 @@ func (tm *TrunkManager) Start() error {
 		return fmt.Errorf("database not available for trunk manager")
 	}
 
-	// Create SIP client
-	sipClient, err := sipgo.NewClient(tm.userAgent)
+	// Create SIP client (bind loopback under `go test` so UDP requests don't
+	// open wildcard listeners that trigger Windows Defender Firewall).
+	var clientOpts []sipgo.ClientOption
+	if testing.Testing() {
+		clientOpts = append(clientOpts, sipgo.WithClientConnectionAddr("127.0.0.1:0"))
+	}
+	sipClient, err := sipgo.NewClient(tm.userAgent, clientOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create SIP client: %w", err)
 	}
@@ -563,11 +1067,17 @@ func (tm *TrunkManager) Start() error {
 		fmt.Printf("⚠️ [TrunkManager] Failed to acquire/register some trunks: %v\n", err)
 	}
 
-	// Start lease heartbeat worker
-	tm.wg.Add(1)
-	go tm.leaseHeartbeatWorker()
+	// Start lease heartbeat / registration retry worker.
+	// In single-instance mode, DB lease renewal is skipped inside the worker
+	// while failed REGISTER retry backoff remains active.
+	tm.mu.Lock()
+	if !tm.stopping {
+		tm.wg.Add(1)
+		go tm.leaseHeartbeatWorker()
+	}
+	tm.mu.Unlock()
 
-	fmt.Printf("✅ [TrunkManager] Started with instance_id=%s\n", tm.instanceID)
+	fmt.Printf("✅ [TrunkManager] Started with instance_id=%s (single_instance=%v)\n", tm.instanceID, tm.IsSingleInstance())
 	return nil
 }
 
@@ -590,29 +1100,58 @@ func (tm *TrunkManager) RefreshTrunks() error {
 	return nil
 }
 
+// trunkHasActiveRegistrationLocked reports whether trunkID has an active SIP
+// registration that should be unregistered on shutdown.
+// Caller must hold tm.mu (read or write).
+func (tm *TrunkManager) trunkHasActiveRegistrationLocked(trunkID int64) bool {
+	if _, hasWorker := tm.refreshWorkers[trunkID]; hasWorker {
+		return true
+	}
+	if _, hasIdentity := tm.registrarIdentities[trunkID]; hasIdentity {
+		return true
+	}
+	if trunk := tm.trunks[trunkID]; trunk != nil && trunk.SipAutoRegister && trunk.LastRegisteredAt != nil {
+		return true
+	}
+	return false
+}
+
 // Stop releases all leases and stops workers
 func (tm *TrunkManager) Stop() {
-	if !tm.cfg.SIPTrunk.Enable {
+	if tm == nil {
+		return
+	}
+	if tm.cfg != nil && !tm.cfg.SIPTrunk.Enable {
 		return
 	}
 
 	fmt.Printf("📞 [TrunkManager] Stopping...\n")
 
-	// Cancel context to stop workers
-	tm.cancel()
-
-	// Unregister all owned trunks (best-effort)
-	tm.mu.RLock()
+	// Mark stopping before cancelling/waiting so no concurrent caller can call
+	// tm.wg.Add(1) while or after tm.wg.Wait() executes.
+	tm.mu.Lock()
+	tm.stopping = true
 	ownedIDs := make([]int64, 0, len(tm.ownedLeases))
+	unregisterIDs := make([]int64, 0, len(tm.ownedLeases))
 	for id := range tm.ownedLeases {
 		ownedIDs = append(ownedIDs, id)
+		if tm.trunkHasActiveRegistrationLocked(id) {
+			unregisterIDs = append(unregisterIDs, id)
+		}
 	}
-	tm.mu.RUnlock()
+	tm.mu.Unlock()
 
-	for _, id := range ownedIDs {
-		tm.unregisterTrunk(id)
-		tm.releaseLease(id)
+	// Cancel context to stop workers
+	if tm.cancel != nil {
+		tm.cancel()
 	}
+
+	// Unregister only trunks with an active SIP registration (best-effort)
+	sort.Slice(unregisterIDs, func(i, j int) bool { return unregisterIDs[i] < unregisterIDs[j] })
+	for _, id := range unregisterIDs {
+		tm.unregisterTrunk(id)
+	}
+	tm.releaseAllLeases(ownedIDs)
 
 	// Wait for workers to finish
 	tm.wg.Wait()
@@ -620,9 +1159,50 @@ func (tm *TrunkManager) Stop() {
 	tm.mu.Lock()
 	tm.registrarIdentities = make(map[int64]*registrarIdentity)
 	tm.registrarGenerations = make(map[int64]uint64)
+	tm.needsReRegister = make(map[int64]bool)
+	tm.trunkConfigGen = make(map[int64]uint64)
+	tm.registeredPushContacts = make(map[int64]TrunkPushContact)
 	tm.mu.Unlock()
 
 	fmt.Printf("✅ [TrunkManager] Stopped\n")
+}
+
+// releaseAllLeases releases all leases owned by this instance in a single SQL statement.
+func (tm *TrunkManager) releaseAllLeases(ownedIDs []int64) {
+	if len(ownedIDs) == 0 {
+		return
+	}
+
+	if tm.db != nil && !tm.IsSingleInstance() {
+		ctx, cancel := context.WithTimeout(context.Background(), trunkManagerDBTimeout)
+		defer cancel()
+
+		_, err := tm.db.Exec(ctx, `
+			UPDATE sip_trunks
+			SET lease_owner = NULL, lease_until = NULL, updated_at = NOW()
+			WHERE lease_owner = $1
+		`, tm.instanceID)
+		if err != nil {
+			fmt.Printf("⚠️ [TrunkManager] Failed to release leases for instance %s: %v\n", tm.instanceID, err)
+		} else {
+			fmt.Printf("📞 [TrunkManager] Released %d lease(s) for instance %s\n", len(ownedIDs), tm.instanceID)
+		}
+	}
+
+	tm.mu.Lock()
+	for _, id := range ownedIDs {
+		delete(tm.ownedLeases, id)
+		delete(tm.leaseRetryRuns, id)
+		delete(tm.needsReRegister, id)
+		delete(tm.registeredPushContacts, id)
+		tm.updateTrunkCoWLocked(id, func(t *Trunk) {
+			t.LeaseOwner = nil
+			t.LeaseUntil = nil
+		})
+	}
+	tm.mu.Unlock()
+
+	tm.emitTrunkListChange("lease_updated", ownedIDs...)
 }
 
 // loadTrunks loads enabled trunks from database
@@ -699,6 +1279,9 @@ func (tm *TrunkManager) replaceLoadedTrunks(loaded map[int64]*Trunk, trunkByPubl
 		if !exists || trunkRegistrarIdentityChanged(previous, updated) || !updated.Enabled {
 			invalidate(id)
 		}
+		if !exists || trunkRegistrationConfigChanged(previous, updated) || !updated.Enabled {
+			tm.bumpTrunkConfigGenLocked(id)
+		}
 	}
 	for id := range tm.registrarIdentities {
 		previous, previouslyLoaded := tm.trunks[id]
@@ -709,11 +1292,48 @@ func (tm *TrunkManager) replaceLoadedTrunks(loaded map[int64]*Trunk, trunkByPubl
 	}
 
 	tm.trunks = loaded
-	tm.trunkByPublic = trunkByPublic
+	tm.rebuildTrunkIndexesLocked()
+	for pubKey, id := range trunkByPublic {
+		if normalized := trunkPublicIDIndexKey(pubKey); normalized != "" {
+			if _, exists := tm.trunkByPublic[normalized]; !exists {
+				tm.trunkByPublic[normalized] = id
+			}
+		}
+	}
+	if tm.singleInstance {
+		tm.markLoadedEnabledTrunksOwnedLocked()
+	}
 }
 
 // acquireAndRegisterAll tries to acquire leases and register all loaded trunks
 func (tm *TrunkManager) acquireAndRegisterAll() error {
+	if tm.IsSingleInstance() {
+		tm.mu.Lock()
+		tm.markLoadedEnabledTrunksOwnedLocked()
+		trunkIDs := make([]int64, 0, len(tm.trunks))
+		for id, trunk := range tm.trunks {
+			if !trunkWantsAutoRegister(trunk) {
+				fmt.Printf("📞 [TrunkManager] Skipping restore registration for trunk %d (restore disabled)\n", id)
+				continue
+			}
+			trunkIDs = append(trunkIDs, id)
+		}
+		tm.mu.Unlock()
+
+		sort.Slice(trunkIDs, func(i, j int) bool { return trunkIDs[i] < trunkIDs[j] })
+
+		var firstErr error
+		for _, id := range trunkIDs {
+			if err := tm.registerTrunk(id); err != nil {
+				fmt.Printf("⚠️ [TrunkManager] Failed to register trunk %d: %v\n", id, err)
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		return firstErr
+	}
+
 	tm.mu.RLock()
 	trunkIDs := make([]int64, 0, len(tm.trunks))
 	for id, trunk := range tm.trunks {
@@ -777,19 +1397,20 @@ func (tm *TrunkManager) acquireLease(trunkID int64) error {
 		return fmt.Errorf("%w: trunk %d lease held by another instance or trunk disabled", ErrTrunkLeaseLost, trunkID)
 	}
 
-	tm.mu.RLock()
-	wasOwned := tm.ownedLeases[trunkID]
-	tm.mu.RUnlock()
-
 	// Successfully acquired/renewed lease
 	tm.mu.Lock()
+	wasOwned := tm.ownedLeases[trunkID]
+	if tm.ownedLeases == nil {
+		tm.ownedLeases = make(map[int64]bool)
+	}
 	tm.ownedLeases[trunkID] = true
 	delete(tm.leaseRetryRuns, trunkID)
-	if trunk, ok := tm.trunks[trunkID]; ok {
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
 		lo := tm.instanceID
-		trunk.LeaseOwner = &lo
-		trunk.LeaseUntil = &leaseUntil
-	}
+		lu := leaseUntil
+		t.LeaseOwner = &lo
+		t.LeaseUntil = &lu
+	})
 	tm.mu.Unlock()
 
 	if !wasOwned {
@@ -838,21 +1459,27 @@ func (tm *TrunkManager) logTrunkInfoOrDebug(info bool, format string, args ...an
 	tm.logTrunkDebug(format, args...)
 }
 
-func (tm *TrunkManager) markLeaseLost(trunkID int64) {
-	tm.mu.Lock()
+func (tm *TrunkManager) markLeaseLostLocked(trunkID int64) {
 	if stopCh, exists := tm.refreshWorkers[trunkID]; exists {
 		close(stopCh)
 		delete(tm.refreshWorkers, trunkID)
 	}
-	delete(tm.registrations, trunkID)
-	if tm.registrarGenerations == nil {
-		tm.registrarGenerations = make(map[int64]uint64)
-	}
-	tm.registrarGenerations[trunkID]++
-	delete(tm.registrarIdentities, trunkID)
+	tm.invalidateRegistrarIdentityLocked(trunkID)
 	delete(tm.ownedLeases, trunkID)
+	delete(tm.registerRetries, trunkID)
 	delete(tm.leaseRetryRuns, trunkID)
+	delete(tm.needsReRegister, trunkID)
+	delete(tm.registeredPushContacts, trunkID)
 	tm.setRegistrationAnnouncedLocked(trunkID, false)
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		t.LeaseOwner = nil
+		t.LeaseUntil = nil
+	})
+}
+
+func (tm *TrunkManager) markLeaseLost(trunkID int64) {
+	tm.mu.Lock()
+	tm.markLeaseLostLocked(trunkID)
 	tm.mu.Unlock()
 
 	tm.emitTrunkListChange("lease_updated", trunkID)
@@ -910,20 +1537,18 @@ func (tm *TrunkManager) releaseLease(trunkID int64) {
 	tm.emitTrunkListChange("lease_updated", trunkID)
 }
 
-// registerTrunk performs SIP REGISTER for a trunk
-func (tm *TrunkManager) registerTrunk(trunkID int64) error {
+// registerTrunk performs SIP REGISTER for a trunk. A failure on a trunk this
+// instance owns is retried with backoff from the lease heartbeat.
+func (tm *TrunkManager) registerTrunk(trunkID int64) (err error) {
 	tm.mu.Lock()
 	trunk, ok := tm.trunks[trunkID]
 	var generation uint64
+	var configGen uint64
 	previouslyAnnounced := false
 	if ok {
-		copied := *trunk
-		trunk = &copied
-		if tm.registrarGenerations == nil {
-			tm.registrarGenerations = make(map[int64]uint64)
-		}
-		tm.registrarGenerations[trunkID]++
-		generation = tm.registrarGenerations[trunkID]
+		trunk = cloneTrunk(trunk)
+		generation = tm.nextRegistrarGenerationLocked(trunkID)
+		configGen = tm.trunkConfigGen[trunkID]
 		previouslyAnnounced = tm.registrationAnnounced[trunkID]
 	}
 	tm.mu.Unlock()
@@ -931,6 +1556,21 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) error {
 	if !ok {
 		return fmt.Errorf("trunk %d not found", trunkID)
 	}
+	defer func() {
+		if err != nil {
+			tm.noteRegisterFailure(trunkID)
+		}
+	}()
+
+	// Resolve dialable destination (host:port) for SetDestination()
+	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
+	if err != nil {
+		tm.mu.Lock()
+		tm.setRegistrationAnnouncedLocked(trunkID, false)
+		tm.mu.Unlock()
+		return fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	advertiseIP := tm.advertiseIPForDestination(destination)
 
 	// Build REGISTER request (matching registration.go pattern)
 	recipient := sip.Uri{
@@ -946,7 +1586,7 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) error {
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       trunk.Transport,
-		Host:            tm.publicIP,
+		Host:            advertiseIP,
 		Port:            tm.localPort,
 	}
 	viaParams := sip.NewParams()
@@ -969,14 +1609,14 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) error {
 	})
 
 	// Call-ID
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), tm.publicIP)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 
 	// CSeq
 	req.AppendHeader(sip.NewHeader("CSeq", "1 REGISTER"))
 
 	// Contact
-	req.AppendHeader(tm.trunkContactHeader(trunk))
+	req.AppendHeader(tm.trunkContactHeaderWithHost(trunk, advertiseIP))
 
 	// Expires
 	expires := tm.cfg.SIPPublic.RegisterExpiresSeconds
@@ -984,21 +1624,15 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) error {
 
 	// User-Agent
 	req.AppendHeader(sip.NewHeader("User-Agent", "WebRTC-SIP-Gateway-Trunk/1.0"))
+	rule := tm.MediaPolicies.View().Rule(policy.Endpoint(trunk.Domain, trunk.Port, trunk.Transport))
+	addRouting(req, rule, effectiveProfile(tm.cfg.SIP, rule.Profile))
 
-	// Resolve dialable destination (host:port) for SetDestination()
-	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
-	if err != nil {
-		tm.mu.Lock()
-		tm.setRegistrationAnnouncedLocked(trunkID, false)
-		tm.mu.Unlock()
-		return fmt.Errorf("failed to resolve destination: %w", err)
-	}
 	tm.logTrunkInfoOrDebug(!previouslyAnnounced, "📞 [TrunkManager] Trunk %d REGISTER target=%s transport=%s contact=sip:%s@%s:%d\n",
 		trunkID,
 		destination,
 		trunk.Transport,
 		trunk.Username,
-		tm.publicIP,
+		advertiseIP,
 		tm.localPort,
 	)
 	req.SetDestination(destination)
@@ -1045,10 +1679,27 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) error {
 		return fmt.Errorf("%s", errMsg)
 	}
 
+	// UnregisterTrunk or a lost lease may have run while this REGISTER was in
+	// flight (its Expires:0 can even reach the registrar first). Do not report
+	// success or restart the refresh worker for a binding nobody wants.
+	owned, current := tm.registerOutcomeStillWanted(trunkID, generation)
+	if !owned {
+		fmt.Printf("📞 [TrunkManager] Trunk %d REGISTER completed after unregister or lease loss; releasing binding\n", trunkID)
+		if releaseErr := tm.releaseTrunkContact(trunk); releaseErr != nil {
+			fmt.Printf("⚠️ [TrunkManager] Trunk %d stale binding release failed: %v\n", trunkID, releaseErr)
+		}
+		return fmt.Errorf("trunk %d is no longer owned by this instance", trunkID)
+	}
+	if !current {
+		// A newer REGISTER for this trunk is in flight and owns the outcome.
+		tm.logTrunkDebug("📞 [TrunkManager] Trunk %d superseded REGISTER result ignored (generation=%d)\n", trunkID, generation)
+		return nil
+	}
+
 	tm.publishRegistrarIdentityFromRegister(trunk, generation, res, expires)
 
 	// Success
-	tm.updateRegistrationSuccess(trunkID)
+	tm.updateRegistrationSuccessWithContact(trunkID, trunkPushContactFromTrunk(trunk), configGen)
 
 	// Start refresh worker if not already running
 	tm.startRefreshWorker(trunkID, expires)
@@ -1059,31 +1710,26 @@ func (tm *TrunkManager) registerTrunk(trunkID int64) error {
 
 // unregisterTrunk sends REGISTER with Expires:0 (best-effort)
 func (tm *TrunkManager) unregisterTrunk(trunkID int64) {
-	tm.mu.RLock()
+	tm.mu.Lock()
 	trunk, ok := tm.trunks[trunkID]
-	stopCh, hasWorker := tm.refreshWorkers[trunkID]
-	tm.mu.RUnlock()
-
 	if !ok {
+		tm.mu.Unlock()
 		return
 	}
-
-	tm.invalidateRegistrarIdentity(trunkID)
-
-	// Stop refresh worker
-	if hasWorker {
+	tm.invalidateRegistrarIdentityLocked(trunkID)
+	// Close and delete under one lock: markLeaseLost and startRefreshWorker
+	// close the same channel, and closing it twice panics.
+	if stopCh, hasWorker := tm.refreshWorkers[trunkID]; hasWorker {
 		close(stopCh)
-		tm.mu.Lock()
 		delete(tm.refreshWorkers, trunkID)
-		tm.mu.Unlock()
 	}
+	tm.mu.Unlock()
 
 	if err := tm.releaseTrunkContact(trunk); err != nil {
 		fmt.Printf("⚠️ [TrunkManager] Trunk %d unregister failed (ignored): %v\n", trunkID, err)
 	}
 
 	tm.mu.Lock()
-	delete(tm.registrations, trunkID)
 	delete(tm.leaseRetryRuns, trunkID)
 	tm.setRegistrationAnnouncedLocked(trunkID, false)
 	tm.mu.Unlock()
@@ -1137,6 +1783,30 @@ func (tm *TrunkManager) liveSharedAgentContactSiblingIDsLocked(trunk *Trunk) []i
 	port := normalizeSIPPort(trunk.Port)
 	now := time.Now()
 	ids := make([]int64, 0, 1)
+	if tm.trunksByIdentity != nil {
+		key := makeTrunkIdentityKey(trunk.Username, trunk.Domain, trunk.Port)
+		for _, id := range tm.trunksByIdentity[key] {
+			if id == trunk.ID || !tm.ownedLeases[id] {
+				continue
+			}
+			other := tm.trunks[id]
+			if other == nil {
+				continue
+			}
+			if strings.TrimSpace(other.Username) != user || normalizeSIPHost(other.Domain) != domain || normalizeSIPPort(other.Port) != port {
+				continue
+			}
+			if !IsAgentTrunkName(other.Name) && !IsAgentDeviceTrunkName(other.Name) {
+				continue
+			}
+			_, refreshing := tm.refreshWorkers[id]
+			if !refreshing && !tm.registrarIdentities[id].isCurrent(now) {
+				continue
+			}
+			ids = append(ids, id)
+		}
+		return ids
+	}
 	for id, other := range tm.trunks {
 		if other == nil || id == trunk.ID || !tm.ownedLeases[id] {
 			continue
@@ -1162,6 +1832,13 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 		return fmt.Errorf("SIP client not initialized")
 	}
 
+	// Resolve dialable destination (host:port) for SetDestination()
+	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
+	if err != nil {
+		return fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	advertiseIP := tm.advertiseIPForDestination(destination)
+
 	// Build REGISTER with Expires:0
 	recipient := sip.Uri{
 		User: trunk.Username,
@@ -1176,7 +1853,7 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 		ProtocolName:    "SIP",
 		ProtocolVersion: "2.0",
 		Transport:       trunk.Transport,
-		Host:            tm.publicIP,
+		Host:            advertiseIP,
 		Port:            tm.localPort,
 	}
 	viaParams := sip.NewParams()
@@ -1199,19 +1876,14 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 	})
 
 	// Call-ID, CSeq, Contact
-	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), tm.publicIP)
+	callID := fmt.Sprintf("%s@%s", sip.GenerateTagN(16), advertiseIP)
 	req.AppendHeader(sip.NewHeader("Call-ID", callID))
 	req.AppendHeader(sip.NewHeader("CSeq", "1 REGISTER"))
-	req.AppendHeader(tm.trunkContactHeader(trunk))
+	req.AppendHeader(tm.trunkContactHeaderWithHost(trunk, advertiseIP))
 
 	// Expires:0
 	req.AppendHeader(sip.NewHeader("Expires", "0"))
 
-	// Resolve dialable destination (host:port) for SetDestination()
-	destination, err := resolveSIPDestination(trunk.Domain, trunk.Port, trunk.Transport)
-	if err != nil {
-		return fmt.Errorf("failed to resolve destination: %w", err)
-	}
 	req.SetDestination(destination)
 
 	// CRITICAL: Force transport to prevent sipgo DoDigestAuth from switching transports
@@ -1248,11 +1920,23 @@ func (tm *TrunkManager) sendUnregister(trunk *Trunk) error {
 	return nil
 }
 
+func (tm *TrunkManager) advertiseIPForDestination(destination string) string {
+	return resolveAdvertiseIP(tm.publicIP, tm.autoLocalIP, destination)
+}
+
 func (tm *TrunkManager) trunkContactHeader(trunk *Trunk) *sip.ContactHeader {
+	host := tm.publicIP
+	if trunk != nil && tm.autoLocalIP {
+		host = tm.advertiseIPForDestination(trunk.Domain)
+	}
+	return tm.trunkContactHeaderWithHost(trunk, host)
+}
+
+func (tm *TrunkManager) trunkContactHeaderWithHost(trunk *Trunk, host string) *sip.ContactHeader {
 	contact := &sip.ContactHeader{
 		Address: sip.Uri{
 			User: trunk.Username,
-			Host: tm.publicIP,
+			Host: host,
 			Port: tm.localPort,
 		},
 	}
@@ -1276,6 +1960,10 @@ func (tm *TrunkManager) trunkContactHeader(trunk *Trunk) *sip.ContactHeader {
 // startRefreshWorker starts a goroutine to refresh registration before expiry
 func (tm *TrunkManager) startRefreshWorker(trunkID int64, expiresSeconds int) {
 	tm.mu.Lock()
+	if tm.stopping {
+		tm.mu.Unlock()
+		return
+	}
 	// Stop existing worker if any
 	if stopCh, exists := tm.refreshWorkers[trunkID]; exists {
 		close(stopCh)
@@ -1283,9 +1971,9 @@ func (tm *TrunkManager) startRefreshWorker(trunkID int64, expiresSeconds int) {
 
 	stopCh := make(chan struct{})
 	tm.refreshWorkers[trunkID] = stopCh
+	tm.wg.Add(1)
 	tm.mu.Unlock()
 
-	tm.wg.Add(1)
 	go func() {
 		defer tm.wg.Done()
 
@@ -1323,36 +2011,32 @@ func (tm *TrunkManager) startRefreshWorker(trunkID int64, expiresSeconds int) {
 	}()
 }
 
-// leaseHeartbeatWorker periodically renews leases for owned trunks
+// leaseHeartbeatWorker periodically renews leases for owned trunks and retries failed registrations.
+// In single-instance mode, DB lease renewal is skipped while registration retry backoff remains active.
 func (tm *TrunkManager) leaseHeartbeatWorker() {
 	defer tm.wg.Done()
 
 	renewInterval := time.Duration(tm.cfg.SIPTrunk.LeaseRenewInterval) * time.Second
+	if renewInterval <= 0 {
+		renewInterval = 20 * time.Second
+	}
 	ticker := time.NewTicker(renewInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			tm.mu.RLock()
-			ownedIDs := make([]int64, 0, len(tm.ownedLeases))
-			for id := range tm.ownedLeases {
-				ownedIDs = append(ownedIDs, id)
-			}
-			tm.mu.RUnlock()
-
-			for _, id := range ownedIDs {
-				if err := tm.acquireLease(id); err != nil {
-					leaseLost, retryCount := tm.handleLeaseRenewResult(id, err)
-					if leaseLost {
-						fmt.Printf("⚠️ [TrunkManager] Lease lost for trunk %d on instance %s: %v\n", id, tm.instanceID, err)
-						continue
-					}
-					fmt.Printf("⚠️ [TrunkManager] Lease renew transient failure (retry=%d) for trunk %d on instance %s: %v\n", retryCount, id, tm.instanceID, err)
-					continue
+			if !tm.IsSingleInstance() {
+				tm.mu.RLock()
+				ownedIDs := make([]int64, 0, len(tm.ownedLeases))
+				for id := range tm.ownedLeases {
+					ownedIDs = append(ownedIDs, id)
 				}
-				tm.handleLeaseRenewResult(id, nil)
+				tm.mu.RUnlock()
+
+				tm.renewOwnedLeasesBatch(ownedIDs)
 			}
+			tm.retryFailedRegistrations(time.Now())
 
 		case <-tm.ctx.Done():
 			fmt.Printf("📞 [TrunkManager] Lease heartbeat worker stopped\n")
@@ -1361,8 +2045,117 @@ func (tm *TrunkManager) leaseHeartbeatWorker() {
 	}
 }
 
+// renewOwnedLeasesBatch renews all owned trunk leases in a single SQL statement
+// and reconciles renewed vs lost leases under one tm.mu.Lock() pass.
+func (tm *TrunkManager) renewOwnedLeasesBatch(ownedIDs []int64) {
+	if len(ownedIDs) == 0 || tm.db == nil {
+		return
+	}
+
+	leaseUntil := time.Now().Add(tm.leaseTTLDuration())
+	ctx, cancel := tm.dbContext()
+	defer cancel()
+
+	rows, err := tm.db.Query(ctx, `
+		UPDATE sip_trunks
+		SET lease_owner = $3, lease_until = $1, updated_at = NOW()
+		WHERE id = ANY($2)
+		  AND enabled = true
+		  AND (lease_until IS NULL OR lease_until < NOW() OR lease_owner = $3)
+		RETURNING id
+	`, leaseUntil, ownedIDs, tm.instanceID)
+
+	var renewed map[int64]bool
+	if err == nil {
+		defer rows.Close()
+		renewed = make(map[int64]bool, len(ownedIDs))
+		for rows.Next() {
+			var id int64
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				err = scanErr
+				break
+			}
+			renewed[id] = true
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+	}
+
+	if err != nil {
+		// Transient DB failure: retain ownership and increment retry counters in one lock pass.
+		type retryLog struct {
+			id    int64
+			count int
+		}
+		logs := make([]retryLog, 0, len(ownedIDs))
+		tm.mu.Lock()
+		if tm.leaseRetryRuns == nil {
+			tm.leaseRetryRuns = make(map[int64]int)
+		}
+		for _, id := range ownedIDs {
+			if !tm.ownedLeases[id] {
+				continue
+			}
+			tm.leaseRetryRuns[id]++
+			logs = append(logs, retryLog{id: id, count: tm.leaseRetryRuns[id]})
+		}
+		tm.mu.Unlock()
+
+		retryErr := fmt.Errorf("%w: batched lease update failed on instance %s: %v", ErrTrunkLeaseRetry, tm.instanceID, err)
+		for _, item := range logs {
+			fmt.Printf("⚠️ [TrunkManager] Lease renew transient failure (retry=%d) for trunk %d on instance %s: %v\n", item.count, item.id, tm.instanceID, retryErr)
+		}
+		return
+	}
+
+	lostIDs := make([]int64, 0)
+	tm.mu.Lock()
+	for _, id := range ownedIDs {
+		if !tm.ownedLeases[id] {
+			continue
+		}
+		if renewed[id] {
+			delete(tm.leaseRetryRuns, id)
+			tm.updateTrunkCoWLocked(id, func(t *Trunk) {
+				lo := tm.instanceID
+				lu := leaseUntil
+				t.LeaseOwner = &lo
+				t.LeaseUntil = &lu
+			})
+			continue
+		}
+		tm.markLeaseLostLocked(id)
+		lostIDs = append(lostIDs, id)
+	}
+	tm.mu.Unlock()
+
+	if len(lostIDs) > 0 {
+		for _, id := range lostIDs {
+			fmt.Printf("⚠️ [TrunkManager] Lease lost for trunk %d on instance %s: %v\n", id, tm.instanceID, ErrTrunkLeaseLost)
+		}
+		tm.emitTrunkListChange("lease_updated", lostIDs...)
+	}
+}
+
+func (tm *TrunkManager) bumpTrunkConfigGenLocked(trunkID int64) uint64 {
+	if tm.trunkConfigGen == nil {
+		tm.trunkConfigGen = make(map[int64]uint64)
+	}
+	tm.trunkConfigGen[trunkID]++
+	return tm.trunkConfigGen[trunkID]
+}
+
 // updateRegistrationSuccess updates DB with successful registration timestamp
 func (tm *TrunkManager) updateRegistrationSuccess(trunkID int64) {
+	tm.mu.RLock()
+	contact := trunkPushContactFromTrunk(tm.trunks[trunkID])
+	configGen := tm.trunkConfigGen[trunkID]
+	tm.mu.RUnlock()
+	tm.updateRegistrationSuccessWithContact(trunkID, contact, configGen)
+}
+
+func (tm *TrunkManager) updateRegistrationSuccessWithContact(trunkID int64, registeredContact TrunkPushContact, registeredConfigGen uint64) {
 	now := time.Now()
 	ctx, cancel := tm.dbContext()
 	defer cancel()
@@ -1378,9 +2171,20 @@ func (tm *TrunkManager) updateRegistrationSuccess(trunkID int64) {
 	}
 
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.LastRegisteredAt = &now
-		trunk.LastError = nil
+	if tm.registeredPushContacts == nil {
+		tm.registeredPushContacts = make(map[int64]TrunkPushContact)
+	}
+	tm.registeredPushContacts[trunkID] = registeredContact
+	if trunk := tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		regAt := now
+		t.LastRegisteredAt = &regAt
+		t.LastError = nil
+	}); trunk != nil {
+		if tm.trunkConfigGen[trunkID] == registeredConfigGen && trunkPushContactFromTrunk(trunk) == registeredContact {
+			delete(tm.needsReRegister, trunkID)
+		}
+	} else {
+		delete(tm.needsReRegister, trunkID)
 	}
 	tm.setRegistrationAnnouncedLocked(trunkID, true)
 	tm.mu.Unlock()
@@ -1404,9 +2208,10 @@ func (tm *TrunkManager) updateRegistrationError(trunkID int64, errMsg string) {
 	}
 
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.LastError = &errMsg
-	}
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		msg := errMsg
+		t.LastError = &msg
+	})
 	tm.setRegistrationAnnouncedLocked(trunkID, false)
 	tm.mu.Unlock()
 
@@ -1458,7 +2263,7 @@ func (tm *TrunkManager) GetTrunkIDByPublicID(publicID string) (int64, bool) {
 	err := tm.db.QueryRow(ctx, `
 		SELECT id
 		FROM sip_trunks
-		WHERE lower(public_id::text) = $1
+		WHERE public_id = $1::uuid
 		  AND enabled = true
 		LIMIT 1
 	`, normalizedPublicID).Scan(&trunkID)
@@ -1470,6 +2275,9 @@ func (tm *TrunkManager) GetTrunkIDByPublicID(publicID string) (int64, bool) {
 	}
 
 	tm.mu.Lock()
+	if tm.trunkByPublic == nil {
+		tm.trunkByPublic = make(map[string]int64)
+	}
 	tm.trunkByPublic[normalizedPublicID] = trunkID
 	tm.mu.Unlock()
 
@@ -1481,11 +2289,109 @@ func (tm *TrunkManager) ListOwnedTrunks() []*Trunk {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 
-	trunks := make([]*Trunk, 0, len(tm.trunks))
-	for _, trunk := range tm.trunks {
-		trunks = append(trunks, trunk)
+	trunks := make([]*Trunk, 0, len(tm.ownedLeases))
+	for id, owned := range tm.ownedLeases {
+		if !owned {
+			continue
+		}
+		if trunk, ok := tm.trunks[id]; ok && trunk != nil {
+			trunks = append(trunks, trunk)
+		}
 	}
+	sort.Slice(trunks, func(i, j int) bool { return trunks[i].ID < trunks[j].ID })
 	return trunks
+}
+
+// GetTrunksByIDsFromRAM returns CoW-safe *Trunk pointers from RAM in requested
+// order of unique positive trunk IDs, along with any missing IDs.
+func (tm *TrunkManager) GetTrunksByIDsFromRAM(trunkIDs []int64) (found []*Trunk, missing []int64) {
+	seen := make(map[int64]struct{}, len(trunkIDs))
+	uniqueIDs := make([]int64, 0, len(trunkIDs))
+	for _, id := range trunkIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return []*Trunk{}, nil
+	}
+	if tm == nil {
+		return []*Trunk{}, uniqueIDs
+	}
+
+	found = make([]*Trunk, 0, len(uniqueIDs))
+	tm.mu.RLock()
+	for _, id := range uniqueIDs {
+		if trunk, ok := tm.trunks[id]; ok && trunk != nil {
+			found = append(found, trunk)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	tm.mu.RUnlock()
+	return found, missing
+}
+
+// ResolveTrunkByCredentialsFromRAM resolves an enabled trunk by credentials from
+// the O(1) in-memory identity index. It prefers an exact port match and also
+// matches port 0 against the default normalized SIP port (5060).
+func (tm *TrunkManager) ResolveTrunkByCredentialsFromRAM(domain string, port int, username, password string) (*Trunk, bool) {
+	if tm == nil {
+		return nil, false
+	}
+	trimmedDomain := strings.TrimSpace(domain)
+	trimmedUser := strings.TrimSpace(username)
+	if trimmedDomain == "" || trimmedUser == "" || password == "" {
+		return nil, false
+	}
+	normDomain := normalizeSIPHost(trimmedDomain)
+	normPort := normalizeSIPPort(port)
+	key := makeTrunkIdentityKey(trimmedUser, trimmedDomain, port)
+
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+
+	var candidateIDs []int64
+	if tm.trunksByIdentity != nil {
+		candidateIDs = tm.trunksByIdentity[key]
+	} else {
+		// Fallback when tm.trunks was populated directly in unit tests without index init.
+		for id, trunk := range tm.trunks {
+			if trunk == nil {
+				continue
+			}
+			if makeTrunkIdentityKey(trunk.Username, trunk.Domain, trunk.Port) == key {
+				candidateIDs = append(candidateIDs, id)
+			}
+		}
+		sort.Slice(candidateIDs, func(i, j int) bool { return candidateIDs[i] < candidateIDs[j] })
+	}
+
+	var fallbackMatch *Trunk
+	for _, id := range candidateIDs {
+		trunk := tm.trunks[id]
+		if trunk == nil || !trunk.Enabled || trunk.Password != password {
+			continue
+		}
+		if strings.TrimSpace(trunk.Username) != trimmedUser || normalizeSIPHost(trunk.Domain) != normDomain {
+			continue
+		}
+		if trunk.Port == port {
+			return trunk, true
+		}
+		if normalizeSIPPort(trunk.Port) == normPort && fallbackMatch == nil {
+			fallbackMatch = trunk
+		}
+	}
+	if fallbackMatch != nil {
+		return fallbackMatch, true
+	}
+	return nil, false
 }
 
 // IsTrunkOwned reports whether this instance currently holds the trunk lease.
@@ -1506,27 +2412,6 @@ func (tm *TrunkManager) GetDefaultTrunk() (interface{}, bool) {
 		}
 	}
 	return nil, false
-}
-
-// IsOwnedTrunk checks if this instance owns the lease for a trunk
-func (tm *TrunkManager) IsOwnedTrunk(trunkID int64) bool {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-	return tm.ownedLeases[trunkID]
-}
-
-// GetAllOwnedTrunks returns all trunks currently owned by this instance
-func (tm *TrunkManager) GetAllOwnedTrunks() []*Trunk {
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-
-	owned := make([]*Trunk, 0, len(tm.ownedLeases))
-	for id := range tm.ownedLeases {
-		if trunk, ok := tm.trunks[id]; ok {
-			owned = append(owned, trunk)
-		}
-	}
-	return owned
 }
 
 // ListTrunks returns trunks from the database with pagination, search, and time filtering.
@@ -1586,10 +2471,13 @@ func (tm *TrunkManager) ListTrunks(ctx context.Context, params TrunkListParams) 
 		argIdx++
 	}
 
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
 	// Count total matching rows
 	countSQL := "SELECT COUNT(*) FROM sip_trunks " + where
 	var total int
-	if err := tm.db.QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
+	if err := tm.db.QueryRow(dbCtx, countSQL, args...).Scan(&total); err != nil {
 		return nil, fmt.Errorf("count query failed: %w", err)
 	}
 
@@ -1630,7 +2518,7 @@ func (tm *TrunkManager) ListTrunks(ctx context.Context, params TrunkListParams) 
 	`, where, sortColumn, sortDirection, argIdx, argIdx+1)
 	args = append(args, params.PageSize, offset)
 
-	rows, err := tm.db.Query(ctx, dataSQL, args...)
+	rows, err := tm.db.Query(dbCtx, dataSQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query failed: %w", err)
 	}
@@ -1639,18 +2527,7 @@ func (tm *TrunkManager) ListTrunks(ctx context.Context, params TrunkListParams) 
 	trunks := make([]*Trunk, 0)
 	for rows.Next() {
 		trunk := &Trunk{}
-		err := rows.Scan(
-			&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-			&trunk.Username, &trunk.Password, &trunk.Transport,
-			&trunk.Enabled, &trunk.IsDefault,
-			&trunk.LeaseOwner, &trunk.LeaseUntil,
-			&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-			&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-			&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-			&trunk.CreatedAt, &trunk.UpdatedAt,
-			&trunk.FcmToken, &trunk.FcmUpdatedAt,
-		)
-		if err != nil {
+		if err := scanTrunkRow(rows, trunk); err != nil {
 			return nil, fmt.Errorf("scan failed: %w", err)
 		}
 		trunks = append(trunks, trunk)
@@ -1698,17 +2575,20 @@ func (tm *TrunkManager) CreateTrunk(ctx context.Context, payload CreateTrunkPayl
 		payload.Transport = "tcp"
 	}
 
-	tx, err := tm.db.BeginTx(ctx, pgx.TxOptions{})
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
+	tx, err := tm.db.BeginTx(dbCtx, pgx.TxOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("begin transaction failed: %w", err)
 	}
 	defer func() {
-		_ = tx.Rollback(ctx)
+		_ = tx.Rollback(dbCtx)
 	}()
 
 	// If setting as default, clear other defaults.
 	if payload.IsDefault {
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(dbCtx, `
 			UPDATE sip_trunks
 			SET is_default = false, updated_at = NOW()
 			WHERE is_default = true
@@ -1719,7 +2599,7 @@ func (tm *TrunkManager) CreateTrunk(ctx context.Context, payload CreateTrunkPayl
 
 	created := &Trunk{}
 	publicID := uuid.NewString()
-	err = tx.QueryRow(ctx, `
+	err = tx.QueryRow(dbCtx, `
 		INSERT INTO sip_trunks (public_id, name, domain, port, username, password, transport, enabled, is_default, sip_auto_register)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false)
 		RETURNING id, public_id, name, domain, port, username, password, transport, enabled, is_default,
@@ -1745,22 +2625,29 @@ func (tm *TrunkManager) CreateTrunk(ctx context.Context, payload CreateTrunkPayl
 		return nil, fmt.Errorf("insert trunk failed: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit(dbCtx); err != nil {
 		return nil, fmt.Errorf("commit create failed: %w", err)
 	}
 
 	// Update in-memory cache.
 	tm.mu.Lock()
 	if created.Enabled {
-		tm.trunks[created.ID] = created
-		if created.PublicID != "" {
-			tm.trunkByPublic[created.PublicID] = created.ID
+		toCache := created
+		if tm.singleInstance {
+			toCache = tm.withLocalLeaseOwner(created)
+			if tm.ownedLeases == nil {
+				tm.ownedLeases = make(map[int64]bool)
+			}
+			tm.ownedLeases[created.ID] = true
 		}
+		tm.setTrunkLocked(toCache)
 	}
 	if created.IsDefault {
 		for id, trunk := range tm.trunks {
-			if id != created.ID {
-				trunk.IsDefault = false
+			if id != created.ID && trunk != nil && trunk.IsDefault {
+				tm.updateTrunkCoWLocked(id, func(t *Trunk) {
+					t.IsDefault = false
+				})
 			}
 		}
 	}
@@ -1819,34 +2706,24 @@ func (tm *TrunkManager) UpdateTrunk(ctx context.Context, trunkID int64, patch Tr
 		}
 	}
 
-	tx, err := tm.db.BeginTx(ctx, pgx.TxOptions{})
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
+	tx, err := tm.db.BeginTx(dbCtx, pgx.TxOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("begin transaction failed: %w", err)
 	}
 	defer func() {
-		_ = tx.Rollback(ctx)
+		_ = tx.Rollback(dbCtx)
 	}()
 
 	current := &Trunk{}
-	err = tx.QueryRow(ctx, `
-		SELECT id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		       lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		       last_online_platform, last_online_at,
-		       pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
+	err = scanTrunkRow(tx.QueryRow(dbCtx, `
+		SELECT `+sipTrunkSelectColumns+`
 		FROM sip_trunks
 		WHERE id = $1
 		FOR UPDATE
-	`, trunkID).Scan(
-		&current.ID, &current.PublicID, &current.Name, &current.Domain, &current.Port,
-		&current.Username, &current.Password, &current.Transport,
-		&current.Enabled, &current.IsDefault,
-		&current.LeaseOwner, &current.LeaseUntil,
-		&current.LastRegisteredAt, &current.LastUnregisteredAt, &current.LastError, &current.SipAutoRegister, &current.InUseBy, &current.NotifyUserID,
-		&current.LastOnlinePlatform, &current.LastOnlineAt,
-		&current.PNAppID, &current.PNType, &current.PNToken, &current.PNUpdatedAt,
-		&current.CreatedAt, &current.UpdatedAt,
-		&current.FcmToken, &current.FcmUpdatedAt,
-	)
+	`, trunkID), current)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("%w: trunk %d", ErrTrunkNotFound, trunkID)
@@ -1855,7 +2732,7 @@ func (tm *TrunkManager) UpdateTrunk(ctx context.Context, trunkID int64, patch Tr
 	}
 
 	if patch.IsDefault != nil && *patch.IsDefault {
-		if _, err := tx.Exec(ctx, `
+		if _, err := tx.Exec(dbCtx, `
 			UPDATE sip_trunks
 			SET is_default = false, updated_at = NOW()
 			WHERE id <> $1 AND is_default = true
@@ -1903,15 +2780,18 @@ func (tm *TrunkManager) UpdateTrunk(ctx context.Context, trunkID int64, patch Tr
 		_ = *patch.UpdatedBy
 	}
 
+	updated := current
 	if len(setClauses) > 0 {
 		setClauses = append(setClauses, "updated_at = NOW()")
 		updateSQL := fmt.Sprintf(
-			"UPDATE sip_trunks SET %s WHERE id = $%d",
+			"UPDATE sip_trunks SET %s WHERE id = $%d RETURNING %s",
 			strings.Join(setClauses, ", "),
 			argIdx,
+			sipTrunkSelectColumns,
 		)
 		args = append(args, trunkID)
-		if _, err := tx.Exec(ctx, updateSQL, args...); err != nil {
+		updated = &Trunk{}
+		if err := scanTrunkRow(tx.QueryRow(dbCtx, updateSQL, args...), updated); err != nil {
 			msg := strings.ToLower(err.Error())
 			if strings.Contains(msg, "duplicate key") || strings.Contains(msg, "unique constraint") {
 				return nil, fmt.Errorf("%w: %v", ErrTrunkConflict, err)
@@ -1923,52 +2803,45 @@ func (tm *TrunkManager) UpdateTrunk(ctx context.Context, trunkID int64, patch Tr
 		}
 	}
 
-	updated := &Trunk{}
-	err = tx.QueryRow(ctx, `
-		SELECT id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		       lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		       last_online_platform, last_online_at,
-		       pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
-		FROM sip_trunks
-		WHERE id = $1
-	`, trunkID).Scan(
-		&updated.ID, &updated.PublicID, &updated.Name, &updated.Domain, &updated.Port,
-		&updated.Username, &updated.Password, &updated.Transport,
-		&updated.Enabled, &updated.IsDefault,
-		&updated.LeaseOwner, &updated.LeaseUntil,
-		&updated.LastRegisteredAt, &updated.LastUnregisteredAt, &updated.LastError, &updated.SipAutoRegister, &updated.InUseBy, &updated.NotifyUserID,
-		&updated.LastOnlinePlatform, &updated.LastOnlineAt,
-		&updated.PNAppID, &updated.PNType, &updated.PNToken, &updated.PNUpdatedAt,
-		&updated.CreatedAt, &updated.UpdatedAt,
-		&updated.FcmToken, &updated.FcmUpdatedAt,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("reload trunk failed: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit(dbCtx); err != nil {
 		return nil, fmt.Errorf("commit update failed: %w", err)
 	}
 
 	identityChanged := trunkRegistrarIdentityChanged(current, updated)
+	configChanged := trunkRegistrationConfigChanged(current, updated)
 	tm.mu.Lock()
 	if patch.IsDefault != nil && *patch.IsDefault {
 		for id, trunk := range tm.trunks {
-			if id != trunkID {
-				trunk.IsDefault = false
+			if id != trunkID && trunk != nil && trunk.IsDefault {
+				tm.updateTrunkCoWLocked(id, func(t *Trunk) {
+					t.IsDefault = false
+				})
 			}
 		}
 	}
 	if updated.Enabled {
-		tm.trunks[trunkID] = updated
-		if updated.PublicID != "" {
-			tm.trunkByPublic[updated.PublicID] = trunkID
+		toCache := updated
+		if tm.singleInstance {
+			toCache = tm.withLocalLeaseOwner(updated)
+			if tm.ownedLeases == nil {
+				tm.ownedLeases = make(map[int64]bool)
+			}
+			tm.ownedLeases[trunkID] = true
+		}
+		tm.setTrunkLocked(toCache)
+		if configChanged {
+			if tm.needsReRegister == nil {
+				tm.needsReRegister = make(map[int64]bool)
+			}
+			tm.needsReRegister[trunkID] = true
+			tm.bumpTrunkConfigGenLocked(trunkID)
 		}
 	} else {
-		delete(tm.trunks, trunkID)
-		if updated.PublicID != "" {
-			delete(tm.trunkByPublic, updated.PublicID)
-		}
+		tm.removeTrunkLocked(trunkID, updated.PublicID)
+		delete(tm.ownedLeases, trunkID)
+		delete(tm.needsReRegister, trunkID)
+		delete(tm.registeredPushContacts, trunkID)
+		tm.bumpTrunkConfigGenLocked(trunkID)
 	}
 	if identityChanged || !updated.Enabled {
 		tm.invalidateRegistrarIdentityLocked(trunkID)
@@ -1988,47 +2861,175 @@ func (tm *TrunkManager) UpdateTrunk(ctx context.Context, trunkID int64, patch Tr
 	return updated, nil
 }
 
-// UnregisterTrunk unregisters a trunk and releases lease
+// EnsureTrunkRegistered is a push-wake fast-path that avoids redundant DB writes
+// and SIP REGISTER round-trips when this instance already holds an unexpired lease,
+// has an active refresh worker and fresh registration with no errors, and neither
+// credentials nor push contact parameters have changed. Otherwise it delegates to
+// RegisterTrunk(trunkID, forceLeaseSteal) to preserve multi-instance failover.
+func (tm *TrunkManager) EnsureTrunkRegistered(trunkID int64, forceLeaseSteal bool) error {
+	if tm.canSkipRegister(trunkID, time.Now()) {
+		tm.logTrunkDebug("📞 [TrunkManager] Trunk %d already leased and registered on %s; skipping redundant REGISTER\n", trunkID, tm.instanceID)
+		return nil
+	}
+	return tm.RegisterTrunk(trunkID, forceLeaseSteal)
+}
+
+func (tm *TrunkManager) canSkipRegister(trunkID int64, now time.Time) bool {
+	if tm == nil {
+		return false
+	}
+
+	leaseMargin := 5 * time.Second
+	if ttl := tm.leaseTTLDuration(); ttl > 0 {
+		quarterTTL := ttl / 4
+		if quarterTTL > 0 && quarterTTL < leaseMargin {
+			leaseMargin = quarterTTL
+		}
+	}
+
+	registerExpires := 300 * time.Second
+	if tm.cfg != nil && tm.cfg.SIPPublic.RegisterExpiresSeconds > 0 {
+		registerExpires = time.Duration(tm.cfg.SIPPublic.RegisterExpiresSeconds) * time.Second
+	}
+	freshWindow := time.Duration(float64(registerExpires) * 0.9)
+	if freshWindow <= 0 {
+		freshWindow = registerExpires
+	}
+
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+
+	if !tm.singleInstance && tm.db == nil {
+		return false
+	}
+	if !tm.ownedLeases[trunkID] {
+		return false
+	}
+	if tm.needsReRegister[trunkID] {
+		return false
+	}
+	if _, hasWorker := tm.refreshWorkers[trunkID]; !hasWorker {
+		return false
+	}
+	if tm.registerRetries[trunkID] != nil {
+		return false
+	}
+
+	trunk, ok := tm.trunks[trunkID]
+	if !ok || trunk == nil || !trunk.Enabled || !trunk.SipAutoRegister {
+		return false
+	}
+	if !tm.singleInstance {
+		if trunk.LeaseOwner == nil || strings.TrimSpace(*trunk.LeaseOwner) != tm.instanceID {
+			return false
+		}
+		if trunk.LeaseUntil == nil || !trunk.LeaseUntil.After(now.Add(leaseMargin)) {
+			return false
+		}
+	}
+	if trunk.LastError != nil && strings.TrimSpace(*trunk.LastError) != "" {
+		return false
+	}
+	if trunk.LastRegisteredAt == nil {
+		return false
+	}
+	age := now.Sub(*trunk.LastRegisteredAt)
+	if age >= freshWindow {
+		return false
+	}
+
+	// Verify push contact parameters match what was registered when tracked.
+	if registeredContact, tracked := tm.registeredPushContacts[trunkID]; tracked {
+		if registeredContact != trunkPushContactFromTrunk(trunk) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// RegisterTrunk acquires/renews the trunk lease, enables auto-registration, and performs SIP REGISTER.
 func (tm *TrunkManager) RegisterTrunk(trunkID int64, force bool) error {
 	if tm.db == nil {
 		return fmt.Errorf("database not available for trunk manager")
 	}
 
+	leaseUntil := time.Now().Add(tm.leaseTTLDuration())
 	ctx, cancel := tm.dbContext()
 	defer cancel()
 
-	trunk, err := tm.getTrunkByIDFromDB(ctx, trunkID)
-	if err != nil {
-		return err
-	}
-	if !trunk.Enabled {
-		return fmt.Errorf("trunk %d is disabled", trunkID)
+	effectiveForce := force || tm.IsSingleInstance()
+
+	var updateSQL string
+	if effectiveForce {
+		updateSQL = `
+			UPDATE sip_trunks
+			SET sip_auto_register = true,
+			    lease_owner = $1,
+			    lease_until = $2,
+			    updated_at = NOW()
+			WHERE id = $3
+			  AND enabled = true
+			RETURNING ` + sipTrunkSelectColumns
+	} else {
+		updateSQL = `
+			UPDATE sip_trunks
+			SET sip_auto_register = true,
+			    lease_owner = $1,
+			    lease_until = $2,
+			    updated_at = NOW()
+			WHERE id = $3
+			  AND enabled = true
+			  AND (lease_until IS NULL OR lease_until < NOW() OR lease_owner = $1)
+			RETURNING ` + sipTrunkSelectColumns
 	}
 
-	if err := tm.setSipAutoRegister(trunkID, true); err != nil {
-		return err
+	trunk := &Trunk{}
+	err := scanTrunkRow(tm.db.QueryRow(ctx, updateSQL, tm.instanceID, leaseUntil, trunkID), trunk)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			existing, getErr := tm.getTrunkByIDFromDB(ctx, trunkID)
+			if getErr != nil {
+				return getErr
+			}
+			if !existing.Enabled {
+				return fmt.Errorf("trunk %d is disabled", trunkID)
+			}
+			if effectiveForce {
+				return fmt.Errorf("trunk %d not found or disabled", trunkID)
+			}
+			return fmt.Errorf("%w: trunk %d lease held by another instance or trunk disabled", ErrTrunkLeaseLost, trunkID)
+		}
+		if effectiveForce {
+			return fmt.Errorf("force lease update failed: %w", err)
+		}
+		return fmt.Errorf("%w: lease update failed for trunk %d on instance %s: %v", ErrTrunkLeaseRetry, trunkID, tm.instanceID, err)
 	}
-	trunk.SipAutoRegister = true
 
 	tm.mu.Lock()
-	previous := tm.trunks[trunkID]
-	tm.trunks[trunkID] = trunk
-	if trunk.PublicID != "" {
-		tm.trunkByPublic[trunk.PublicID] = trunkID
+	if tm.ownedLeases == nil {
+		tm.ownedLeases = make(map[int64]bool)
 	}
+	previous := tm.trunks[trunkID]
+	wasOwned := tm.ownedLeases[trunkID]
+	tm.setTrunkLocked(trunk)
+	tm.ownedLeases[trunkID] = true
+	delete(tm.leaseRetryRuns, trunkID)
 	if trunkRegistrarIdentityChanged(previous, trunk) {
 		tm.invalidateRegistrarIdentityLocked(trunkID)
+	}
+	if trunkRegistrationConfigChanged(previous, trunk) {
+		tm.bumpTrunkConfigGenLocked(trunkID)
 	}
 	tm.mu.Unlock()
 
 	if force {
-		if err := tm.acquireLeaseForce(trunkID); err != nil {
-			return err
-		}
+		fmt.Printf("📞 [TrunkManager] Force-acquired lease for trunk %d (until %s)\n", trunkID, leaseUntil.Format(time.RFC3339))
 	} else {
-		if err := tm.acquireLease(trunkID); err != nil {
-			return err
+		if !wasOwned {
+			tm.emitTrunkListChange("lease_updated", trunkID)
 		}
+		tm.logTrunkInfoOrDebug(!wasOwned, "📞 [TrunkManager] Acquired lease for trunk %d (until %s)\n", trunkID, leaseUntil.Format(time.RFC3339))
 	}
 
 	if err := tm.registerTrunk(trunkID); err != nil {
@@ -2047,13 +3048,19 @@ func (tm *TrunkManager) UnregisterTrunk(trunkID int64, force bool) error {
 	ctx, cancel := tm.dbContext()
 	defer cancel()
 
-	trunk, err := tm.getTrunkByIDFromDB(ctx, trunkID)
+	// Persist logout intent and load trunk in a single statement before releasing
+	// SIP so a refresh/restart cannot register the trunk again if later cleanup fails.
+	trunk := &Trunk{}
+	err := scanTrunkRow(tm.db.QueryRow(ctx, `
+		UPDATE sip_trunks
+		SET sip_auto_register = false, updated_at = NOW()
+		WHERE id = $1
+		RETURNING `+sipTrunkSelectColumns+`
+	`, trunkID), trunk)
 	if err != nil {
-		return err
-	}
-	// Persist logout intent before releasing SIP so a refresh/restart cannot
-	// register the trunk again if later cleanup fails.
-	if err := tm.setSipAutoRegister(trunkID, false); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("trunk %d not found", trunkID)
+		}
 		return fmt.Errorf("disable automatic registration: %w", err)
 	}
 	trunk.SipAutoRegister = false
@@ -2064,141 +3071,125 @@ func (tm *TrunkManager) UnregisterTrunk(trunkID int64, force bool) error {
 		close(stopCh)
 		delete(tm.refreshWorkers, trunkID)
 	}
-	delete(tm.registrations, trunkID)
-	if tm.registrarGenerations == nil {
-		tm.registrarGenerations = make(map[int64]uint64)
-	}
-	tm.registrarGenerations[trunkID]++
-	delete(tm.registrarIdentities, trunkID)
+	tm.invalidateRegistrarIdentityLocked(trunkID)
 	delete(tm.ownedLeases, trunkID)
 	delete(tm.leaseRetryRuns, trunkID)
+	delete(tm.registerRetries, trunkID)
+	delete(tm.needsReRegister, trunkID)
+	delete(tm.registeredPushContacts, trunkID)
 	tm.setRegistrationAnnouncedLocked(trunkID, false)
-	if loaded, ok := tm.trunks[trunkID]; ok {
-		loaded.LeaseOwner = nil
-		loaded.LeaseUntil = nil
-	}
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		t.SipAutoRegister = false
+		t.LeaseOwner = nil
+		t.LeaseUntil = nil
+	})
 	tm.mu.Unlock()
 
 	unregisterErr := tm.releaseTrunkContact(trunk)
-	if force {
-		tm.releaseLeaseForce(trunkID)
-	} else {
-		tm.releaseLease(trunkID)
-	}
-
-	if unregisterErr != nil {
-		tm.updateRegistrationError(trunkID, unregisterErr.Error())
-		return unregisterErr
-	}
-	return tm.updateUnregisteredStatus(trunkID)
+	return tm.finalizeUnregisterInDB(trunkID, force, unregisterErr)
 }
 
-func (tm *TrunkManager) releaseLeaseForce(trunkID int64) {
-	ctx, cancel := tm.dbContext()
-	defer cancel()
-
-	_, err := tm.db.Exec(ctx, `
-		UPDATE sip_trunks
-		SET lease_owner = NULL, lease_until = NULL, updated_at = NOW()
-		WHERE id = $1
-	`, trunkID)
-	if err != nil {
-		fmt.Printf("⚠️ [TrunkManager] Failed to release lease for trunk %d: %v\n", trunkID, err)
-	} else {
-		fmt.Printf("📞 [TrunkManager] Released lease for trunk %d (force)\n", trunkID)
-	}
-
-	tm.mu.Lock()
-	delete(tm.ownedLeases, trunkID)
-	delete(tm.leaseRetryRuns, trunkID)
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.LeaseOwner = nil
-		trunk.LeaseUntil = nil
-	}
-	tm.mu.Unlock()
-
-	tm.emitTrunkListChange("lease_updated", trunkID)
-}
-
-func (tm *TrunkManager) updateUnregisteredStatus(trunkID int64) error {
+func (tm *TrunkManager) finalizeUnregisterInDB(trunkID int64, force bool, unregisterErr error) error {
 	ctx, cancel := tm.dbContext()
 	defer cancel()
 
 	now := time.Now()
-	_, err := tm.db.Exec(ctx, `
-		UPDATE sip_trunks
-		SET last_registered_at = NULL, last_unregistered_at = $1, last_error = NULL, sip_auto_register = false, updated_at = NOW()
-		WHERE id = $2
-	`, now, trunkID)
-	if err != nil {
-		fmt.Printf("⚠️ [TrunkManager] Failed to clear registration status for trunk %d: %v\n", trunkID, err)
-		return fmt.Errorf("persist unregistered status: %w", err)
+	var dbErr error
+	if unregisterErr != nil {
+		errMsg := unregisterErr.Error()
+		if force {
+			_, dbErr = tm.db.Exec(ctx, `
+				UPDATE sip_trunks
+				SET lease_owner = NULL,
+				    lease_until = NULL,
+				    last_error = $1,
+				    updated_at = NOW()
+				WHERE id = $2
+			`, errMsg, trunkID)
+		} else {
+			_, dbErr = tm.db.Exec(ctx, `
+				UPDATE sip_trunks
+				SET lease_owner = CASE WHEN lease_owner = $3 THEN NULL ELSE lease_owner END,
+				    lease_until = CASE WHEN lease_owner = $3 THEN NULL ELSE lease_until END,
+				    last_error = $1,
+				    updated_at = NOW()
+				WHERE id = $2
+			`, errMsg, trunkID, tm.instanceID)
+		}
+		if dbErr != nil {
+			fmt.Printf("⚠️ [TrunkManager] Failed to update unregister error/lease for trunk %d: %v\n", trunkID, dbErr)
+		}
+
+		tm.mu.Lock()
+		delete(tm.ownedLeases, trunkID)
+		delete(tm.leaseRetryRuns, trunkID)
+		tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+			msg := errMsg
+			t.LeaseOwner = nil
+			t.LeaseUntil = nil
+			t.LastError = &msg
+		})
+		tm.setRegistrationAnnouncedLocked(trunkID, false)
+		tm.mu.Unlock()
+
+		tm.emitTrunkListChange("lease_updated", trunkID)
+		tm.emitTrunkListChange("registration_updated", trunkID)
+		return unregisterErr
+	}
+
+	if force {
+		_, dbErr = tm.db.Exec(ctx, `
+			UPDATE sip_trunks
+			SET lease_owner = NULL,
+			    lease_until = NULL,
+			    last_registered_at = NULL,
+			    last_unregistered_at = $1,
+			    last_error = NULL,
+			    sip_auto_register = false,
+			    updated_at = NOW()
+			WHERE id = $2
+		`, now, trunkID)
+	} else {
+		_, dbErr = tm.db.Exec(ctx, `
+			UPDATE sip_trunks
+			SET lease_owner = CASE WHEN lease_owner = $3 THEN NULL ELSE lease_owner END,
+			    lease_until = CASE WHEN lease_owner = $3 THEN NULL ELSE lease_until END,
+			    last_registered_at = NULL,
+			    last_unregistered_at = $1,
+			    last_error = NULL,
+			    sip_auto_register = false,
+			    updated_at = NOW()
+			WHERE id = $2
+		`, now, trunkID, tm.instanceID)
+	}
+	if dbErr != nil {
+		fmt.Printf("⚠️ [TrunkManager] Failed to release lease and clear registration status for trunk %d: %v\n", trunkID, dbErr)
+		tm.emitTrunkListChange("lease_updated", trunkID)
+		return fmt.Errorf("persist unregistered status: %w", dbErr)
+	}
+
+	if force {
+		fmt.Printf("📞 [TrunkManager] Released lease for trunk %d (force)\n", trunkID)
+	} else {
+		fmt.Printf("📞 [TrunkManager] Released lease for trunk %d\n", trunkID)
 	}
 
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.LastRegisteredAt = nil
-		trunk.LastUnregisteredAt = &now
-		trunk.LastError = nil
-		trunk.SipAutoRegister = false
-	}
+	delete(tm.ownedLeases, trunkID)
+	delete(tm.leaseRetryRuns, trunkID)
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		unregAt := now
+		t.LeaseOwner = nil
+		t.LeaseUntil = nil
+		t.LastRegisteredAt = nil
+		t.LastUnregisteredAt = &unregAt
+		t.LastError = nil
+		t.SipAutoRegister = false
+	})
 	tm.setRegistrationAnnouncedLocked(trunkID, false)
 	tm.mu.Unlock()
-	return nil
-}
 
-func (tm *TrunkManager) setSipAutoRegister(trunkID int64, enabled bool) error {
-	ctx, cancel := tm.dbContext()
-	defer cancel()
-
-	_, err := tm.db.Exec(ctx, `
-		UPDATE sip_trunks
-		SET sip_auto_register = $1, updated_at = NOW()
-		WHERE id = $2
-	`, enabled, trunkID)
-	if err != nil {
-		return fmt.Errorf("set sip_auto_register failed: %w", err)
-	}
-
-	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.SipAutoRegister = enabled
-	}
-	tm.mu.Unlock()
-
-	return nil
-}
-
-func (tm *TrunkManager) acquireLeaseForce(trunkID int64) error {
-	leaseTTL := time.Duration(tm.cfg.SIPTrunk.LeaseTTLSeconds) * time.Second
-	leaseUntil := time.Now().Add(leaseTTL)
-
-	ctx, cancel := tm.dbContext()
-	defer cancel()
-
-	result, err := tm.db.Exec(ctx, `
-		UPDATE sip_trunks
-		SET lease_owner = $1, lease_until = $2, updated_at = NOW()
-		WHERE id = $3
-		  AND enabled = true
-	`, tm.instanceID, leaseUntil, trunkID)
-	if err != nil {
-		return fmt.Errorf("force lease update failed: %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		return fmt.Errorf("trunk %d not found or disabled", trunkID)
-	}
-
-	tm.mu.Lock()
-	tm.ownedLeases[trunkID] = true
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		lo := tm.instanceID
-		trunk.LeaseOwner = &lo
-		trunk.LeaseUntil = &leaseUntil
-	}
-	tm.mu.Unlock()
-
-	fmt.Printf("📞 [TrunkManager] Force-acquired lease for trunk %d (until %s)\n", trunkID, leaseUntil.Format(time.RFC3339))
+	tm.emitTrunkListChange("lease_updated", trunkID)
 	return nil
 }
 
@@ -2207,38 +3198,293 @@ func (tm *TrunkManager) GetTrunkByIDFromDB(ctx context.Context, trunkID int64) (
 	return tm.getTrunkByIDFromDB(ctx, trunkID)
 }
 
-func (tm *TrunkManager) getTrunkByIDFromDB(ctx context.Context, trunkID int64) (*Trunk, error) {
+func (tm *TrunkManager) queryTrunkByIDFromDB(ctx context.Context, trunkID int64) (*Trunk, error) {
 	if tm.db == nil {
 		return nil, fmt.Errorf("database not available for trunk manager")
 	}
 
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
 	trunk := &Trunk{}
-	err := tm.db.QueryRow(ctx, `
-		SELECT id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		       lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		       last_online_platform, last_online_at,
-		       pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
+	err := scanTrunkRow(tm.db.QueryRow(dbCtx, `
+		SELECT `+sipTrunkSelectColumns+`
 		FROM sip_trunks
 		WHERE id = $1
-	`, trunkID).Scan(
-		&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-		&trunk.Username, &trunk.Password, &trunk.Transport,
-		&trunk.Enabled, &trunk.IsDefault,
-		&trunk.LeaseOwner, &trunk.LeaseUntil,
-		&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-		&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-		&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-		&trunk.CreatedAt, &trunk.UpdatedAt,
-		&trunk.FcmToken, &trunk.FcmUpdatedAt,
-	)
+	`, trunkID), trunk)
+	if err != nil {
+		return nil, err
+	}
+	return trunk, nil
+}
+
+func (tm *TrunkManager) getTrunkByIDFromDB(ctx context.Context, trunkID int64) (*Trunk, error) {
+	trunk, err := tm.queryTrunkByIDFromDB(ctx, trunkID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf("trunk %d not found", trunkID)
 		}
 		return nil, fmt.Errorf("query failed: %w", err)
 	}
-
 	return trunk, nil
+}
+
+// GetTrunksByIDsFromDB fetches all matching trunks in a single SQL query (`WHERE id = ANY($1)`).
+// Matching trunks are returned in the order of unique positive IDs requested.
+func (tm *TrunkManager) GetTrunksByIDsFromDB(ctx context.Context, trunkIDs []int64) ([]*Trunk, error) {
+	seen := make(map[int64]struct{}, len(trunkIDs))
+	uniqueIDs := make([]int64, 0, len(trunkIDs))
+	for _, id := range trunkIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return []*Trunk{}, nil
+	}
+	if tm.db == nil {
+		return nil, fmt.Errorf("database not available for trunk manager")
+	}
+
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
+	rows, err := tm.db.Query(dbCtx, `
+		SELECT `+sipTrunkSelectColumns+`
+		FROM sip_trunks
+		WHERE id = ANY($1)
+	`, uniqueIDs)
+	if err != nil {
+		return nil, fmt.Errorf("batch trunk query failed: %w", err)
+	}
+	defer rows.Close()
+
+	byID := make(map[int64]*Trunk, len(uniqueIDs))
+	for rows.Next() {
+		trunk := &Trunk{}
+		if err := scanTrunkRow(rows, trunk); err != nil {
+			return nil, fmt.Errorf("batch trunk scan failed: %w", err)
+		}
+		byID[trunk.ID] = trunk
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("batch trunk rows iteration failed: %w", err)
+	}
+
+	ordered := make([]*Trunk, 0, len(byID))
+	for _, id := range uniqueIDs {
+		if trunk, ok := byID[id]; ok {
+			ordered = append(ordered, trunk)
+		}
+	}
+	return ordered, nil
+}
+
+// ValidateAndClaimTrunkForOutboundCall validates that trunkID has an active lease on
+// instanceID and, when claimUsername is non-nil, atomically sets in_use_by in a single
+// UPDATE ... RETURNING query. On 0 matched rows it falls back to reading the trunk so
+// callers receive exact notFound / lease-owner diagnostics.
+func (tm *TrunkManager) ValidateAndClaimTrunkForOutboundCall(
+	ctx context.Context,
+	trunkID int64,
+	instanceID string,
+	claimUsername *string,
+) (trunk *Trunk, notFound bool, notReadyReason string, err error) {
+	if tm == nil {
+		return nil, false, "", fmt.Errorf("database not available for trunk manager")
+	}
+
+	instanceID = strings.TrimSpace(instanceID)
+	if instanceID == "" {
+		instanceID = tm.instanceID
+	}
+
+	if tm.IsSingleInstance() {
+		tm.mu.Lock()
+		cached, ok := tm.trunks[trunkID]
+		if ok && cached != nil {
+			if !cached.Enabled {
+				tm.mu.Unlock()
+				return nil, false, fmt.Sprintf("Trunk %d is disabled", cached.ID), nil
+			}
+			if claimUsername != nil {
+				claimedCopy := *claimUsername
+				updated := tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+					t.InUseBy = &claimedCopy
+				})
+				gen := tm.bumpInUseByGenLocked(trunkID)
+				tm.mu.Unlock()
+				tm.emitTrunkListChange("usage_updated", trunkID)
+				tm.enqueueAsyncInUseByUpdate(trunkID, &claimedCopy, gen)
+				return updated, false, "", nil
+			}
+			tm.mu.Unlock()
+			return cached, false, "", nil
+		}
+		tm.mu.Unlock()
+
+		// Trunk missing from RAM in single-instance mode: fetch from DB without
+		// requiring DB lease_owner/lease_until, cache locally, and claim if requested.
+		if tm.db == nil {
+			return nil, false, "", fmt.Errorf("database not available for trunk manager")
+		}
+		dbCtx, cancel := dbContextWithTimeout(ctx)
+		defer cancel()
+
+		existing, queryErr := tm.queryTrunkByIDFromDB(dbCtx, trunkID)
+		if queryErr != nil {
+			if errors.Is(queryErr, pgx.ErrNoRows) {
+				return nil, true, fmt.Sprintf("Trunk %d not found", trunkID), nil
+			}
+			return nil, false, "", fmt.Errorf("query failed: %w", queryErr)
+		}
+		if !existing.Enabled {
+			return nil, false, fmt.Sprintf("Trunk %d is disabled", existing.ID), nil
+		}
+
+		lo := tm.instanceID
+		var claimedCopy *string
+		if claimUsername != nil {
+			c := *claimUsername
+			claimedCopy = &c
+		}
+
+		tm.mu.Lock()
+		if cached, exists := tm.trunks[trunkID]; exists && cached != nil {
+			if !cached.Enabled {
+				tm.mu.Unlock()
+				return nil, false, fmt.Sprintf("Trunk %d is disabled", cached.ID), nil
+			}
+		} else {
+			toCache := cloneTrunk(existing)
+			toCache.LeaseOwner = &lo
+			tm.setTrunkLocked(toCache)
+		}
+		if tm.ownedLeases == nil {
+			tm.ownedLeases = make(map[int64]bool)
+		}
+		tm.ownedLeases[trunkID] = true
+
+		var result *Trunk
+		var gen uint64
+		if claimedCopy != nil {
+			result = tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+				t.LeaseOwner = &lo
+				t.InUseBy = cloneStringPtr(claimedCopy)
+			})
+			gen = tm.bumpInUseByGenLocked(trunkID)
+		} else {
+			result = tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+				t.LeaseOwner = &lo
+			})
+		}
+		tm.mu.Unlock()
+
+		if claimedCopy != nil {
+			tm.emitTrunkListChange("usage_updated", trunkID)
+			tm.enqueueAsyncInUseByUpdate(trunkID, claimedCopy, gen)
+		}
+		return result, false, "", nil
+	}
+
+	if tm.db == nil {
+		return nil, false, "", fmt.Errorf("database not available for trunk manager")
+	}
+
+	dbCtx, cancel := dbContextWithTimeout(ctx)
+	defer cancel()
+
+	if claimUsername != nil {
+		claimed, claimErr := tm.atomicClaimOutboundTrunk(dbCtx, trunkID, instanceID, claimUsername)
+		if claimErr == nil {
+			return claimed, false, "", nil
+		}
+		if !errors.Is(claimErr, pgx.ErrNoRows) {
+			return nil, false, "", fmt.Errorf("validate and claim trunk failed: %w", claimErr)
+		}
+
+		// 0 rows matched: inspect current DB state to return exact notFound / lease reason.
+		existing, queryErr := tm.queryTrunkByIDFromDB(dbCtx, trunkID)
+		if queryErr != nil {
+			if errors.Is(queryErr, pgx.ErrNoRows) {
+				return nil, true, fmt.Sprintf("Trunk %d not found", trunkID), nil
+			}
+			return nil, false, "", fmt.Errorf("query failed: %w", queryErr)
+		}
+		if reason := validateTrunkLeaseForOutbound(existing, instanceID, time.Now()); reason != "" {
+			return nil, false, reason, nil
+		}
+		// Rare race: lease became valid between UPDATE and fallback SELECT; retry claim once.
+		claimed, retryErr := tm.atomicClaimOutboundTrunk(dbCtx, trunkID, instanceID, claimUsername)
+		if retryErr == nil {
+			return claimed, false, "", nil
+		}
+		if errors.Is(retryErr, pgx.ErrNoRows) {
+			return nil, false, "Trunk lease not active", nil
+		}
+		return nil, false, "", fmt.Errorf("validate and claim trunk failed: %w", retryErr)
+	}
+
+	existing, queryErr := tm.queryTrunkByIDFromDB(dbCtx, trunkID)
+	if queryErr != nil {
+		if errors.Is(queryErr, pgx.ErrNoRows) {
+			return nil, true, fmt.Sprintf("Trunk %d not found", trunkID), nil
+		}
+		return nil, false, "", fmt.Errorf("query failed: %w", queryErr)
+	}
+	if reason := validateTrunkLeaseForOutbound(existing, instanceID, time.Now()); reason != "" {
+		return nil, false, reason, nil
+	}
+	return existing, false, "", nil
+}
+
+func (tm *TrunkManager) atomicClaimOutboundTrunk(ctx context.Context, trunkID int64, instanceID string, claimUsername *string) (*Trunk, error) {
+	trunk := &Trunk{}
+	err := scanTrunkRow(tm.db.QueryRow(ctx, `
+		UPDATE sip_trunks
+		SET in_use_by = $1, updated_at = NOW()
+		WHERE id = $2
+		  AND enabled = true
+		  AND lease_owner = $3
+		  AND lease_until > NOW()
+		RETURNING `+sipTrunkSelectColumns+`
+	`, claimUsername, trunkID, instanceID), trunk)
+	if err != nil {
+		return nil, err
+	}
+
+	claimedCopy := *claimUsername
+	tm.mu.Lock()
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		claimed := claimedCopy
+		t.InUseBy = &claimed
+	})
+	tm.mu.Unlock()
+
+	tm.emitTrunkListChange("usage_updated", trunkID)
+	return trunk, nil
+}
+
+func validateTrunkLeaseForOutbound(trunk *Trunk, instanceID string, now time.Time) string {
+	if trunk == nil {
+		return "Trunk lease not active"
+	}
+	if trunk.LeaseOwner == nil || strings.TrimSpace(*trunk.LeaseOwner) == "" || trunk.LeaseUntil == nil || trunk.LeaseUntil.Before(now) {
+		return "Trunk lease not active"
+	}
+	leaseOwner := strings.TrimSpace(*trunk.LeaseOwner)
+	if leaseOwner != instanceID {
+		return fmt.Sprintf("Trunk is owned by another gateway instance (%s)", leaseOwner)
+	}
+	if !trunk.Enabled {
+		return fmt.Sprintf("Trunk %d is disabled", trunk.ID)
+	}
+	return ""
 }
 
 // SetTrunkInUseBy sets or clears the in_use_by field for a trunk.
@@ -2248,7 +3494,64 @@ func (tm *TrunkManager) SetTrunkInUseBy(ctx context.Context, trunkID int64, user
 		return fmt.Errorf("database not available for trunk manager")
 	}
 
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	if tm.IsSingleInstance() {
+		desired := cloneStringPtr(username)
+		tm.mu.Lock()
+		tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+			t.InUseBy = cloneStringPtr(desired)
+		})
+		myGen := tm.bumpInUseByGenLocked(trunkID)
+		tm.mu.Unlock()
+
+		tm.emitTrunkListChange("usage_updated", trunkID)
+
+		writeMu := tm.getInUseByWriteMu(trunkID)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+
+		tm.mu.RLock()
+		currentGen := tm.inUseByGen[trunkID]
+		flushedGen := uint64(0)
+		if tm.inUseByFlushedGen != nil {
+			flushedGen = tm.inUseByFlushedGen[trunkID]
+		}
+		if currentGen != 0 && flushedGen >= currentGen {
+			tm.mu.RUnlock()
+			return nil
+		}
+		valToWrite := desired
+		targetGen := myGen
+		if currentGen > targetGen {
+			targetGen = currentGen
+		}
+		if trunk, ok := tm.trunks[trunkID]; ok && trunk != nil {
+			valToWrite = cloneStringPtr(trunk.InUseBy)
+		}
+		tm.mu.RUnlock()
+
+		dbCtx, cancel := dbContextWithTimeout(ctx)
+		defer cancel()
+
+		_, err := tm.db.Exec(dbCtx, `
+			UPDATE sip_trunks SET in_use_by = $1, updated_at = NOW() WHERE id = $2
+		`, valToWrite, trunkID)
+		if err != nil {
+			return fmt.Errorf("set in_use_by failed: %w", err)
+		}
+
+		tm.mu.Lock()
+		if tm.inUseByFlushedGen == nil {
+			tm.inUseByFlushedGen = make(map[int64]uint64)
+		}
+		if targetGen > tm.inUseByFlushedGen[trunkID] {
+			tm.inUseByFlushedGen[trunkID] = targetGen
+		}
+		tm.mu.Unlock()
+
+		return nil
+	}
+
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
 
 	_, err := tm.db.Exec(dbCtx, `
@@ -2259,9 +3562,9 @@ func (tm *TrunkManager) SetTrunkInUseBy(ctx context.Context, trunkID int64, user
 	}
 
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.InUseBy = username
-	}
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		t.InUseBy = cloneStringPtr(username)
+	})
 	tm.mu.Unlock()
 
 	tm.emitTrunkListChange("usage_updated", trunkID)
@@ -2301,87 +3604,114 @@ func (tm *TrunkManager) setTrunkNotifyUserIDAndPlatform(ctx context.Context, tru
 		}
 	}
 
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
-
-	tx, err := tm.db.BeginTx(dbCtx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("begin transaction failed: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback(dbCtx)
-	}()
 
 	var targetUsername, targetDomain string
 	var targetPort int
-	err = tx.QueryRow(dbCtx, `
-		SELECT username, domain, port
-		FROM sip_trunks
-		WHERE id = $1
-		FOR UPDATE
-	`, trunkID).Scan(&targetUsername, &targetDomain, &targetPort)
+	var err error
+
+	switch {
+	case normalizedUserID != nil && normalizedPlatform != nil:
+		err = tm.db.QueryRow(dbCtx, `
+			WITH target AS (
+				SELECT id, username, domain, port
+				FROM sip_trunks
+				WHERE id = $1
+				FOR UPDATE
+			),
+			cleared AS (
+				UPDATE sip_trunks s
+				SET notify_user_id = NULL, updated_at = NOW()
+				FROM target t
+				WHERE s.notify_user_id = $2
+				  AND s.id <> t.id
+				  AND (s.username <> t.username OR s.domain <> t.domain OR s.port <> t.port)
+				RETURNING s.id
+			),
+			updated AS (
+				UPDATE sip_trunks s
+				SET notify_user_id = $2,
+				    last_online_platform = $3,
+				    last_online_at = NOW(),
+				    updated_at = NOW()
+				FROM target t
+				WHERE s.id = t.id
+				RETURNING t.username, t.domain, t.port
+			)
+			SELECT username, domain, port FROM updated
+		`, trunkID, *normalizedUserID, *normalizedPlatform).Scan(&targetUsername, &targetDomain, &targetPort)
+	case normalizedUserID != nil:
+		err = tm.db.QueryRow(dbCtx, `
+			WITH target AS (
+				SELECT id, username, domain, port
+				FROM sip_trunks
+				WHERE id = $1
+				FOR UPDATE
+			),
+			cleared AS (
+				UPDATE sip_trunks s
+				SET notify_user_id = NULL, updated_at = NOW()
+				FROM target t
+				WHERE s.notify_user_id = $2
+				  AND s.id <> t.id
+				  AND (s.username <> t.username OR s.domain <> t.domain OR s.port <> t.port)
+				RETURNING s.id
+			),
+			updated AS (
+				UPDATE sip_trunks s
+				SET notify_user_id = $2,
+				    updated_at = NOW()
+				FROM target t
+				WHERE s.id = t.id
+				RETURNING t.username, t.domain, t.port
+			)
+			SELECT username, domain, port FROM updated
+		`, trunkID, *normalizedUserID).Scan(&targetUsername, &targetDomain, &targetPort)
+	case normalizedPlatform != nil:
+		err = tm.db.QueryRow(dbCtx, `
+			UPDATE sip_trunks
+			SET notify_user_id = NULL,
+			    last_online_platform = $1,
+			    last_online_at = NOW(),
+			    updated_at = NOW()
+			WHERE id = $2
+			RETURNING username, domain, port
+		`, *normalizedPlatform, trunkID).Scan(&targetUsername, &targetDomain, &targetPort)
+	default:
+		err = tm.db.QueryRow(dbCtx, `
+			UPDATE sip_trunks
+			SET notify_user_id = NULL, updated_at = NOW()
+			WHERE id = $1
+			RETURNING username, domain, port
+		`, trunkID).Scan(&targetUsername, &targetDomain, &targetPort)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: trunk %d", ErrTrunkNotFound, trunkID)
 		}
-		return fmt.Errorf("load target trunk failed: %w", err)
-	}
-
-	if normalizedUserID != nil {
-		_, err = tx.Exec(dbCtx, `
-			UPDATE sip_trunks
-			SET notify_user_id = NULL, updated_at = NOW()
-			WHERE notify_user_id = $1
-			  AND id <> $2
-			  AND (username <> $3 OR domain <> $4 OR port <> $5)
-		`, *normalizedUserID, trunkID, targetUsername, targetDomain, targetPort)
-		if err != nil {
-			return fmt.Errorf("clear conflicting notify_user_id failed: %w", err)
-		}
-	}
-
-	if normalizedPlatform != nil {
-		_, err = tx.Exec(dbCtx, `
-			UPDATE sip_trunks
-			SET notify_user_id = $1,
-			    last_online_platform = $2,
-			    last_online_at = NOW(),
-			    updated_at = NOW()
-			WHERE id = $3
-		`, normalizedUserID, *normalizedPlatform, trunkID)
-		if err != nil {
-			return fmt.Errorf("set notify_user_id and platform failed: %w", err)
-		}
-	} else {
-		_, err = tx.Exec(dbCtx, `
-			UPDATE sip_trunks SET notify_user_id = $1, updated_at = NOW() WHERE id = $2
-		`, normalizedUserID, trunkID)
-		if err != nil {
-			return fmt.Errorf("set notify_user_id failed: %w", err)
-		}
-	}
-
-	if err := tx.Commit(dbCtx); err != nil {
-		return fmt.Errorf("commit set notify_user_id failed: %w", err)
+		return fmt.Errorf("set notify_user_id failed: %w", err)
 	}
 
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.NotifyUserID = normalizedUserID
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		t.NotifyUserID = cloneStringPtr(normalizedUserID)
 		if normalizedPlatform != nil {
 			now := time.Now()
-			trunk.LastOnlinePlatform = normalizedPlatform
-			trunk.LastOnlineAt = &now
+			t.LastOnlinePlatform = cloneStringPtr(normalizedPlatform)
+			t.LastOnlineAt = &now
 		}
-	}
+	})
 	bindingIDs := []int64{trunkID}
 	if normalizedUserID != nil {
 		for id, trunk := range tm.trunks {
-			if id == trunkID || trunk.NotifyUserID == nil || *trunk.NotifyUserID != *normalizedUserID {
+			if id == trunkID || trunk == nil || trunk.NotifyUserID == nil || *trunk.NotifyUserID != *normalizedUserID {
 				continue
 			}
 			if trunk.Username != targetUsername || trunk.Domain != targetDomain || trunk.Port != targetPort {
-				trunk.NotifyUserID = nil
+				tm.updateTrunkCoWLocked(id, func(t *Trunk) {
+					t.NotifyUserID = nil
+				})
 				bindingIDs = append(bindingIDs, id)
 			}
 		}
@@ -2412,74 +3742,67 @@ func (tm *TrunkManager) SetTrunkPushContact(ctx context.Context, trunkID int64, 
 	}
 
 	now := time.Now()
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
 
-	tx, err := tm.db.BeginTx(dbCtx, pgx.TxOptions{})
-	if err != nil {
-		return false, fmt.Errorf("begin transaction failed: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback(dbCtx)
-	}()
-
-	var currentAppID, currentPNType, currentPNToken *string
-	err = tx.QueryRow(dbCtx, `
-		SELECT pn_app_id, pn_type, pn_token
-		FROM sip_trunks
-		WHERE id = $1
-		  AND enabled = true
-		FOR UPDATE
-	`, trunkID).Scan(&currentAppID, &currentPNType, &currentPNToken)
+	var changed bool
+	err := tm.db.QueryRow(dbCtx, `
+		WITH target AS (
+			SELECT id, pn_app_id, pn_type, pn_token
+			FROM sip_trunks
+			WHERE id = $5
+			  AND enabled = true
+			FOR UPDATE
+		),
+		updated AS (
+			UPDATE sip_trunks s
+			SET pn_app_id = $1,
+			    pn_type = $2,
+			    pn_token = $3,
+			    pn_updated_at = $4,
+			    updated_at = NOW()
+			FROM target t
+			WHERE s.id = t.id
+			  AND (
+				COALESCE(btrim(t.pn_app_id), '') <> $1
+				OR COALESCE(btrim(t.pn_type), '') <> $2
+				OR COALESCE(btrim(t.pn_token), '') <> $3
+			  )
+			RETURNING s.id
+		)
+		SELECT EXISTS(SELECT 1 FROM updated) AS changed
+		FROM target
+	`, appID, pnType, pnToken, now, trunkID).Scan(&changed)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, fmt.Errorf("%w: trunk %d", ErrTrunkNotFound, trunkID)
 		}
-		return false, fmt.Errorf("load trunk push contact failed: %w", err)
-	}
-
-	changed := !trunkPushContactMatches(currentAppID, currentPNType, currentPNToken, normalizedContact)
-	if !changed {
-		if err := tx.Commit(dbCtx); err != nil {
-			return false, fmt.Errorf("commit unchanged push contact failed: %w", err)
-		}
-		tm.mu.Lock()
-		if trunk, ok := tm.trunks[trunkID]; ok {
-			trunk.PNAppID = &normalizedContact.PNAppID
-			trunk.PNType = &normalizedContact.PNType
-			trunk.PNToken = &normalizedContact.PNToken
-		}
-		tm.mu.Unlock()
-		return false, nil
-	}
-
-	result, err := tx.Exec(dbCtx, `
-		UPDATE sip_trunks
-		SET pn_app_id = $1, pn_type = $2, pn_token = $3, pn_updated_at = $4, updated_at = NOW()
-		WHERE id = $5
-		  AND enabled = true
-	`, appID, pnType, pnToken, now, trunkID)
-	if err != nil {
 		return false, fmt.Errorf("set trunk push contact failed: %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		return false, fmt.Errorf("%w: trunk %d", ErrTrunkNotFound, trunkID)
-	}
-
-	if err := tx.Commit(dbCtx); err != nil {
-		return false, fmt.Errorf("commit set trunk push contact failed: %w", err)
 	}
 
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.PNAppID = &normalizedContact.PNAppID
-		trunk.PNType = &normalizedContact.PNType
-		trunk.PNToken = &normalizedContact.PNToken
-		trunk.PNUpdatedAt = &now
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		app := normalizedContact.PNAppID
+		typ := normalizedContact.PNType
+		tok := normalizedContact.PNToken
+		t.PNAppID = &app
+		t.PNType = &typ
+		t.PNToken = &tok
+		if changed {
+			updatedAt := now
+			t.PNUpdatedAt = &updatedAt
+		}
+	})
+	if changed {
+		if tm.needsReRegister == nil {
+			tm.needsReRegister = make(map[int64]bool)
+		}
+		tm.needsReRegister[trunkID] = true
+		tm.bumpTrunkConfigGenLocked(trunkID)
 	}
 	tm.mu.Unlock()
 
-	return true, nil
+	return changed, nil
 }
 
 func (tm *TrunkManager) SetTrunkFcmToken(ctx context.Context, trunkID int64, token string) error {
@@ -2491,7 +3814,7 @@ func (tm *TrunkManager) SetTrunkFcmToken(ctx context.Context, trunkID int64, tok
 		return fmt.Errorf("%w: fcm token is required", ErrTrunkValidation)
 	}
 	now := time.Now()
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
 	result, err := tm.db.Exec(dbCtx, `
 		UPDATE sip_trunks
@@ -2505,10 +3828,12 @@ func (tm *TrunkManager) SetTrunkFcmToken(ctx context.Context, trunkID int64, tok
 		return fmt.Errorf("%w: trunk %d", ErrTrunkNotFound, trunkID)
 	}
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.FcmToken = &token
-		trunk.FcmUpdatedAt = &now
-	}
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		tok := token
+		updatedAt := now
+		t.FcmToken = &tok
+		t.FcmUpdatedAt = &updatedAt
+	})
 	tm.mu.Unlock()
 	tm.emitTrunkListChange("push_updated", trunkID)
 	return nil
@@ -2518,7 +3843,7 @@ func (tm *TrunkManager) ClearTrunkFcmToken(ctx context.Context, trunkID int64) e
 	if tm.db == nil {
 		return fmt.Errorf("database not available for trunk manager")
 	}
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
 	_, err := tm.db.Exec(dbCtx, `
 		UPDATE sip_trunks
@@ -2529,10 +3854,10 @@ func (tm *TrunkManager) ClearTrunkFcmToken(ctx context.Context, trunkID int64) e
 		return fmt.Errorf("clear trunk fcm token failed: %w", err)
 	}
 	tm.mu.Lock()
-	if trunk, ok := tm.trunks[trunkID]; ok {
-		trunk.FcmToken = nil
-		trunk.FcmUpdatedAt = nil
-	}
+	tm.updateTrunkCoWLocked(trunkID, func(t *Trunk) {
+		t.FcmToken = nil
+		t.FcmUpdatedAt = nil
+	})
 	tm.mu.Unlock()
 	tm.emitTrunkListChange("push_updated", trunkID)
 	return nil
@@ -2557,13 +3882,10 @@ func (tm *TrunkManager) ListAgentDeviceTrunksByNotifyUserID(ctx context.Context,
 		}
 		return out, nil
 	}
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
 	rows, err := tm.db.Query(dbCtx, `
-		SELECT id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		       lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		       last_online_platform, last_online_at,
-		       pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
+		SELECT `+sipTrunkSelectColumns+`
 		FROM sip_trunks
 		WHERE notify_user_id = $1 AND name LIKE 'sipclient-agent-device-%'
 	`, userID)
@@ -2574,17 +3896,7 @@ func (tm *TrunkManager) ListAgentDeviceTrunksByNotifyUserID(ctx context.Context,
 	out := make([]*Trunk, 0)
 	for rows.Next() {
 		trunk := &Trunk{}
-		if err := rows.Scan(
-			&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-			&trunk.Username, &trunk.Password, &trunk.Transport,
-			&trunk.Enabled, &trunk.IsDefault,
-			&trunk.LeaseOwner, &trunk.LeaseUntil,
-			&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-			&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-			&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-			&trunk.CreatedAt, &trunk.UpdatedAt,
-			&trunk.FcmToken, &trunk.FcmUpdatedAt,
-		); err != nil {
+		if err := scanTrunkRow(rows, trunk); err != nil {
 			return nil, fmt.Errorf("scan agent-device trunk failed: %w", err)
 		}
 		out = append(out, trunk)
@@ -2603,6 +3915,26 @@ func (tm *TrunkManager) IdentityGroupTrunkIDs(trunkID int64) []int64 {
 	domain := normalizeSIPHost(source.Domain)
 	port := normalizeSIPPort(source.Port)
 	ids := make([]int64, 0)
+	if tm.trunksByIdentity != nil {
+		key := makeTrunkIdentityKey(source.Username, source.Domain, source.Port)
+		for _, id := range tm.trunksByIdentity[key] {
+			if id == trunkID || !tm.ownedLeases[id] {
+				continue
+			}
+			trunk := tm.trunks[id]
+			if trunk == nil {
+				continue
+			}
+			if strings.TrimSpace(trunk.Username) != user || normalizeSIPHost(trunk.Domain) != domain || normalizeSIPPort(trunk.Port) != port {
+				continue
+			}
+			if IsAgentTrunkName(trunk.Name) || IsAgentDeviceTrunkName(trunk.Name) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	// Fallback when tm.trunks was populated directly in unit tests without index init.
 	for id, trunk := range tm.trunks {
 		if trunk == nil || id == trunkID || !tm.ownedLeases[id] {
 			continue
@@ -2614,13 +3946,8 @@ func (tm *TrunkManager) IdentityGroupTrunkIDs(trunkID int64) []int64 {
 			ids = append(ids, id)
 		}
 	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
-}
-
-func trunkPushContactMatches(currentAppID, currentPNType, currentPNToken *string, contact TrunkPushContact) bool {
-	return trimStringPtr(currentAppID) == strings.TrimSpace(contact.PNAppID) &&
-		trimStringPtr(currentPNType) == strings.TrimSpace(contact.PNType) &&
-		trimStringPtr(currentPNToken) == strings.TrimSpace(contact.PNToken)
 }
 
 func trimStringPtr(value *string) string {
@@ -2633,38 +3960,63 @@ func trimStringPtr(value *string) string {
 // FindTrunkByInUseBy finds a trunk currently assigned to the given in_use_by value.
 // Returns (nil, nil) if no trunk is found.
 func (tm *TrunkManager) FindTrunkByInUseBy(ctx context.Context, inUseBy string) (*Trunk, error) {
+	if tm == nil {
+		return nil, fmt.Errorf("database not available for trunk manager")
+	}
+	singleInstance := tm.IsSingleInstance()
+	if singleInstance {
+		tm.mu.RLock()
+		var matched *Trunk
+		for _, trunk := range tm.trunks {
+			if trunk == nil || trunk.InUseBy == nil {
+				continue
+			}
+			if *trunk.InUseBy == inUseBy {
+				if matched == nil || trunk.ID < matched.ID {
+					matched = trunk
+				}
+			}
+		}
+		tm.mu.RUnlock()
+		if matched != nil {
+			return matched, nil
+		}
+		if tm.db == nil {
+			return nil, nil
+		}
+	}
+
 	if tm.db == nil {
 		return nil, fmt.Errorf("database not available for trunk manager")
 	}
 
-	dbCtx, cancel := context.WithTimeout(ctx, trunkManagerDBTimeout)
+	dbCtx, cancel := dbContextWithTimeout(ctx)
 	defer cancel()
 
 	trunk := &Trunk{}
-	err := tm.db.QueryRow(dbCtx, `
-		SELECT id, public_id, name, domain, port, username, password, transport, enabled, is_default,
-		       lease_owner, lease_until, last_registered_at, last_unregistered_at, last_error, sip_auto_register, in_use_by, notify_user_id,
-		       last_online_platform, last_online_at,
-		       pn_app_id, pn_type, pn_token, pn_updated_at, created_at, updated_at, fcm_token, fcm_updated_at
+	err := scanTrunkRow(tm.db.QueryRow(dbCtx, `
+		SELECT `+sipTrunkSelectColumns+`
 		FROM sip_trunks
 		WHERE in_use_by = $1
 		LIMIT 1
-	`, inUseBy).Scan(
-		&trunk.ID, &trunk.PublicID, &trunk.Name, &trunk.Domain, &trunk.Port,
-		&trunk.Username, &trunk.Password, &trunk.Transport,
-		&trunk.Enabled, &trunk.IsDefault,
-		&trunk.LeaseOwner, &trunk.LeaseUntil,
-		&trunk.LastRegisteredAt, &trunk.LastUnregisteredAt, &trunk.LastError, &trunk.SipAutoRegister, &trunk.InUseBy, &trunk.NotifyUserID,
-		&trunk.LastOnlinePlatform, &trunk.LastOnlineAt,
-		&trunk.PNAppID, &trunk.PNType, &trunk.PNToken, &trunk.PNUpdatedAt,
-		&trunk.CreatedAt, &trunk.UpdatedAt,
-		&trunk.FcmToken, &trunk.FcmUpdatedAt,
-	)
+	`, inUseBy), trunk)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("find trunk by in_use_by failed: %w", err)
+	}
+
+	if singleInstance {
+		tm.mu.RLock()
+		cached, inRAM := tm.trunks[trunk.ID]
+		tm.mu.RUnlock()
+		if inRAM && cached != nil {
+			if cached.InUseBy == nil || *cached.InUseBy != inUseBy {
+				return nil, nil
+			}
+			return cached, nil
+		}
 	}
 
 	return trunk, nil

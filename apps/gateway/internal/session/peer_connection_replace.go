@@ -5,7 +5,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
 	"webrtc-sip-gateway/internal/config"
@@ -24,59 +23,86 @@ func (s *Session) createReplacementPeerConnection(
 ) (*webrtc.PeerConnection, error) {
 	var videoOnTrackObserved atomic.Bool
 
+	// The auxiliary video track lives on the PeerConnection being replaced.
+	// Stop writing to it before that PeerConnection can close.
+	s.detachAuxVideoTrack()
+
+	// Resume tears the live PeerConnection down. Detach its tracks while
+	// holding videoEgressMu so no RTP write is in flight on them when it
+	// closes: writing a TrackLocalStaticRTP concurrently with Close can
+	// deadlock pion (see video_egress.go). Lock order: videoEgressMu, s.mu.
+	//
+	// The PeerConnection parked by an unfinished @switch is dropped here too:
+	// resume clears it, and a second @switch parks oldPC in its place. It is
+	// detached together with its tracks in this same section, so nothing
+	// writes to it or can restore it (AbortMakeBeforeBreak) once it closes.
+	s.videoEgressMu.Lock()
+	s.audioEgressMu.Lock()
 	s.mu.Lock()
 	oldPC := s.PeerConnection
 	oldAudio := s.AudioTrack
 	oldVideo := s.VideoTrack
+	parkedPC := s.legacyPeerConnection
+	iceMux := s.iceMux
+	dropParked := parkedPC != nil && parkedPC != oldPC && (!keepExisting || oldPC != nil)
 	s.pendingRemoteICE = nil
 	if !keepExisting {
 		s.PeerConnection = nil
+		s.AudioTrack = nil
+		s.VideoTrack = nil
+	}
+	if !keepExisting || dropParked {
 		s.legacyPeerConnection = nil
 		s.legacyAudioTrack = nil
 		s.legacyVideoTrack = nil
 	}
 	s.mu.Unlock()
+	s.audioEgressMu.Unlock()
+	s.videoEgressMu.Unlock()
 
 	if !keepExisting && oldPC != nil {
 		fmt.Printf("[%s] 🔄 Closing old PeerConnection\n", s.ID)
-		oldPC.Close()
+		ClosePeerConnectionAsync(oldPC, s.ID)
+	}
+	if dropParked {
+		fmt.Printf("[%s] 🔄 Closing parked make-before-break PeerConnection\n", s.ID)
+		ClosePeerConnectionAsync(parkedPC, s.ID)
 	}
 
 	iceServers := pkg_webrtc.BuildICEServers(turnConfig)
-	api, err := newGatewayWebRTCAPI(s.WebRTCTWCCEnabled, s.ID, s.WebRTCICE)
+	var delivery *downlinkTWCC
+	if s.WebRTCTWCCEnabled {
+		delivery = &downlinkTWCC{}
+	}
+	api, err := newGatewayWebRTCAPIWithMux(s.WebRTCTWCCEnabled, s.ID, s.WebRTCICE, iceMux, delivery)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WebRTC API: %w", err)
 	}
 	fmt.Printf("[%s] webrtc_api twcc=%v replaced=true\n", s.ID, s.WebRTCTWCCEnabled)
-	newPC, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	webrtcConfig := webrtc.Configuration{ICEServers: iceServers}
+	if cert, ok := s.getDTLSCertificate(); ok {
+		webrtcConfig.Certificates = []webrtc.Certificate{cert}
+	}
+	newPC, err := api.NewPeerConnection(webrtcConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create new PeerConnection: %w", err)
 	}
 
-	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus},
+	audioTrack := newRedAudioTrack(
 		"audio",
 		fmt.Sprintf("pion-audio-%s-renegotiate", s.ID),
 	)
-	if err != nil {
-		newPC.Close()
-		return nil, fmt.Errorf("failed to create audio track: %w", err)
-	}
 	audioSender, err := newPC.AddTrack(audioTrack)
 	if err != nil {
 		newPC.Close()
 		return nil, fmt.Errorf("failed to add audio track: %w", err)
 	}
 
-	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
+	videoTrack := newPinnedVideoTrack(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
 		"video",
 		fmt.Sprintf("pion-video-%s-renegotiate", s.ID),
 	)
-	if err != nil {
-		newPC.Close()
-		return nil, fmt.Errorf("failed to create video track: %w", err)
-	}
 	videoSender, err := newPC.AddTrack(videoTrack)
 	if err != nil {
 		newPC.Close()
@@ -88,43 +114,18 @@ func (s *Session) createReplacementPeerConnection(
 		s.armMakeBeforeBreakLocked(oldPC, oldAudio, oldVideo)
 		fmt.Printf("[%s] switch_renegotiate_make_before_break_armed\n", s.ID)
 	}
+	s.path.reset()
+	s.pacing.audio.Store(nil)
+	s.pacing.delivery.Store(delivery)
+	s.pacing.audioDue.Store(0)
 	s.AudioTrack = audioTrack
 	s.VideoTrack = videoTrack
 	s.mu.Unlock()
 
-	go func() {
-		rtcpBuf := make([]byte, s.RTPBufferSize)
-		for {
-			if _, _, err := audioSender.Read(rtcpBuf); err != nil {
-				return
-			}
-		}
-	}()
-
-	go func() {
-		rtcpBuf := make([]byte, s.RTPBufferSize)
-		for {
-			if s.GetState() == StateEnded {
-				return
-			}
-			n, _, rtcpErr := videoSender.Read(rtcpBuf)
-			if rtcpErr != nil {
-				return
-			}
-			packets, err := rtcp.Unmarshal(rtcpBuf[:n])
-			if err != nil {
-				continue
-			}
-			for _, p := range packets {
-				switch pkt := p.(type) {
-				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-					s.SendBrowserRecoveryToAsterisk("browser-rtcp")
-				case *rtcp.TransportLayerNack:
-					_ = pkt
-				}
-			}
-		}
-	}()
+	// Same browser RTCP handling as the first PeerConnection: PLI/FIR use the
+	// browser-pli/browser-fir triggers and NACKs are retransmitted from cache.
+	go s.drainSenderRTCP(audioSender, newPC)
+	go s.readVideoSenderRTCP(videoSender)
 
 	if debugTURN {
 		newPC.OnICEGatheringStateChange(func(state webrtc.ICEGatheringState) {
@@ -215,6 +216,7 @@ func (s *Session) createReplacementPeerConnection(
 			s.commitMakeBeforeBreak(newPC)
 			s.StartVideoRecoveryBurst("renegotiated-ice-connected")
 			s.RequestSIPVideoIDRReplay("renegotiated-ice-connected")
+			s.signalProactivePLIWake()
 			go func() {
 				fmt.Printf("[%s] 🚀 Renegotiated - Sending FIR + PLI requests for fast video start (with SPS/PPS)\n", id)
 				if s.GetState() == StateEnded {
@@ -224,28 +226,52 @@ func (s *Session) createReplacementPeerConnection(
 				s.SendPLIToAsteriskForced("renegotiated-ice")
 				s.SendPLItoWebRTC()
 			}()
+		} else if connectionState == webrtc.ICEConnectionStateDisconnected {
+			// Same grace as the first PeerConnection: a resumed call whose
+			// network drops again stays reconnecting and can resume again.
+			s.mu.Lock()
+			entered := false
+			if !isTerminalCleanupState(s.State, s.TerminalAction) {
+				entered = s.enterICEReconnectGraceLocked(iceReconnectGracePeriod, "disconnected (renegotiated)")
+			}
+			s.mu.Unlock()
+			if entered {
+				s.StartVideoRecoveryBurst("ice-reconnecting")
+			}
 		} else if connectionState == webrtc.ICEConnectionStateFailed {
 			if s.AbortMakeBeforeBreak() {
 				fmt.Printf("[%s] ❌ Renegotiated connection failed; restored previous PeerConnection\n", id)
 				return
 			}
 			fmt.Printf("[%s] ❌ Renegotiated connection failed\n", id)
-			s.SetState(StateEnded)
+			s.mu.Lock()
+			var after func()
+			if s.State != StateEnded {
+				after = s.endForICELocked("ice_failed_renegotiated")
+			}
+			s.mu.Unlock()
+			runICEEndedHook(after)
 		}
 	})
 
 	newPC.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		if s.routeAuxUplinkTrack(newPC, track, receiver) {
+			return
+		}
 		kind := track.Kind().String()
 		if kind == "video" {
 			videoOnTrackObserved.Store(true)
 		}
 		codec := track.Codec()
+		s.SetMediaCodec(kind, codec.MimeType)
 		fmt.Printf("[%s] 🎬 OnTrack (renegotiated): kind=%s mime=%s pt=%d ssrc=%d clockRate=%d fmtp=%q\n",
 			id, kind, codec.MimeType, track.PayloadType(), track.SSRC(), codec.ClockRate, codec.SDPFmtpLine)
 		if kind == "video" {
 			fmt.Printf("[%s] 🎬 WebRTC video codec details (renegotiated): %s (fmtp: %s)\n", id, codec.MimeType, codec.SDPFmtpLine)
+			s.signalProactivePLIWake()
 		}
-		go s.forwardRTPToAsterisk(track, kind)
+		go s.readReceiverRTCP(receiver, kind)
+		go s.forwardRTPToAsteriskWithReceiver(track, receiver, kind)
 	})
 
 	if videoDiag.ExpectVideoUplink {
