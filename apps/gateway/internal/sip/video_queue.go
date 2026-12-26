@@ -22,6 +22,7 @@ type ingressFrame struct {
 	media, started, closed bool
 }
 type videoQueue struct {
+	prompt       *promptVideo
 	depth        atomic.Int64
 	mu           sync.Mutex
 	ready        chan struct{}
@@ -54,6 +55,9 @@ func (q *videoQueue) push(p videoUDPIngress, group bool) (dropped bool) {
 	end := !media || !group || p.data[1]&128 != 0
 	if media {
 		key = keyFor(p)
+		if q.prompt != nil {
+			q.observePrompt(p, key, group)
+		}
 		if q.discard != nil {
 			same := *q.discard == key
 			if !same || end {
@@ -112,6 +116,15 @@ func (q *videoQueue) push(p videoUDPIngress, group bool) (dropped bool) {
 	if tail == nil {
 		tail = &ingressFrame{key: key, media: media, started: media && group && q.inFlight != nil && key == *q.inFlight}
 		q.frames = append(q.frames, tail)
+		if !media && q.prompt != nil {
+			// Do not schedule ICE/RTCP on the prompt's presentation clock.
+			i := 0
+			for i < len(q.frames)-1 && !q.frames[i].media {
+				i++
+			}
+			copy(q.frames[i+1:], q.frames[i:len(q.frames)-1])
+			q.frames[i] = tail
+		}
 	}
 	tail.packets = append(tail.packets, p)
 	tail.closed = end
@@ -133,6 +146,9 @@ func (q *videoQueue) pop(late func(time.Time) bool) (videoUDPIngress, bool, int)
 			q.remove(0)
 			dropped++
 			continue
+		}
+		if f.media && !f.started && q.prompt != nil && !q.promptReady(f.key, time.Now()) {
+			return videoUDPIngress{}, false, dropped
 		}
 		f.started = true
 		f.packets[0] = videoUDPIngress{}

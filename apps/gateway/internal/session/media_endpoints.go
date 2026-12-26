@@ -441,6 +441,7 @@ func (s *Session) SetRemoteVideoSSRC(ssrc uint32) {
 // This ensures PLI requests are sent again and SSRC/Seq are reset
 // IMPORTANT: Call this when starting a new call on an existing session
 func (s *Session) ResetMediaState() {
+	s.queueVideo.Store(nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.MediaEpoch != ^uint64(0) {

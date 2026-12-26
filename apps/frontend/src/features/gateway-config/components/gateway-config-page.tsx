@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 
+import { QueueNumbers } from './queue-numbers'
 import { BandwidthSettings } from './bandwidth-settings'
 import { KeyframeSettings } from './keyframe-settings'
 import type {
@@ -206,6 +207,7 @@ export function GatewayConfigPage() {
   // Shortcut: "/" or "Ctrl+K" to focus search
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (e.target instanceof HTMLTextAreaElement) return
       if (
         (e.key === '/' && document.activeElement?.tagName !== 'INPUT') ||
         ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')
@@ -221,6 +223,7 @@ export function GatewayConfigPage() {
   return (
     <div className="flex h-screen flex-col bg-background text-foreground">
       <Header>
+        <QueueNumbers />
         <BandwidthSettings />
         <div className="flex items-center gap-2">
           <Button

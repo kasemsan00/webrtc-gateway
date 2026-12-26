@@ -59,17 +59,18 @@ type mediaPath struct {
 	finalized          bool
 }
 type PathSnapshot struct {
-	RX          [4][7]uint64   `json:"rx"`
-	TX          [2]uint64      `json:"tx"`
-	Jitter      [4]*float64    `json:"j"`
-	Reports     [4]*[2]float64 `json:"rr"`
-	Peer        [2]string      `json:"peer"`
-	Destination [2]string      `json:"dest"`
-	Route       string         `json:"route"`
-	Overflow    [2]*uint64     `json:"udp"`
-	Queue       [4]int64       `json:"q"` // depth, peak, max dequeue ms, cumulative evictions
-	Errors      [2]uint64      `json:"errors"`
-	StepMS      int64          `json:"step"`
+	QueueVideo  *QueueVideoSnapshot `json:"queueVideo,omitempty"`
+	RX          [4][7]uint64        `json:"rx"`
+	TX          [2]uint64           `json:"tx"`
+	Jitter      [4]*float64         `json:"j"`
+	Reports     [4]*[2]float64      `json:"rr"`
+	Peer        [2]string           `json:"peer"`
+	Destination [2]string           `json:"dest"`
+	Route       string              `json:"route"`
+	Overflow    [2]*uint64          `json:"udp"`
+	Queue       [4]int64            `json:"q"` // depth, peak, max dequeue ms, cumulative evictions
+	Errors      [2]uint64           `json:"errors"`
+	StepMS      int64               `json:"step"`
 }
 
 // Invalidate reports immediately, even before the new source sends its first RTP.
@@ -113,12 +114,18 @@ func pathClock(video bool, pt byte) uint32 {
 	return 48000
 }
 func (s *Session) NoteSIPIngress(video bool, data []byte, addr *net.UDPAddr, now time.Time) {
-	if !s.PathEnabled() || len(data) < 12 || data[0]>>6 != 2 || data[1] >= 192 && data[1] <= 223 || 12+4*int(data[0]&15) > len(data) {
+	if len(data) < 12 || data[0]>>6 != 2 || data[1] >= 192 && data[1] <= 223 || 12+4*int(data[0]&15) > len(data) {
 		return
 	}
 	i := 0
 	if video {
 		i = 1
+		if q := s.queueVideo.Load(); q != nil {
+			q.packet(data, now)
+		}
+	}
+	if !s.PathEnabled() {
+		return
 	}
 	s.path.rx[i].observe(data, addr.AddrPort(), now, pathClock(video, data[1]), s.path.epoch.Load())
 }
@@ -326,7 +333,7 @@ func (s *Session) LivePath(now time.Time, step time.Duration) *PathSnapshot {
 }
 func (s *Session) readPath(now time.Time, step time.Duration, record bool) *PathSnapshot {
 	p := &s.path
-	out := &PathSnapshot{StepMS: step.Milliseconds(), Route: [...]string{"unknown", "relay", "direct", "direct PBX"}[p.route.Load()]}
+	out := &PathSnapshot{QueueVideo: s.queueSnapshot(), StepMS: step.Milliseconds(), Route: [...]string{"unknown", "relay", "direct", "direct PBX"}[p.route.Load()]}
 	anyMedia := false
 	for i := range p.rx {
 		r := &p.rx[i]

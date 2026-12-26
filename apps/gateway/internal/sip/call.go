@@ -144,8 +144,14 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 	// For outbound calls: default Opus PT to 111 (will be updated from 200 OK answer if different)
 	sess.SetSIPOpusPT(111)
 
-	// Start RTP listener for this session
-	rtpPort, err := s.startRTPListenerForSession(sess)
+	remoteSDP := webrtcRemoteSDP(sess)
+	includeVideo := session.ShouldPrimeVideoForSIPOffer(remoteSDP)
+	// Snapshot the exact outbound destination before starting either reader.
+	handoff := s.queueHandoffFor(destination)
+	if includeVideo && handoff.continuous {
+		sess.ObserveQueueVideo()
+	}
+	rtpPort, err := s.startRTPListenerForSession(sess, handoff)
 	if err != nil {
 		return fmt.Errorf("failed to start RTP listener: %w", err)
 	}
@@ -157,8 +163,6 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 		}
 	}()
 
-	remoteSDP := webrtcRemoteSDP(sess)
-	includeVideo := session.ShouldPrimeVideoForSIPOffer(remoteSDP)
 	sess.SetSIPOfferIncludeVideo(includeVideo)
 	if includeVideo {
 		primeTimeout := s.OfferVideoPrimeTimeout()
@@ -842,7 +846,7 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	})
 
 	// Start RTP listeners for this session
-	rtpPort, err := s.startRTPListenerForSession(sess)
+	rtpPort, err := s.startRTPListenerForSession(sess, queueHandoffOptions{})
 	if err != nil {
 		// Send 500 error
 		errRes := sip.NewResponseFromRequest(req, 500, "Internal Server Error", nil)

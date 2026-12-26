@@ -9,6 +9,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { QueueVideoChart } from './queue-video-chart'
 import { MetricHelp } from './metric-help'
 import { pathSeries, signals } from './rtp-path'
 import { ExpandChartButton, FullscreenChartDialog } from './chart-controls'
@@ -142,6 +143,7 @@ export function RTPPathPanel({
           </button>
         )}
       </div>
+      {video && down && <QueueVideoChart samples={samples} />}
       <div className="rounded-lg border divide-y">
         {metrics.map(([name, unit, a, b], j) => (
           <div

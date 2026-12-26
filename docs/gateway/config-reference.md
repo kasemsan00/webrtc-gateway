@@ -102,6 +102,17 @@ When `AUTH_ENABLE=true`:
 
 When `FRONTEND_PASSWORD` is set and `AUTH_ENABLE=false`, protected `/api/*` routes **still enforce** `Authorization: Bearer <FRONTEND_PASSWORD>`. Set the same `FRONTEND_PASSWORD` on the frontend process. Do not use a `VITE_` prefix; the frontend server reads it from process env and never injects it into the browser bundle.
 
+## Queue numbers in the Gateway console
+
+Use **Configuration → Queue numbers** with the admin account. Enter exact outbound numbers separated by commas or new lines. Up to 256 numbers are supported, with 1–32 digits each. Leading zeros are significant. Each number can appear only once across both fields.
+
+- **Continuous video** enables Opus pacing and initial H.264 timing checks for queues where the PBX sends video until answer. Enter `14131` here for the continuous test queue. The video checks need the normal access unit grouping path.
+- **Single short clip** is for a one-second H.264 prompt starting at timestamp zero, followed by audio. It includes Opus pacing and stretches the initial video. Leave this blank for continuous video.
+- **Save changes** updates new outbound calls. Incoming calls, active calls and unlisted numbers keep their normal or previously selected behavior. Clear both fields and save to turn off queue timing. **Reload** discards unsaved changes.
+- The PBX owns playback and queue routing. Gateway timing uses received packets only. The chart in Call Session estimates source changes using RTP timestamps and SSRC. A source switch that preserves both may be invisible.
+
+The list starts empty. It uses PostgreSQL migration `202612260002_queue_numbers.sql` and the admin-only `GET` and `PUT` endpoints at `/api/config/queue-numbers`. Updates use a revision check. No queue environment variables, shared files or PBX control headers are needed. The serving Gateway publishes a successful change immediately. Other instances sharing the database check for changes every 30 seconds. Calls do not query the database. If storage is unavailable, running instances retain their last loaded list and newly started instances fall back to normal RTP until the first successful load.
+
 ## Debug and media behavior toggles
 
 - `DEBUG_WEBSOCKET` (default `false`)
