@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"webrtc-sip-gateway/internal/callstats"
 	"webrtc-sip-gateway/internal/logstore"
 	"webrtc-sip-gateway/internal/session"
 )
@@ -66,25 +67,9 @@ func (s *Server) collectSessionStats(timestamp time.Time, sessions []*session.Se
 		step = s.statsCollectionInterval() * time.Duration(s.sessionMgr.Bandwidth().PathEvery)
 	}
 	for _, active := range sessions {
-		snapshot := active.Observability()
 		if s.logStore == nil || (s.runtimeConfig != nil && !s.runtimeConfig.DB.Enable) {
 			continue
 		}
-		record := &logstore.StatsRecord{
-			Timestamp: timestamp.UTC(), SessionID: snapshot.SessionID,
-			PLISent: snapshot.PLISent, PLIResponse: snapshot.PLIResponse,
-			AudioRTCPRR: snapshot.AudioRTCPRR, AudioRTCPSR: snapshot.AudioRTCPSR,
-			VideoRTCPRR: snapshot.VideoRTCPRR, VideoRTCPSR: snapshot.VideoRTCPSR,
-			LastPLISentAt: snapshot.LastPLISentAt, LastKeyframeAt: snapshot.LastKeyframeAt,
-			Data: map[string]interface{}{
-				"pulse":             active.MediaPulse(timestamp, true),
-				"videoQuality":      active.VideoQualityCounters(),
-				"mediaForwardReady": snapshot.MediaForwardOK, "videoRecoveryActive": snapshot.VideoRecoveryOn,
-			},
-		}
-		if path := active.SamplePath(timestamp, step); path != nil {
-			record.Data["rtpPath"] = path
-		}
-		s.logStore.RecordStats(record)
+		callstats.Record(s.logStore, active, timestamp, step, false)
 	}
 }

@@ -587,17 +587,19 @@ type Snapshot struct {
 // maintained by the session. It deliberately does not calculate new metrics in
 // RTP/RTCP packet loops.
 type ObservabilitySnapshot struct {
-	SessionID       string
-	PLISent         int
-	PLIResponse     int
-	AudioRTCPRR     int
-	AudioRTCPSR     int
-	VideoRTCPRR     int
-	VideoRTCPSR     int
-	LastPLISentAt   *time.Time
-	LastKeyframeAt  *time.Time
-	MediaForwardOK  bool
-	VideoRecoveryOn bool
+	Ended            bool
+	SessionID        string
+	PLISent          int
+	PLIResponse      int
+	AudioRTCPRR      int
+	AudioRTCPSR      int
+	VideoRTCPRR      int
+	VideoRTCPSR      int
+	LastPLISentAt    *time.Time
+	LastSipRequestMS int64
+	LastKeyframeAt   *time.Time
+	MediaForwardOK   bool
+	VideoRecoveryOn  bool
 }
 
 // Snapshot returns a thread-safe snapshot of session metadata for logging.
@@ -642,6 +644,7 @@ func (s *Session) Observability() ObservabilitySnapshot {
 	defer s.mu.RUnlock()
 
 	result := ObservabilitySnapshot{
+		Ended:           s.State == StateEnded,
 		SessionID:       s.ID,
 		PLISent:         s.PLISent,
 		PLIResponse:     s.PLIResponse,
@@ -651,6 +654,9 @@ func (s *Session) Observability() ObservabilitySnapshot {
 		VideoRTCPSR:     int(s.VideoRTCPSRCount.Load()),
 		MediaForwardOK:  s.mediaForwardReady,
 		VideoRecoveryOn: s.VideoRecoveryBurstUntil.After(time.Now()),
+	}
+	if !s.LastSipPLISent.IsZero() {
+		result.LastSipRequestMS = s.LastSipPLISent.UnixMilli()
 	}
 	if !s.LastPLISent.IsZero() {
 		at := s.LastPLISent
@@ -1608,6 +1614,31 @@ func (s *Session) HasDialogState() bool {
 	return s.SIPFromTag != "" && s.SIPToTag != ""
 }
 
+// CompleteAnsweredDialogTags lets an inbound ACK fill one missing tag
+// only when the other already identifies our answered dialog. Preserve
+// the INVITE's routing, CSeq and contact, even for a retransmitted ACK.
+func (s *Session) CompleteAnsweredDialogTags(callID, local, remote string) bool {
+	if callID == "" || local == "" || remote == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.State != StateActive || s.answeredAt.IsZero() || s.Direction != "inbound" || s.SIPCallID != callID ||
+		(s.TerminalAction != "" && s.TerminalAction != "accept") {
+		return false
+	}
+	switch {
+	case s.SIPFromTag == local && s.SIPToTag == "":
+		s.SIPToTag = remote
+	case s.SIPToTag == remote && s.SIPFromTag == "":
+		s.SIPFromTag = local
+	default:
+		return false
+	}
+	s.UpdatedAt = time.Now()
+	return true
+}
+
 // GetSIPDialogState returns dialog metadata (thread-safe).
 func (s *Session) GetSIPDialogState() (fromTag, toTag, remoteContact string, routeSet []string, cseq int, domain string, port int) {
 	s.mu.RLock()
@@ -1639,7 +1670,7 @@ func (s *Session) SetSIPDialogState(fromTag, toTag, remoteContact, domain string
 		s.SIPPort = port
 	}
 	s.SIPCSeq = cseq
-	// Only update RouteSet if provided (don't overwrite with empty list from ACK)
+	// Keep the established route set when an update omits it.
 	if len(routeSet) > 0 {
 		s.SIPRouteSet = routeSet
 	}

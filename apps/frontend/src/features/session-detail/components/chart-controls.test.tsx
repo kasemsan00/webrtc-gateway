@@ -7,16 +7,8 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  cloneElement,
-  isValidElement,
-  type ComponentProps,
-  type ReactElement,
-  type ReactNode,
-} from 'react'
-
-import type { Pulse } from '@/features/incidents/model'
-import type { SessionOverview, SessionStats } from '../types'
+import { cloneElement, isValidElement } from 'react'
+import { rttLevel } from './ice-rtt'
 
 import {
   CaseReview,
@@ -29,6 +21,10 @@ import {
   formatBitrateValue,
 } from './chart-controls'
 import { VideoHistoryPanel } from './video-history-panel'
+import type * as Recharts from 'recharts'
+import type { ComponentProps, ReactElement, ReactNode } from 'react'
+import type { SessionOverview, SessionStats } from '../types'
+import type { Pulse } from '@/features/incidents/model'
 
 function makePulse(bytes: Array<number>, rtt: number): Pulse {
   return {
@@ -89,7 +85,7 @@ const recordedLines: Array<RecordedLine> = []
 const recordedYAxes: Array<RecordedYAxis> = []
 
 vi.mock('recharts', async () => {
-  const actual = await vi.importActual<typeof import('recharts')>('recharts')
+  const actual = await vi.importActual<typeof Recharts>('recharts')
   return {
     ...actual,
     ResponsiveContainer: ({ children }: { children?: ReactNode }) => (
@@ -321,7 +317,7 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
       ).toBeTruthy(),
     )
 
-    const select = screen.getByLabelText('Graph') as HTMLSelectElement
+    const select = screen.getByLabelText<HTMLSelectElement>('Graph')
     expect(select.value).toBe('all')
     expect(Array.from(select.options).map((o) => o.value)).toEqual([
       'all',
@@ -336,6 +332,9 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
     expect(screen.getByText('Video ↑')).toBeTruthy()
     expect(screen.getByText('ICE RTT')).toBeTruthy()
 
+    fireEvent.click(screen.getByRole('button', { name: 'คำอธิบาย ICE RTT' }))
+    expect(screen.getByText('วิกฤต')).toBeTruthy()
+    fireEvent.keyDown(document, { key: 'Escape' })
     const latestYAxes = recordedYAxes.slice(-2)
     expect(latestYAxes).toHaveLength(2)
     expect(latestYAxes[0]).toMatchObject({ yAxisId: 'bitrate' })
@@ -379,7 +378,7 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
         dataKey: 'rtt',
         name: 'ICE RTT',
         yAxisId: 'rtt',
-        stroke: '#e11d48',
+        stroke: '#059669',
         strokeDasharray: '4 2',
       },
     ])
@@ -428,7 +427,7 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
       ).toBeTruthy(),
     )
 
-    const select = screen.getByLabelText('Graph') as HTMLSelectElement
+    const select = screen.getByLabelText<HTMLSelectElement>('Graph')
 
     recordedLines.length = 0
     recordedYAxes.length = 0
@@ -546,4 +545,48 @@ describe('VideoHistoryPanel bitrate unit toggle and fullscreen dialog', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'kbps' }))
     expect(within(dialog).getByText('RTP bitrate (kbps)')).toBeTruthy()
   })
+})
+
+it('grades fractional ICE RTT measurements without gaps', () => {
+  expect(
+    [
+      0,
+      30,
+      30.1,
+      50,
+      50.1,
+      100,
+      100.1,
+      150,
+      150.1,
+      200,
+      200.1,
+      300,
+      300.1,
+      500,
+      500.1,
+      -1,
+      undefined,
+      NaN,
+    ].map((v) => rttLevel(v).label),
+  ).toEqual([
+    'ดีเยี่ยม',
+    'ดีเยี่ยม',
+    'ดีมาก',
+    'ดีมาก',
+    'ดี',
+    'ดี',
+    'พอใช้',
+    'พอใช้',
+    'หน่วงปานกลาง',
+    'หน่วงปานกลาง',
+    'หน่วงสูง',
+    'หน่วงสูง',
+    'แย่',
+    'แย่',
+    'วิกฤต',
+    'ไม่มีข้อมูล',
+    'ไม่มีข้อมูล',
+    'ไม่มีข้อมูล',
+  ])
 })

@@ -1,0 +1,9 @@
+run,build,pbx,profile,number,session,dial_to_ivr_ms,dial_to_image_ms,dial_to_tone_ms,route,confidence,sip_488,parse_events,decoded_fps,render_pattern_fps,video,tone_hits,tone_checks,audio_loss,video_loss,plc_ms,freezes,cumulative_freeze_ms,dropped,rtx_nacks,video_codec,audio_codec
+controlE15F8,h,15,AVPF,9999,qgzdbLeb38J1,271,323,361,direct,Verified,0,0,30.01,29.06,1280x720,239,239,0,0,0.0,0,0,0,0,video/H264,audio/opus
+controlE15F9,l,15,AVPF,9999,jbsV4qRS2HpU,262,311,353,direct,Verified,0,0,30.06,28.14,1280x720,238,239,0,0,0.0,0,0,0,0,video/H264,audio/opus
+controlE15P8,h,15,AVP,9999,Q60ASBBi9AJq,250,297,328,direct,Verified,0,0,29.91,28.64,1280x720,239,239,0,0,0.0,0,0,0,0,video/H264,audio/opus
+controlE15P9,l,15,AVP,9999,P1J77SELuAtI,271,326,328,direct,Verified,0,0,29.92,28.69,1280x720,239,239,0,0,5.48,0,0,0,0,video/H264,audio/opus
+controlE22F8,h,22,AVPF,9999,LGnoSFXiGw2Q,244,284,320,direct,Verified,0,0,30.14,28.85,1280x720,239,239,0,0,0.0,0,0,0,0,video/H264,audio/opus
+controlE22F9,l,22,AVPF,9999,bS7ZRV3NXXnO,207,259,301,direct,Verified,0,0,29.98,27.7,1280x720,239,239,0,0,0.0,0,0,0,0,video/H264,audio/opus
+controlE22P8,h,22,AVP,9999,kybUF2nA5058,232,281,313,direct,Verified,0,0,29.98,28.61,1280x720,239,239,0,0,0.0,0,0,0,0,video/H264,audio/opus
+controlE22P9,l,22,AVP,9999,S5llawdJnu0e,219,267,309,direct,Verified,0,0,29.89,28.38,1280x720,239,239,0,0,0.0,0,0,0,0,video/H264,audio/opus

@@ -3,6 +3,8 @@
 Two production compose profiles for single-domain deploy at e.g. `gateway.example.com/admin`.
 There is **no compose-level nginx proxy** — routing is either on your external proxy (split) or inside the unified image.
 
+The [Asterisk 15 chan_sip and 22 PJSIP queue video runbook](asterisk22-queue-video/README.md) covers the optional standalone PBX module and independent RTP monitoring for 14131 on dev-text.
+
 ## Choose a profile
 
 | Mode | Compose file | Containers | External proxy |

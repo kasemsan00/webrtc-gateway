@@ -1,0 +1,11 @@
+run,build,pbx,number,client_session,agent_session,agent_offers,agent_answered,agent_wait_ms,caller_end_reason,agent_end_reason,original_db_end,db_after_review,client_frames,sip_488,parse_events
+controlIdle1545P8,h,15,14131,FQY7TkN6CGIg,60t0IvFcM4CW,1,False,39968,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1023,0,0
+controlIdle1545P9,l,15,14131,fWSTpQ30LGFf,0uCusObU00LC,1,False,39971,sip_bye_received,sip_rejected,recorded,sip_rejected,1015,0,0
+controlIdle15bM45P9,m,15,14131,iVPWotTGe9Nq,YJtyeF7yuOY1,1,False,39967,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1023,0,0
+controlIdle15M45P9,m,15,14131,062SLFG9RBnX,f0qsucTVqSnQ,1,False,39968,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1020,0,0
+controlIdle2245P8,h,22,14131,CJ5tO9nHA5pa,NZ1Q32YcCgUE,1,False,39998,sip_bye_received,,missing,sip_rejected,1019,0,0
+controlIdle2245P9,j,22,14131,QWiiNKLOn1i1,DwrUH9W1iOmY,1,False,39997,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1020,0,0
+controlIdle22b45P9,j,22,14131,cADPFa9TDISQ,xIwF103RcPzE,1,False,39978,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1021,0,0
+controlIdle22c45P9,j,22,14131,6QKqyikn7xpL,YwT3Q5fqsyNM,1,False,39987,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1014,0,0
+controlIdle22L45P9,l,22,14131,amelDfXIY4kX,f7pIHiF02SOy,1,False,39998,sip_bye_received,sip_cancel_received,recorded,sip_cancel_received,1023,0,0
+controlIdle22M45P9,m,22,14131,BhryNc8fwWiJ,H1awcZthEFkb,1,False,39956,sip_bye_received,sip_rejected,recorded,sip_rejected,1020,0,0

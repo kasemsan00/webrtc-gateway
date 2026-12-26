@@ -1,5 +1,6 @@
-import type { ReactNode } from 'react'
 import { RiFullscreenLine } from '@remixicon/react'
+import { rttLevel } from './ice-rtt'
+import type { ReactNode } from 'react'
 
 import { Button } from '@/components/ui/button'
 import {
@@ -136,11 +137,13 @@ export function ChartTooltipContent({
       ) : null}
       <div className="space-y-0.5">
         {payload.map((entry, index) => {
-          const color = entry.color ?? entry.stroke
           const numericValue =
             typeof entry.value === 'number' && Number.isFinite(entry.value)
               ? entry.value
               : null
+          const quality =
+            entry.dataKey === 'rtt' ? rttLevel(numericValue) : null
+          const color = quality?.color ?? entry.color ?? entry.stroke
           const displayValue =
             numericValue !== null
               ? valueFormatter
@@ -159,6 +162,7 @@ export function ChartTooltipContent({
                   style={{ backgroundColor: color ?? 'currentColor' }}
                 />
                 <span>{String(entry.name ?? entry.dataKey ?? '')}</span>
+                {quality && <span lang="th">{quality.label}</span>}
               </span>
               <span
                 className="font-medium"

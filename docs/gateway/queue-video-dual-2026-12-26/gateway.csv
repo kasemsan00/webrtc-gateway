@@ -1,0 +1,9 @@
+run,phase,seconds,cpu_pct,peak_cpu_pct,rss_peak_mib
+pjsip15P8,connected,9,11.2,12.98,48.91
+pjsip30P8,idle,8,0.12,1.0,47.39
+pjsip30P8,waiting,27,8.14,9.98,44.88
+pjsip30P8,connected,9,12.09,15.98,50.24
+slowpjsip30P8,waiting,26,7.49,9.98,48.22
+slowpjsip30P8,connected,8,12.1,14.97,49.07
+fixedpjsip30P8,waiting,26,7.8,11.98,47.96
+fixedpjsip30P8,connected,8,12.48,13.98,50.29

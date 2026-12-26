@@ -1,0 +1,3 @@
+run,pbx,number,build,caller_profile,agent_profile,caller,agent,caller_end,agent_end,agent_offers,ring_ms,answer_to_image_ms,answer_to_tone_ms,last_wait_to_image_ms,handoff_plc_ms,media_duration_ms,client_audio_loss,client_video_loss,client_plc_ms,client_freezes,client_tone_hits,client_tone_checks,agent_audio_loss,agent_video_loss,agent_plc_ms,agent_freezes,agent_tone_hits,agent_tone_checks
+controlNear1539P9,15,14131,l,AVP,AVP,M3SUtLf4hHSO,Vzrlyj0Hdc1b,sip_hangup,sip_bye_received,1,39049,294,306,50,0.0,7601,0,0,0.0,0,141,141,0,0,0.0,0,140,140
+controlNear2239P9,22,14131,l,AVP,AVP,yCXKnDTit3oi,90DNjS6NPdVK,sip_hangup,sip_bye_received,1,39040,301,362,33,0.0,7583,0,0,0.0,0,140,140,0,0,0.0,0,140,140

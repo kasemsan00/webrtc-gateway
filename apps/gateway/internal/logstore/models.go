@@ -107,6 +107,9 @@ type ClientDiagnosticListResult struct {
 
 // SessionListParams defines query parameters for listing call sessions with pagination, search, and filtering.
 type SessionListParams struct {
+	// LiveRoutes is an internal snapshot of authorized local active sessions.
+	// Missing IDs (including remote gateways) fall back to the database.
+	LiveRoutes                                                                                                                            map[string]string
 	Platform, Outcome, Trunk, Issue, Codec, Instance, GatewayVersion, ClientVersion, SIPCode, SIPServer, MinSeconds, MaxSeconds, ICERoute string
 	MediaRoute                                                                                                                            string
 	Page                                                                                                                                  int        // 1-based page number (default 1)

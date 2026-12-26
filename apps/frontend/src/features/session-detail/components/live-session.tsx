@@ -1,5 +1,7 @@
 import { createContext, useContext, useEffect, useState } from 'react'
+import { recoveryFromStats } from './route-recovery'
 import { MetricHelp } from './metric-help'
+import type { Recovery } from './route-recovery'
 import type { Pulse } from '@/features/incidents/model'
 import type { SessionEvent, SessionOverview, SessionStats } from '../types'
 import { subscribeAuthenticatedSse } from '@/lib/sse-subscriber'
@@ -50,6 +52,7 @@ export type LivePoint = {
   path?: unknown
   state?: string
   pli?: number
+  recovery?: Recovery
   rr?: number
   abr?: Metrics
 }
@@ -148,6 +151,7 @@ export function useLiveSession(o: SessionOverview) {
             time: Date.parse(s.timestamp),
             p: s.data?.pulse as Pulse,
             path: s.data?.rtpPath,
+            recovery: recoveryFromStats(s),
           }))
           setFrames((old) =>
             combineSamples(

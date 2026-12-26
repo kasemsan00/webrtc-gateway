@@ -42,3 +42,15 @@ describe('K2 route reports', () => {
     expect(routeReason('sdp')?.[0]).toBe('SDP incompatible')
   })
 })
+it('prioritizes evidence over legacy hints', () => {
+  expect(routeKey({ ...media, evidence: { route: 'conflict' } })).toBe(
+    'conflict',
+  )
+  expect(
+    renderToStaticMarkup(
+      <RouteCell
+        media={{ ...media, evidence: { route: 'failed', code: '488' } }}
+      />,
+    ),
+  ).toContain('SIP 488')
+})

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import {
   CartesianGrid,
   Line,
@@ -12,8 +12,12 @@ import {
   fetchSessionEvents,
   fetchSessionStats,
 } from '../services/session-detail-api'
+import { rttLevel } from './ice-rtt'
 import { MetricHelp } from './metric-help'
 import { combineSamples, useLiveSession } from './live-session'
+import { RouteRecoveryPanel } from './route-recovery-panel'
+import { recoveryFromStats, recoveryWindows } from './route-recovery'
+import { RouteDiagnostics, routeEvents } from './route-diagnostics'
 import { RTPPathPanel } from './rtp-path-panel'
 import {
   BitrateUnitToggle,
@@ -24,6 +28,7 @@ import {
   convertBitrate,
   formatBitrateValue,
 } from './chart-controls'
+import type { Recovery } from './route-recovery'
 import type { SessionOverview, SessionStats } from '../types'
 import type { BitrateUnit, ChartTooltipEntry } from './chart-controls'
 import type { Pulse } from '@/features/incidents/model'
@@ -53,7 +58,7 @@ export function formatCaseReviewTooltipValue(
 }
 
 type Entry = { time: number; source: string; label: string; alert: boolean }
-type Sample = { time: number; p: Pulse; path?: unknown }
+type Sample = { time: number; p: Pulse; path?: unknown; recovery?: Recovery }
 type EvidenceSet = {
   rows: Array<Entry>
   samples: Array<Sample>
@@ -73,7 +78,14 @@ function sample(row: SessionStats): Array<Sample> {
     Array.isArray(p.bytes) &&
     p.bytes.length === 4 &&
     p.bytes.every(Number.isFinite)
-    ? [{ time: Date.parse(row.timestamp), p, path: row.data?.rtpPath }]
+    ? [
+        {
+          time: Date.parse(row.timestamp),
+          p,
+          path: row.data?.rtpPath,
+          recovery: recoveryFromStats(row),
+        },
+      ]
     : []
 }
 
@@ -90,7 +102,10 @@ export function bitrate(samples: Array<Sample>, unit: BitrateUnit = 'kbps') {
     }
     return {
       time,
-      rtt: p.rtt,
+      rtt:
+        p.rtt != null && Number.isFinite(p.rtt) && p.rtt >= 0
+          ? p.rtt
+          : undefined,
       down: rate(0),
       up: rate(1),
       videoDown: rate(2),
@@ -339,7 +354,12 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         ]
       : [],
   )
-  const rows = [...milestones, ...(info?.rows ?? [])].sort(
+  const { transitions, windows } = useMemo(() => {
+    const points = info?.samples ?? []
+    const events = routeEvents(points)
+    return { transitions: events, windows: recoveryWindows(points, events) }
+  }, [info?.samples])
+  const rows = [...milestones, ...(info?.rows ?? []), ...transitions].sort(
     (a, b) => a.time - b.time,
   )
   const filtered = rows.filter(
@@ -355,6 +375,43 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
     () => bitrate(info?.samples ?? [], unit),
     [info?.samples, unit],
   )
+  const gradientId =
+    'ice' + useId().replace(/:/g, '') + (chartFullscreen ? 'full' : 'inline')
+  const stops = useMemo(() => {
+    const out: Array<{ offset: number; color: string }> = []
+    for (let i = 0; i < chartData.length; i++) {
+      const color = rttLevel(chartData[i].rtt).color
+      const prev = out.at(-1)?.color
+      if (prev === color) continue
+      const offset = i === 0 ? 0 : (i - 0.5) / (chartData.length - 1)
+      if (prev) out.push({ offset, color: prev })
+      out.push({ offset, color })
+    }
+    return out
+  }, [chartData])
+  const lastRtt = chartData.at(-1)?.rtt
+  const level = rttLevel(lastRtt)
+  const indicator = (
+    <span className="inline-flex flex-wrap items-center gap-1 rounded-md border bg-background px-2 py-0.5 text-xs tabular-nums">
+      <span>ICE RTT</span>
+      <MetricHelp name="ICE RTT" />
+      <span className="text-muted-foreground">ล่าสุด</span>
+      <span className="font-semibold">
+        {lastRtt == null ? '—' : lastRtt + ' ms'}
+      </span>
+      <span
+        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5"
+        style={{ backgroundColor: level.color + '1a' }}
+      >
+        <i
+          aria-hidden
+          className="size-2 rounded-full"
+          style={{ backgroundColor: level.color }}
+        />
+        {level.label}
+      </span>
+    </span>
+  )
   const chartTitle =
     chart === 'all'
       ? `RTP bitrate · ${bitrateUnitLabel(unit)} · ICE RTT · ms`
@@ -369,10 +426,10 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         <span className="text-amber-600 dark:text-amber-400">Audio ↑</span>
         <span className="text-emerald-600 dark:text-emerald-400">Video ↓</span>
         <span className="text-purple-600 dark:text-purple-400">Video ↑</span>
-        <span className="text-rose-600 dark:text-rose-400">ICE RTT</span>
+        {indicator}
       </span>
     ) : chart === 'rtt' ? (
-      <span className="text-rose-600 dark:text-rose-400">ICE RTT</span>
+      indicator
     ) : (
       <span>
         <span className="text-sky-600 dark:text-sky-400">↓ to app</span> /{' '}
@@ -387,12 +444,12 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         <span className="text-amber-600 dark:text-amber-400">Audio ↑</span>
         <span className="text-emerald-600 dark:text-emerald-400">Video ↓</span>
         <span className="text-purple-600 dark:text-purple-400">Video ↑</span>
-        <span className="text-rose-600 dark:text-rose-400">ICE RTT (ms)</span>
+        <span>ICE RTT (ms)</span>
         <span>· Bangkok time · click any point to focus timeline</span>
       </span>
     ) : chart === 'rtt' ? (
       <span>
-        <span className="text-rose-600 dark:text-rose-400">ICE RTT (ms)</span>
+        <span>ICE RTT (ms)</span>
         {' · Bangkok time · click any point to focus timeline'}
       </span>
     ) : (
@@ -406,7 +463,7 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
       </span>
     )
 
-  const renderLineChart = () => (
+  const renderLineChart = (suffix: string) => (
     <ResponsiveContainer width="100%" height="100%">
       <LineChart
         data={chartData}
@@ -417,6 +474,19 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
           }
         }}
       >
+        <defs>
+          <linearGradient
+            id={gradientId + suffix}
+            x1="0%"
+            x2="100%"
+            y1="0%"
+            y2="0%"
+          >
+            {stops.map((s, i) => (
+              <stop key={i} offset={s.offset} stopColor={s.color} />
+            ))}
+          </linearGradient>
+        </defs>
         <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
         <XAxis
           dataKey="time"
@@ -508,7 +578,23 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
               yAxisId="rtt"
               dataKey="rtt"
               name="ICE RTT"
-              stroke="#e11d48"
+              stroke={
+                stops.length > 1
+                  ? 'url(#' + gradientId + suffix + ') ' + level.color
+                  : level.color
+              }
+              activeDot={(props: {
+                cx?: number
+                cy?: number
+                payload?: { rtt?: number }
+              }) => (
+                <circle
+                  cx={props.cx}
+                  cy={props.cy}
+                  r={4}
+                  fill={rttLevel(props.payload?.rtt).color}
+                />
+              )}
               strokeDasharray="4 2"
               dot={false}
               isAnimationActive={false}
@@ -519,7 +605,23 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
             yAxisId="rtt"
             dataKey="rtt"
             name="ICE RTT"
-            stroke="#e11d48"
+            stroke={
+              stops.length > 1
+                ? 'url(#' + gradientId + suffix + ') ' + level.color
+                : level.color
+            }
+            activeDot={(props: {
+              cx?: number
+              cy?: number
+              payload?: { rtt?: number }
+            }) => (
+              <circle
+                cx={props.cx}
+                cy={props.cy}
+                r={4}
+                fill={rttLevel(props.payload?.rtt).color}
+              />
+            )}
             isAnimationActive={false}
           />
         ) : (
@@ -682,12 +784,23 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         numbers and SIP identities.
       </p>
       {live.bar}
+      <RouteDiagnostics
+        media={o.media}
+        path={live.enabled ? info?.samples.at(-1)?.path : undefined}
+      />
+      <RouteRecoveryPanel
+        windows={windows}
+        focus={(ms) => {
+          setFilter('all')
+          setFocus(ms)
+        }}
+      />
       {(info?.samples.length ?? 0) > 1 ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <strong className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
               <span>{chartTitle}</span>
-              <MetricHelp name="RTP bitrate / ICE RTT" />
+              {chart !== 'rtt' && <MetricHelp name="RTP bitrate / ICE RTT" />}
               <span>·</span>
               {chartLegend}
             </strong>
@@ -699,20 +812,25 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
               />
             </div>
           </div>
-          <div className="h-36">{renderLineChart()}</div>
+          <div className="h-36">{renderLineChart('small')}</div>
           <FullscreenChartDialog
             open={chartFullscreen}
             onOpenChange={setChartFullscreen}
             title={chartTitle}
             description={chartDescription}
-            controls={chartControls}
+            controls={
+              <>
+                {(chart === 'all' || chart === 'rtt') && indicator}
+                {chartControls}
+              </>
+            }
           >
-            {renderLineChart()}
+            {renderLineChart('large')}
           </FullscreenChartDialog>
         </>
       ) : (
         <p className="text-xs text-muted-foreground">
-          Bitrate requires two comparable RTP samples.
+          {indicator} Bitrate requires two comparable RTP samples.
         </p>
       )}
       {info && (

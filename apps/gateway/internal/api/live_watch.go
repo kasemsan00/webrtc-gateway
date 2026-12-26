@@ -67,6 +67,7 @@ func (f *watchFrame) snapshot(c *session.Session, now time.Time) []byte {
 	}
 	v := c.Observability()
 	data := map[string]any{"time": now.UnixMilli(), "p": c.MediaPulse(now, false), "path": c.LivePath(now, time.Second), "pli": v.PLISent, "rr": v.AudioRTCPRR + v.VideoRTCPRR, "state": c.GetState()}
+	data["recovery"] = c.LiveRecovery(v)
 	if b, ok := c.BandwidthStats(); ok {
 		data["abr"] = b
 	}
@@ -162,7 +163,8 @@ func (s *Server) handleWatchChanges(w http.ResponseWriter, r *http.Request) {
  ) e`, id, from).Scan(&events)
 	if err == nil && r.URL.Query().Get("history") == "1" {
 		err = db.QueryRow(ctx, `SELECT coalesce(json_agg(e),'[]') FROM (
- SELECT ts as timestamp,data FROM call_stats WHERE session_id=$1 AND ts>=$2 ORDER BY ts DESC LIMIT 360
+ SELECT ts as timestamp,pli_sent AS "pliSent",last_pli_sent_at AS "lastPliSentAt",
+ last_keyframe_at AS "lastKeyframeAt",data FROM call_stats WHERE session_id=$1 AND ts>=$2 ORDER BY ts DESC LIMIT 360
  ) e`, id, from).Scan(&stats)
 	}
 	if err != nil {

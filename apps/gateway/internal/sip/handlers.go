@@ -1115,98 +1115,37 @@ func (s *Server) waitForIncomingInviteTransaction(sess *session.Session, tx sip.
 	}
 }
 
-// handleACK handles ACK requests
+// An ACK can also follow a rejection (including 487 after CANCEL). Only
+// acceptCall establishes the inbound call and records its answer time.
 func (s *Server) handleACK(req *sip.Request, _ sip.ServerTransaction) {
-	ctx := context.Background()
-	// ACK confirms the INVITE transaction is complete
-	fmt.Printf("Received ACK from: %s\n", req.From().Value())
-
-	// Extract Call-ID to find the session
-	var callIDValue string
-	if callID := req.CallID(); callID != nil {
-		callIDValue = callID.Value()
+	if req == nil || s.sessionMgr == nil {
+		return
 	}
-
-	// Find session by Call-ID and set dialog state if not already set
-	if s.sessionMgr != nil && callIDValue != "" {
-		if sess, ok := s.sessionMgr.GetSessionBySIPCallID(callIDValue); ok {
-			s.logEvent(&logstore.Event{
-				Timestamp: time.Now(),
-				SessionID: sess.ID,
-				Category:  "sip",
-				Name:      "sip_ack_received",
-				SIPMethod: string(req.Method),
-				SIPCallID: callIDValue,
-			})
-			// Only set if dialog state is empty (wasn't set by AcceptCall due to transaction error)
-			if !sess.HasDialogState() {
-				fmt.Printf("📞 [%s] Setting dialog state from ACK (fallback)\n", sess.ID)
-
-				// Extract tags AND URIs from ACK
-				fromTag := ""
-				remotePartyURI := ""
-				if fromHeader := req.From(); fromHeader != nil {
-					if fromHeader.Params != nil {
-						if tag, ok := fromHeader.Params.Get("tag"); ok {
-							fromTag = tag
-						}
-					}
-					remotePartyURI = fromHeader.Address.String()
-					fmt.Printf("📞 [%s] ACK From (remote party): %s\n", sess.ID, remotePartyURI)
-				}
-
-				toTag := ""
-				localPartyURI := ""
-				if toHeader := req.To(); toHeader != nil {
-					if toHeader.Params != nil {
-						if tag, ok := toHeader.Params.Get("tag"); ok {
-							toTag = tag
-						}
-					}
-					localPartyURI = toHeader.Address.String()
-					fmt.Printf("📞 [%s] ACK To (local party): %s\n", sess.ID, localPartyURI)
-				}
-
-				remoteContact := ""
-				if contactHeaders := req.GetHeaders("Contact"); len(contactHeaders) > 0 {
-					remoteContact = contactHeaders[0].Value()
-				}
-
-				// Extract Record-Route from original INVITE and convert to Route set
-				routeSet := make([]string, 0)
-
-				// Get original INVITE request from session
-				if inviteReq, ok := sess.GetIncomingInviteRequest().(*sip.Request); ok && inviteReq != nil {
-					recordRoutes := inviteReq.GetHeaders("Record-Route")
-					fmt.Printf("📞 [%s] Original INVITE Record-Route headers: %d found\n", sess.ID, len(recordRoutes))
-
-					// Reverse Record-Route to create Route set (UAS perspective)
-					for i := len(recordRoutes) - 1; i >= 0; i-- {
-						routeSet = append(routeSet, recordRoutes[i].Value())
-						fmt.Printf("📞 [%s] RouteSet[%d]: %s\n", sess.ID, len(routeSet)-1, recordRoutes[i].Value())
-					}
-				} else {
-					fmt.Printf("📞 [%s] ⚠️ No stored INVITE request to extract Record-Route\n", sess.ID)
-				}
-
-				// For incoming calls: we are callee, so swap tags
-				dialogDomain, dialogPort := s.resolveDialogDomainPort(sess)
-				sess.SetSIPDialogState(toTag, fromTag, remoteContact, dialogDomain, dialogPort, 1, routeSet)
-				sess.UpdateState(session.StateActive)
-				s.notifySessionStateChange(sess, session.StateActive)
-				s.logDialogSnapshot(ctx, sess)
-				s.logSessionSnapshot(ctx, sess, "")
-
-				// CRITICAL: Update From/To with actual URIs from ACK
-				sess.UpdateFromTo(remotePartyURI, localPartyURI)
-
-				if s.config.DebugSIPInvite {
-					fmt.Printf("✅ [%s] Dialog state set from ACK (debug) - FromTag: %s, ToTag: %s, Contact: %s\n", sess.ID, toTag, fromTag, remoteContact)
-				} else {
-					fmt.Printf("✅ [%s] Dialog state set from ACK\n", sess.ID)
-				}
-			}
-		}
+	id := req.CallID()
+	if id == nil || id.Value() == "" {
+		return
+	}
+	callID := id.Value()
+	sess, ok := s.sessionMgr.GetSessionBySIPCallID(callID)
+	if !ok || sess == nil {
+		return
+	}
+	s.logEvent(&logstore.Event{
+		Timestamp: time.Now(),
+		SessionID: sess.ID,
+		Category:  "sip",
+		Name:      "sip_ack_received",
+		SIPMethod: string(req.Method),
+		SIPCallID: callID,
+	})
+	from, to := req.From(), req.To()
+	if from == nil || to == nil {
+		return
+	}
+	local, _ := to.Params.Get("tag")
+	remote, _ := from.Params.Get("tag")
+	if sess.CompleteAnsweredDialogTags(callID, local, remote) {
+		s.logDialogSnapshot(context.Background(), sess)
 	}
 }
 

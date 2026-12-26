@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -386,7 +387,7 @@ func (s *Server) awaitOutboundInvite(
 					Name:          failedEvent,
 					SIPStatusCode: res.StatusCode,
 					SIPCallID:     callID,
-					Data:          map[string]interface{}{"reason": res.Reason},
+					Data:          inviteFailureData(res.StatusCode, res.Reason, inviteReq),
 				})
 				s.logSessionSnapshot(ctx, sess, failedEvent)
 				return false, fmt.Errorf("call failed with status: %d %s", res.StatusCode, res.Reason)
@@ -490,18 +491,6 @@ func (s *Server) handleInviteAuth(ctx context.Context, originalReq *sip.Request,
 	}
 
 	fmt.Printf("[%s] Creating authenticated INVITE request\n", sess.ID)
-
-	// Debug: Log WWW-Authenticate header
-	for _, header := range challenge.GetHeaders("WWW-Authenticate") {
-		fmt.Printf("[%s] WWW-Authenticate: %s\n", sess.ID, header.Value())
-	}
-
-	// Debug: Log credentials being used
-	fmt.Printf("[%s] Using credentials - Username: %s, Password length: %d\n",
-		sess.ID, params.Username, len(password))
-
-	// Debug: Log the Request-URI
-	fmt.Printf("[%s] Request URI: %s\n", sess.ID, originalReq.Recipient.String())
 
 	// Clone the original request
 	authReq := originalReq.Clone()
@@ -939,7 +928,7 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	// Send 200 OK
 	if err := tx.Respond(okRes); err != nil {
 		// Proxy/retransmission timing can report "transaction terminated"
-		// even though ACK fallback can still complete dialog establishment.
+		// after a response. Preserve the original INVITE and response tags.
 		if isBenignIncomingRespondError(err) {
 			fmt.Printf("⚠️ [%s] Non-fatal 200 OK response warning: %v\n", sess.ID, err)
 			s.logEvent(&logstore.Event{
@@ -1018,10 +1007,17 @@ func (s *Server) acceptCall(sess *session.Session) error {
 	return nil
 }
 
+// IsTransactionCanceled identifies an INVITE canceled by the peer, including
+// errors wrapped while writing the final response.
+func IsTransactionCanceled(err error) bool {
+	return errors.Is(err, sip.ErrTransactionCanceled)
+}
+
 // isBenignIncomingRespondError reports a respond error caused by the INVITE
-// server transaction already being gone (CANCEL or timeout won the race).
+// server transaction already being gone. A canceled INVITE is only safe
+// when rejecting a call, never when accepting it.
 func isBenignIncomingRespondError(err error) bool {
-	if err == nil {
+	if err == nil || IsTransactionCanceled(err) {
 		return false
 	}
 	errMsg := strings.ToLower(err.Error())
@@ -1065,14 +1061,6 @@ func (s *Server) rejectCall(sess *session.Session, reason string) error {
 	fmt.Printf("📴 [%s] Sending SIP reject to caller (reason=%s status=%d %s)\n", sess.ID, reason, code, reasonPhrase)
 
 	ctx := context.Background()
-	s.logEvent(&logstore.Event{
-		Timestamp: time.Now(),
-		SessionID: sess.ID,
-		Category:  "sip",
-		Name:      "sip_inbound_rejected",
-		Data:      map[string]interface{}{"reason": reason, "status": code},
-	})
-
 	var rejectRes *sip.Response
 	if req, ok := storedReq.(*sip.Request); ok && req != nil {
 		rejectRes = sip.NewResponseFromRequest(req, code, reasonPhrase, nil)
@@ -1080,22 +1068,33 @@ func (s *Server) rejectCall(sess *session.Session, reason string) error {
 		rejectRes = sip.NewResponse(code, reasonPhrase)
 	}
 	if err := tx.Respond(rejectRes); err != nil {
-		if isBenignIncomingRespondError(err) {
-			fmt.Printf("⚠️ [%s] Reject response warning: %v\n", sess.ID, err)
-			s.logEvent(&logstore.Event{
-				Timestamp: time.Now(),
-				SessionID: sess.ID,
-				Category:  "sip",
-				Name:      "sip_reject_send_warning",
-				Data: map[string]interface{}{
-					"reason": reason,
-					"status": code,
-					"error":  err.Error(),
-				},
-			})
-		} else {
+		// The PBX may CANCEL at exactly the ring deadline. sipgo has
+		// already handled that CANCEL and the INVITE's 487. The terminal
+		// action owner must still persist its decision before deletion.
+		if !IsTransactionCanceled(err) && !isBenignIncomingRespondError(err) {
 			return fmt.Errorf("failed to send reject response: %w", err)
 		}
+		fmt.Printf("⚠️ [%s] Reject response warning: %v\n", sess.ID, err)
+		s.logEvent(&logstore.Event{
+			Timestamp: time.Now(),
+			SessionID: sess.ID,
+			Category:  "sip",
+			Name:      "sip_reject_send_warning",
+			Data: map[string]interface{}{
+				"reason": reason,
+				"status": code,
+				"error":  err.Error(),
+			},
+		})
+	} else {
+		s.logEvent(&logstore.Event{
+			Timestamp: time.Now(),
+			SessionID: sess.ID,
+			Category:  "sip",
+			Name:      "sip_inbound_rejected",
+			Data:      map[string]interface{}{"reason": reason, "status": code},
+		})
+		fmt.Printf("✅ [%s] Incoming call rejected (%d %s)\n", sess.ID, code, reasonPhrase)
 	}
 
 	// Update session state
@@ -1106,7 +1105,6 @@ func (s *Server) rejectCall(sess *session.Session, reason string) error {
 	// Clear stored transaction
 	sess.ClearIncomingInvite()
 
-	fmt.Printf("✅ [%s] Incoming call rejected (%d %s)\n", sess.ID, code, reasonPhrase)
 	return nil
 }
 

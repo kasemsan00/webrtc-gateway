@@ -80,7 +80,7 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 		return
 	}
 	switch route {
-	case "", "direct", "relay", "pbx", "unknown":
+	case "", "direct", "relay", "pbx", "unknown", "failed", "nomedia", "detecting", "matched", "peer", "pbxsdp", "sdp", "pbxpeer", "proxy", "mixed", "partial", "conflict":
 	default:
 		s.respondError(w, 400, "Invalid media route")
 		return
@@ -99,22 +99,46 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 		CreatedBefore: createdBefore,
 	}
 
+	var live map[string]*sessionMedia
+	if s.sessionMgr != nil && route != "" && route != "unknown" && route != "nomedia" &&
+		route != "detecting" && sessionID == "" && state != "ended" && createdBefore == nil {
+		active := s.sessionMgr.ListSessions()
+		ids := make([]string, 0, len(active))
+		for _, call := range active {
+			ids = append(ids, call.ID)
+		}
+		live = s.activeSessionProfiles(r, ids)
+		if len(live) > 0 {
+			params.LiveRoutes = make(map[string]string, len(live))
+			for id, v := range live {
+				if v.kind != "" {
+					params.LiveRoutes[id] = v.kind
+				}
+			}
+		}
+	}
 	result, err := s.logStore.ListSessions(r.Context(), params)
 	if err != nil {
 		s.respondError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to list sessions: %v", err))
 		return
 	}
 
-	ids := make([]string, len(result.Items))
-	for i, sess := range result.Items {
-		ids[i] = sess.SessionID
+	ids := make([]string, 0, len(result.Items))
+	for _, sess := range result.Items {
+		if sess.EndedAt != nil || params.LiveRoutes[sess.SessionID] == "" {
+			ids = append(ids, sess.SessionID)
+		}
 	}
-	profiles := s.sessionProfiles(r, ids)
+	profiles := s.readSessionProfiles(r, ids, true)
 	items := make([]SessionHistoryResponse, 0, len(result.Items))
 	for _, sess := range result.Items {
+		media := profiles[sess.SessionID]
+		if sess.EndedAt == nil && params.LiveRoutes[sess.SessionID] != "" {
+			media = live[sess.SessionID]
+		}
 		items = append(items, SessionHistoryResponse{
 			ClientInfo: session.ClientInfoFromMeta(sess.Meta), Evidence: safeEvidence(sess.Meta),
-			Media:       profiles[sess.SessionID],
+			Media:       media,
 			SessionID:   sess.SessionID,
 			CreatedAt:   sess.CreatedAt.Format(time.RFC3339),
 			UpdatedAt:   sess.UpdatedAt.Format(time.RFC3339),
@@ -145,6 +169,7 @@ func (s *Server) handleListSessionHistory(w http.ResponseWriter, r *http.Request
 // live session facts. Internal metadata (including account keys and secrets)
 // is never returned through this API.
 type SessionOverviewResponse struct {
+	Media *sessionMedia `json:"media,omitempty"`
 	session.ClientInfo
 	Evidence        map[string]any `json:"evidence,omitempty"`
 	SessionID       string         `json:"sessionId"`
@@ -218,6 +243,7 @@ func (s *Server) handleGetSessionOverview(w http.ResponseWriter, r *http.Request
 		return
 	}
 	overview := overviewFromRecord(record)
+	overview.Media = s.sessionProfiles(r, []string{sessionID})[sessionID]
 	if s.sessionMgr != nil {
 		if active, ok := s.sessionMgr.GetSession(sessionID); ok {
 			seconds := s.sessionMgr.Bandwidth().LiveSeconds
@@ -498,6 +524,14 @@ type StatsResponse struct {
 	Data           map[string]interface{} `json:"data,omitempty"`
 }
 
+// Keep the original precision when comparing PLI and keyframe times.
+func statsTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.Format(time.RFC3339Nano)
+}
+
 // StatsListResponse represents a paginated list of stats
 type StatsListResponse struct {
 	Items    []StatsResponse `json:"items"`
@@ -542,8 +576,8 @@ func (s *Server) handleListSessionStats(w http.ResponseWriter, r *http.Request) 
 			SessionID:      st.SessionID,
 			PLISent:        st.PLISent,
 			PLIResponse:    st.PLIResponse,
-			LastPLISentAt:  formatOptionalTime(st.LastPLISentAt),
-			LastKeyframeAt: formatOptionalTime(st.LastKeyframeAt),
+			LastPLISentAt:  statsTime(st.LastPLISentAt),
+			LastKeyframeAt: statsTime(st.LastKeyframeAt),
 			AudioRTCPRR:    st.AudioRTCPRR,
 			AudioRTCPSR:    st.AudioRTCPSR,
 			VideoRTCPRR:    st.VideoRTCPRR,

@@ -384,7 +384,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	for i, sess := range sessions {
 		ids[i] = sess.ID
 	}
-	profiles := s.sessionProfiles(r, ids)
+	profiles := s.activeSessionProfiles(r, ids)
 	response := make([]SessionResponse, len(sessions))
 	for i, sess := range sessions {
 		direction, from, to, sipCallID := sess.GetCallInfo()

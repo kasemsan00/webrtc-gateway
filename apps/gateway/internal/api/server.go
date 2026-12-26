@@ -27,6 +27,7 @@ import (
 // Server represents the HTTP/WebSocket API server
 type Server struct {
 	liveWatch     watchRegistry
+	activeRoutes  activeRouteCache
 	wsHistory     []connectionRecord
 	MediaPolicies *policy.Cache
 	desktopLeases map[string]*desktopLease // protected by mu
@@ -406,6 +407,7 @@ func (s *Server) effectiveOfferICEHasTURN() bool {
 func (s *Server) Start(ctx context.Context) error {
 	s.startStatsCollector(ctx)
 	s.startBandwidth(ctx)
+	s.startRouteSummaries(ctx)
 	s.startChatImageStore(ctx)
 	router := s.newRouter()
 
@@ -513,6 +515,7 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dashboard", s.handleDashboard).Methods("GET", "OPTIONS")
 		api.HandleFunc("/health/details", s.handleDetailedHealth).Methods("GET", "OPTIONS")
 		api.HandleFunc("/dashboard/summary", s.handleDashboardSummary).Methods("GET", "OPTIONS")
+		api.HandleFunc("/media-inventory", s.handleInventory).Methods("GET", "PUT", "OPTIONS")
 		api.HandleFunc("/sip-servers", s.handleMedia).Methods("GET", "POST", "PUT", "OPTIONS")
 		api.HandleFunc("/sip-call-profile", s.handleCallProfile).Methods("GET", "OPTIONS")
 		api.HandleFunc("/config/bandwidth", s.handleBandwidth).Methods("GET", "PUT", "OPTIONS")

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	gosip "github.com/emiago/sipgo/sip"
+
 	"webrtc-sip-gateway/internal/config"
 	"webrtc-sip-gateway/internal/push"
 	"webrtc-sip-gateway/internal/session"
@@ -15,6 +17,7 @@ import (
 
 type incomingTestSIPCallMaker struct {
 	acceptCount     int
+	acceptErr       error
 	rejectCount     int
 	lastReject      string
 	rejectErr       error
@@ -40,6 +43,9 @@ func (s *incomingTestSIPCallMaker) CancelPendingCall(sess *session.Session) erro
 func (s *incomingTestSIPCallMaker) SendDTMF(sess *session.Session, digits string) error { return nil }
 func (s *incomingTestSIPCallMaker) AcceptCall(sess *session.Session) error {
 	s.acceptCount++
+	if s.acceptErr != nil {
+		return s.acceptErr
+	}
 	sess.SetSIPDialogState(
 		"local-tag",
 		"remote-tag",
@@ -264,6 +270,76 @@ func TestHandleWSAccept_FirstAcceptWins(t *testing.T) {
 
 	if sipMaker.acceptCount != 1 {
 		t.Fatalf("expected AcceptCall once, got %d", sipMaker.acceptCount)
+	}
+}
+
+func TestHandleWSAccept_FailedAnswerNeverAdvertisesActive(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reason string
+		same   bool
+	}{
+		{"cancel_during_accept", gosip.ErrTransactionCanceled, "caller_cancelled", true},
+		{"cancel_during_transfer", gosip.ErrTransactionCanceled, "caller_cancelled", false},
+		{"transport", errors.New("failed to send 200 OK"), "failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := newTestSessionManager()
+			incoming, err := mgr.CreateSession(config.TURNConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mgr.DeleteSession(incoming.ID)
+			incoming.SetState(session.StateIncoming)
+			incoming.SetCallInfo("inbound", "1001", "00025", "sip-cancel-accept")
+			incoming.SetSIPAuthContext("trunk", "", 7, "sip.example.test", "00025", "", 5060)
+			incoming.SetIncomingInvite("tx", "request", []byte("offer"), "1001", "00025")
+			call := incoming
+			if !tc.same {
+				call, err = mgr.CreateSession(config.TURNConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.DeleteSession(call.ID)
+			}
+			maker := &incomingTestSIPCallMaker{acceptErr: tc.err}
+			srv := NewServer(config.APIConfig{}, config.TURNConfig{}, config.GatewayConfig{}, config.TranslatorConfig{}, mgr, maker, nil, nil, nil)
+			owner := &WSClient{sessionID: call.ID, trunkResolved: true, resolvedTrunkID: 7, send: make(chan []byte, 8)}
+			other := &WSClient{sessionID: "another", trunkResolved: true, resolvedTrunkID: 7, send: make(chan []byte, 8)}
+			for _, cl := range []*WSClient{owner, other} {
+				srv.wsConnections[cl] = struct{}{}
+				srv.markPendingIncoming(cl, incoming.ID)
+			}
+			srv.handleWSAccept(owner, WSMessage{Type: "accept", SessionID: incoming.ID})
+			for _, cl := range []*WSClient{owner, other} {
+				var ended, cancel bool
+				for _, msg := range readWSMessages(t, cl.send) {
+					switch {
+					case msg.Type == "cancel" && msg.SessionID == incoming.ID && msg.Reason == tc.reason:
+						cancel = true
+					case msg.Type == "state" && msg.State == "ended" && msg.SessionID == call.ID:
+						ended = true
+					default:
+						t.Fatalf("unexpected message: %+v", msg)
+					}
+				}
+				if !cancel || ended != (cl == owner) || len(cl.pendingIncoming) != 0 {
+					t.Fatalf("owner=%t cancel=%t ended=%t pending=%d", cl == owner, cancel, ended, len(cl.pendingIncoming))
+				}
+			}
+			if maker.acceptCount != 1 || maker.restartPLICount != 0 || srv.clientOwnsSession(owner, call.ID) {
+				t.Fatal("failed answer retained a live owner or triggered PLI")
+			}
+			for _, sess := range []*session.Session{incoming, call} {
+				if _, found := mgr.GetSession(sess.ID); found || !sess.AnsweredAt().IsZero() || sess.GetState() != session.StateEnded {
+					t.Fatal("failed answer retained an active session")
+				}
+				if tx, _, _, _, _ := sess.GetIncomingInvite(); tx != nil {
+					t.Fatal("stale INVITE retained")
+				}
+			}
+		})
 	}
 }
 
@@ -2047,5 +2123,29 @@ func TestNotifyIncomingCall_IdentityGroupFansOutToAgentAndDevice(t *testing.T) {
 	}
 	if len(deviceMsgs) != 1 || deviceMsgs[0].Type != "incoming" {
 		t.Fatalf("expected device incoming, got %+v", deviceMsgs)
+	}
+}
+
+func TestRejectAndCloseIncomingPersistsTransportFailure(t *testing.T) {
+	mgr := newTestSessionManager()
+	sess, err := mgr.CreateSession(config.TURNConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.SetState(session.StateIncoming)
+	sess.SetCallInfo("inbound", "1001", "1002", "lost-tx")
+	if !sess.TryBeginIncomingTerminalAction("timeout") {
+		t.Fatal("timeout claim failed")
+	}
+	sess.SetDecision("no_answer")
+	store := &snapshotTestStore{}
+	maker := &incomingTestSIPCallMaker{rejectErr: errors.New("transport closed")}
+	srv := &Server{sessionMgr: mgr, sipMaker: maker, logStore: store}
+	srv.rejectAndCloseIncoming(sess, "no_answer")
+	if _, ok := mgr.GetSession(sess.ID); ok {
+		t.Fatal("expired call still present")
+	}
+	if maker.rejectCount != 1 || store.upsertCount != 1 || store.last.EndedAt == nil || store.last.EndReason != "sip_reject_failed" || store.last.Meta["decision"] != "no_answer" {
+		t.Fatalf("lost local decision after failed reject: calls=%d writes=%d record=%+v", maker.rejectCount, store.upsertCount, store.last)
 	}
 }

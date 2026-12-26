@@ -118,7 +118,7 @@ export function RTPPathPanel({
               ? 'Direct PBX (Asterisk)'
               : point.route === 'direct'
                 ? 'Direct RTP'
-                : 'Route unknown'}{' '}
+                : 'No route report'}{' '}
           · SIP {down ? 'source' : 'target'}{' '}
           <code className="text-foreground break-all">{point.peer || '—'}</code>{' '}
           <MetricHelp name="SIP peer" />

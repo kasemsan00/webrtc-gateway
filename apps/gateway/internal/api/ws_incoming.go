@@ -113,14 +113,24 @@ func (s *Server) rejectIncomingSession(sessionID, statusReason, source string) {
 		statusCode = 480
 	}
 	s.logTerminalAction(sess, source, statusCode, statusReason, "gateway")
+	s.rejectAndCloseIncoming(sess, statusReason)
+}
+
+// Only for terminal paths which always remove the pending call. The SIP
+// layer normally saves the final snapshot. If the transport failed, save
+// the local decision before deleting the session and keep the error visible.
+func (s *Server) rejectAndCloseIncoming(sess *session.Session, reason string) {
 	if s.sipMaker != nil {
-		if err := s.sipMaker.RejectCall(sess, statusReason); err != nil {
-			log.Printf("⚠️ Failed to reject incoming session %s reason=%s: %v", sessionID, statusReason, err)
+		if err := s.sipMaker.RejectCall(sess, reason); err != nil {
+			log.Printf("⚠️ Failed to reject incoming session %s reason=%s: %v", sess.ID, reason, err)
 		}
-	} else {
-		sess.UpdateState(session.StateEnded)
 	}
-	s.sessionMgr.DeleteSession(sessionID)
+	if sess.GetState() != session.StateEnded {
+		sess.UpdateState(session.StateEnded)
+		s.logSessionSnapshot(context.Background(), sess, "sip_reject_failed")
+		sess.ClearIncomingInvite()
+	}
+	s.sessionMgr.DeleteSession(sess.ID)
 }
 
 func (s *Server) incomingTargetTrunkIDs(trunkID int64) map[int64]struct{} {
@@ -489,14 +499,7 @@ func (s *Server) startIncomingRingTimeout(sessionID string, trunkID int64) {
 		if trunkID > 0 {
 			s.NotifyIncomingCancel(sessionID, trunkID, "no_answer")
 		}
-		if s.sipMaker != nil {
-			if err := s.sipMaker.RejectCall(sess, "no_answer"); err != nil {
-				log.Printf("⚠️ Failed to reject incoming timeout session %s: %v", sessionID, err)
-			}
-		} else {
-			sess.UpdateState(session.StateEnded)
-		}
-		s.sessionMgr.DeleteSession(sessionID)
+		s.rejectAndCloseIncoming(sess, "no_answer")
 	}()
 }
 
@@ -740,7 +743,7 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 		return
 	}
 
-	if !incomingSess.TryBeginTerminalAction("accept") {
+	if !incomingSess.TryBeginIncomingTerminalAction("accept") {
 		if s.incomingClaimedByOther(incomingSess, client) {
 			s.sendIncomingAnsweredElsewhere(client, msg.SessionID)
 			return
@@ -801,70 +804,87 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 		s.notifyWSClientChanged("updated", client)
 	}
 
-	// Accept the incoming call
-	acceptError := false
-	if s.sipMaker != nil {
-		if err := s.sipMaker.AcceptCall(callSession); err != nil {
-			log.Printf("⚠️ AcceptCall error (call may still work via retransmission): %v", err)
-			// Don't return - the call might still work
-			// The 200 OK might have been sent despite the error (e.g., "transaction terminated")
-			// We'll still send the state update so browser knows the correct session ID
-			acceptError = true
-		}
-	}
-
-	// Record session directory for cross-instance resume (async when supported).
-	s.upsertSessionDirectory(ctx, callSession.ID)
-
-	// Delete the old incoming session (even if AcceptCall reported error, call may work)
-	// webrtcSess is non-nil here (early return above if missing).
-	if incomingSessionID != webrtcSess.ID {
-		log.Printf("🗑️ Deleting old incoming session: %s", incomingSessionID)
-		s.sessionMgr.DeleteSession(incomingSessionID)
-	}
-
-	// ALWAYS send state update with the CORRECT session ID
-	// This ensures browser uses the right session for hangup
-	response := WSMessage{
-		Type:      "state",
-		SessionID: callSession.ID,
-		State:     "active", // Assume active - dialog state will be set from ACK
-	}
-	s.sendWSMessage(client, response)
-
-	if acceptError {
-		log.Printf("⚠️ Call accepted with warning, using session: %s (dialog state will be set from ACK)", callSession.ID)
-		s.logEvent(&logstore.Event{
-			Timestamp: time.Now(),
-			SessionID: callSession.ID,
-			Category:  "ws",
-			Name:      "ws_incoming_action_result",
-			Data: map[string]interface{}{
-				"incomingAction": "sending_accept",
-				"result":         "accepted_with_warning",
-				"sessionId":      callSession.ID,
-			},
-		})
-	} else {
-		log.Printf("✅ Call accepted, using session: %s", callSession.ID)
-		s.logEvent(&logstore.Event{
-			Timestamp: time.Now(),
-			SessionID: callSession.ID,
-			Category:  "ws",
-			Name:      "ws_incoming_action_result",
-			Data: map[string]interface{}{
-				"incomingAction": "sending_accept",
-				"result":         "accepted",
-				"sessionId":      callSession.ID,
-			},
-		})
-	}
-	callSession.ClearTerminalAction()
 	if trunkID <= 0 {
 		trunkID = client.resolvedTrunkID
 	}
+	// The SIP layer already handles non-fatal retransmission warnings.
+	// A failed answer must never signal "active" or "answered_elsewhere".
+	var acceptErr error
+	if s.sipMaker == nil {
+		acceptErr = fmt.Errorf("SIP service unavailable")
+	} else {
+		acceptErr = s.sipMaker.AcceptCall(callSession)
+	}
+	if acceptErr != nil {
+		s.finishFailedIncomingAccept(client, incomingSess, callSession, trunkID, acceptErr)
+		return
+	}
+
+	s.upsertSessionDirectory(ctx, callSession.ID)
+	if incomingSessionID != callSession.ID {
+		s.sessionMgr.DeleteSession(incomingSessionID)
+	}
+	s.sendWSMessage(client, WSMessage{
+		Type: "state", SessionID: callSession.ID, State: string(session.StateActive),
+	})
+	s.logEvent(&logstore.Event{
+		Timestamp: time.Now(),
+		SessionID: callSession.ID,
+		Category:  "ws",
+		Name:      "ws_incoming_action_result",
+		Data: map[string]interface{}{
+			"incomingAction": "sending_accept",
+			"result":         "accepted",
+			"sessionId":      callSession.ID,
+		},
+	})
+	callSession.ClearTerminalAction()
 	s.notifyIncomingAnsweredElsewhere(incomingSessionID, trunkID, client)
 	s.kickBridgedCallerUplinkOnAccept(callSession)
+}
+
+// finishFailedIncomingAccept owns cleanup once "accept" has won the
+// terminal guard. The CANCEL callback cannot claim the same INVITE.
+func (s *Server) finishFailedIncomingAccept(client *WSClient, incoming, call *session.Session, trunkID int64, err error) {
+	reason, endReason := "failed", "sip_accept_failed"
+	if sip.IsTransactionCanceled(err) {
+		reason, endReason = "caller_cancelled", "sip_cancel_received"
+	}
+	log.Printf("[Accept] session=%s reason=%s: %v", call.ID, reason, err)
+	s.logEvent(&logstore.Event{
+		Timestamp: time.Now(),
+		SessionID: call.ID,
+		Category:  "ws",
+		Name:      "ws_incoming_action_result",
+		Data: map[string]interface{}{
+			"incomingAction": "sending_accept",
+			"result":         "failed",
+			"reason":         reason,
+			"sessionId":      call.ID,
+		},
+	})
+	end := func(sess *session.Session) {
+		sess.SetDecision(reason)
+		if reason == "failed" {
+			sess.SetEndReason(reason)
+		}
+		sess.UpdateState(session.StateEnded)
+		sess.ClearIncomingInvite()
+		s.logSessionSnapshot(context.Background(), sess, endReason)
+	}
+	if incoming.ID != call.ID {
+		end(incoming)
+	}
+	end(call)
+	s.NotifyIncomingCancel(incoming.ID, trunkID, reason)
+	s.sendWSMessage(client, WSMessage{Type: "state", SessionID: call.ID, State: string(session.StateEnded)})
+	s.unbindClientSession(client, call.ID)
+	// The transferred session owns the same account reference.
+	s.releaseSessionAccount(call)
+	if incoming.ID != call.ID {
+		s.sessionMgr.DeleteSession(incoming.ID)
+	}
+	s.sessionMgr.DeleteSession(call.ID)
 }
 
 type periodicPLIRestarter interface {
@@ -989,7 +1009,7 @@ func (s *Server) handleWSReject(client *WSClient, msg WSMessage) {
 				return
 			}
 		} else {
-			log.Printf("✅ [Reject] SIP reject sent successfully (session=%s, reason=%s, source=%s)", msg.SessionID, reason, reasonSource)
+			log.Printf("✅ [Reject] Incoming rejection completed (session=%s, reason=%s, source=%s)", msg.SessionID, reason, reasonSource)
 			s.logEvent(&logstore.Event{
 				Timestamp: time.Now(),
 				SessionID: sess.ID,

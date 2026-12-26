@@ -52,6 +52,11 @@ type mediaPath struct {
 	next       atomic.Int64
 	interval   atomic.Int64
 	disabled   bool
+	// Only touched by the periodic sampler and terminal log snapshots.
+	// Packet processing and live viewers never acquire this lock.
+	sampleMu           sync.Mutex
+	lastPeer, lastDest [2]string
+	finalized          bool
 }
 type PathSnapshot struct {
 	RX          [4][7]uint64   `json:"rx"`
@@ -233,7 +238,9 @@ func (s *Session) notePathReports(i int, reps []rtcp.ReceptionReport, ssrc, hz u
 	}
 	for _, r := range reps {
 		if r.SSRC == ssrc {
-			s.path.reports[i].Store(&pathRR{time.Now(), float64(r.FractionLost) * 100 / 256, float64(r.Jitter) * 1000 / float64(hz)})
+			now := time.Now()
+			loss, jitter := float64(r.FractionLost)*100/256, float64(r.Jitter)*1000/float64(hz)
+			s.path.reports[i].Store(&pathRR{now, loss, jitter})
 			return
 		}
 	}
@@ -272,9 +279,42 @@ func (s *Session) SamplePath(now time.Time, step time.Duration) *PathSnapshot {
 	if step <= 0 || p.disabled || (p.interval.Load() == step.Milliseconds() && now.UnixMilli() < p.next.Load()) {
 		return nil
 	}
+	p.sampleMu.Lock()
+	defer p.sampleMu.Unlock()
+	if p.finalized {
+		return nil
+	}
 	p.interval.Store(step.Milliseconds())
 	p.next.Store(now.Add(step - 50*time.Millisecond).UnixMilli())
-	return s.readPath(now, step, true)
+	out := s.readPath(now, step, true)
+	if out != nil {
+		p.lastPeer, p.lastDest = out.Peer, out.Destination
+	}
+	return out
+}
+
+// FinalPath preserves a first or changed SIP endpoint between periodic samples.
+// A concurrent BYE and WS hangup must not enqueue the same terminal observation.
+func (s *Session) FinalPath(now time.Time) *PathSnapshot {
+	if !s.PathEnabled() {
+		return nil
+	}
+	p := &s.path
+	p.sampleMu.Lock()
+	defer p.sampleMu.Unlock()
+	if p.finalized {
+		return nil
+	}
+	p.finalized = true
+	step := time.Duration(p.interval.Load()) * time.Millisecond
+	if step <= 0 {
+		step = max(time.Millisecond, now.Sub(s.CreatedAt))
+	}
+	out := s.readPath(now, step, false)
+	if out == nil || (out.Peer == p.lastPeer && out.Destination == p.lastDest) {
+		return nil
+	}
+	return out
 }
 
 // A viewer must never advance the persistent sampler or clear interval peaks.

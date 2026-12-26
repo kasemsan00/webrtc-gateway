@@ -115,7 +115,24 @@ func (s *Server) recordProfile(sess *session.Session, body string, sent *sip.Req
 	} else if rule.Routing == "pbx" {
 		d.Requested = "direct PBX"
 	}
-	for _, line := range strings.Split(body, "\n") {
+	d.Audio, d.Video = sipMediaProfiles(body)
+	if k2VideoRouting(d) {
+		sess.EnableK2VideoRecovery()
+	}
+	if d.Actual == "direct" && d.Video == "RTP/AVP" && primaryVideoMux(body) {
+		sess.UseDirectAVPMux()
+	}
+	sess.SetPathRoute(d.Actual, d.Requested)
+	s.MediaPolicies.Record(d)
+}
+
+// Limit profile evidence to the first audio/video m-lines. Never store the
+// SDP, addresses or arbitrary transport strings in the event.
+func sipMediaProfiles(body string) (audio, video string) {
+	for line := range strings.Lines(body) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "m=") {
+			continue
+		}
 		fields := strings.Fields(line)
 		if len(fields) < 3 {
 			continue
@@ -127,21 +144,37 @@ func (s *Server) recordProfile(sess *session.Session, body string, sent *sip.Req
 		if fields[1] == "0" {
 			v = "Rejected"
 		}
-		if fields[0] == "m=audio" && d.Audio == "" {
-			d.Audio = v
+		if fields[0] == "m=audio" && audio == "" {
+			audio = v
 		}
-		if fields[0] == "m=video" && d.Video == "" {
-			d.Video = v
+		if fields[0] == "m=video" && video == "" {
+			video = v
 		}
 	}
-	if k2VideoRouting(d) {
-		sess.EnableK2VideoRecovery()
+	return audio, video
+}
+
+// A rejected offer has no negotiated profile or confirmed media route.
+// Describe what this INVITE actually sent, even if a policy changed in flight.
+func inviteFailureData(status int, reason string, req *sip.Request) map[string]any {
+	data := map[string]any{"reason": reason}
+	if req == nil || inviteFailureEvent(status) != "sip_sdp_negotiation_failed" {
+		return data
 	}
-	if d.Actual == "direct" && d.Video == "RTP/AVP" && primaryVideoMux(body) {
-		sess.UseDirectAVPMux()
+	audio, video := sipMediaProfiles(string(req.Body()))
+	if audio != "" {
+		data["offeredAudioProfile"] = audio
 	}
-	sess.SetPathRoute(d.Actual, d.Requested)
-	s.MediaPolicies.Record(d)
+	if video != "" {
+		data["offeredVideoProfile"] = video
+	}
+	if h := req.GetHeader("X-K2-Media-Route"); h != nil {
+		switch v := h.Value(); v {
+		case "auto", "relay", "inherit":
+			data["requestedMediaRoute"] = v
+		}
+	}
+	return data
 }
 
 // The PBX leg can send browser RTX into the same bridge as a K2 leg.

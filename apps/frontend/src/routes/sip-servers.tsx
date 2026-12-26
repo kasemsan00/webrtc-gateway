@@ -1,9 +1,11 @@
-import { MediaRouteHelp } from '@/components/MediaRoute'
 import { createFileRoute } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
+import { MediaRouteHelp } from '@/components/MediaRoute'
 import Header from '@/components/Header'
 import { routeHead } from '@/lib/navigation'
+import { MediaInventory } from '@/components/MediaInventory'
 import { fetchJson, resolveGatewayApiBaseUrl } from '@/lib/http-client'
+
 export const Route = createFileRoute('/sip-servers')({
   head: routeHead('SIP Servers'),
   component: Servers,
@@ -31,15 +33,17 @@ type Server = Endpoint & {
   Counts: Record<string, number>
 }
 type State = {
-  servers: Server[]
-  history: (Endpoint & {
-    Revision: number
-    PreviousRoute: string
-    Previous: string
-    Actor: string
-    Changed: string
-  })[]
-  nodes: { Node: string; Revision: number; Seen: string }[]
+  servers: Array<Server>
+  history?: Array<
+    Endpoint & {
+      Revision: number
+      PreviousRoute: string
+      Previous: string
+      Actor: string
+      Changed: string
+    }
+  >
+  nodes?: Array<{ Node: string; Revision: number; Seen: string }>
   forced: boolean
   revision: number
 }
@@ -279,6 +283,7 @@ function Servers() {
           RTCP feedback for compatible peers. Registration reflects the last
           database update. Incoming answers follow the remote offer.
         </p>
+        <MediaInventory />
         <h2 className="font-semibold">Gateway sync · revision {revision}</h2>
         {(data?.nodes ?? []).map((n) => (
           <p key={n.Node} className="font-mono text-xs">

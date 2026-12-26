@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"webrtc-sip-gateway/internal/callstats"
 	"webrtc-sip-gateway/internal/logstore"
 	"webrtc-sip-gateway/internal/session"
 	"webrtc-sip-gateway/internal/sip"
@@ -92,6 +93,7 @@ func (s *Server) logSessionSnapshot(ctx context.Context, sess *session.Session, 
 	if snap.State == session.StateEnded {
 		ended := time.Now()
 		endedAt = &ended
+		callstats.Record(s.logStore, sess, ended, 0, true)
 	}
 
 	if endReason == "" && snap.State == session.StateEnded {

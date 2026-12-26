@@ -1,7 +1,7 @@
-import { issues } from '@/features/incidents/model'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { routeReason } from './media-route-reason'
+import { issues } from '@/features/incidents/model'
 import {
   Popover,
   PopoverContent,
@@ -9,7 +9,25 @@ import {
 } from '@/components/ui/popover'
 import { fetchActiveSessions } from '@/features/active-sessions/services/active-sessions-api'
 
+type Track = {
+  route: Route
+  confidence: string
+  name?: string
+  sdp?: string
+  src?: string
+  dst?: string
+  same?: boolean
+}
 export type Profile = {
+  evidence?: {
+    route: Route
+    confidence?: string
+    code?: string
+    audio?: Track
+    video?: Track
+    asterisk?: boolean
+    retained?: boolean
+  }
   Configured: string
   Audio: string
   Video: string
@@ -24,6 +42,18 @@ const routes = {
   ],
   relay: ['RTPengine', 'bg-amber-500/10 text-amber-800 dark:text-amber-400'],
   pbx: ['Direct PBX', 'bg-blue-500/10 text-blue-700 dark:text-blue-400'],
+  failed: ['SDP failed', 'bg-rose-500/10 text-foreground'],
+  nomedia: ['No media evidence', 'bg-sky-500/10 text-foreground'],
+  detecting: ['Detecting', 'bg-sky-500/10 text-foreground'],
+  matched: ['RTP matches SDP', 'bg-sky-500/10 text-foreground'],
+  peer: ['RTP endpoint', 'bg-sky-500/10 text-foreground'],
+  pbxsdp: ['Asterisk SDP', 'bg-sky-500/10 text-foreground'],
+  sdp: ['SDP only', 'bg-sky-500/10 text-foreground'],
+  pbxpeer: ['PBX endpoint', 'bg-sky-500/10 text-foreground'],
+  proxy: ['Other relay', 'bg-sky-500/10 text-foreground'],
+  mixed: ['Mixed routes', 'bg-sky-500/10 text-foreground'],
+  partial: ['Partial evidence', 'bg-sky-500/10 text-foreground'],
+  conflict: ['Conflict', 'bg-rose-500/10 text-foreground'],
   unknown: ['Unknown', 'bg-muted text-muted-foreground'],
 } as const
 type Route = keyof typeof routes
@@ -31,9 +61,25 @@ const keys = Object.keys(routes) as Array<Route>
 const meanings: Record<Route, string> = {
   direct:
     'SIP ผ่าน Kamailio แต่สื่อวิ่งตรงระหว่าง Gateway กับ Asterisk จึงไม่ผ่าน RTPengine',
-  pbx: 'ตั้งค่า Gateway ให้เชื่อม Asterisk โดยตรง ในระบบนี้สื่อไม่ผ่าน RTPengine',
-  relay: 'Kamailio เลือกให้สื่อผ่าน RTPengine',
+  pbx: 'ตั้งค่า Gateway ให้เชื่อม Asterisk โดยตรง ตรวจสอบระดับความมั่นใจก่อนสรุปเส้นทางจริง',
+  relay: 'พบรายงาน RTPengine หรือปลายทางตรงกับทะเบียน RTPengine',
+  failed: 'เจรจา SDP ล้มเหลว ดูรหัส SIP และเหตุผลจบสาย',
+  nomedia: 'สายจบด้วยข้อผิดพลาดและไม่มีหลักฐานสื่อที่เก็บไว้',
+  detecting: 'สายยังทำงานอยู่ รอข้อมูล SDP หรือ RTP',
+  matched:
+    'พบ IP และพอร์ต RTP ตรงกับ SDP ตรวจสอบขารับและส่งแยกกัน ยังสรุปการผ่าน Relay ไม่ได้',
+  peer: 'พบปลายทาง RTP แต่ยังระบุบทบาทไม่ได้',
+  pbxsdp: 'SDP ระบุชื่อ Asterisk แต่ไม่มีข้อมูล RTP ยืนยัน',
+  sdp: 'พบเฉพาะปลายทางใน SDP',
+  pbxpeer: 'ตรงกับ IP และช่วงพอร์ต PBX ในทะเบียน',
+  proxy: 'ตรงกับช่วงพอร์ตตัวกลางอื่นในทะเบียน',
+  mixed: 'เสียงและภาพมีบทบาทปลายทางต่างกัน',
+  partial: 'หลักฐานเสียงและภาพต่างกัน ดูแยกในรายละเอียด',
+  conflict: 'รายงานเส้นทางหรือบทบาทของปลายทางขัดกัน ตรวจสอบทะเบียนและ NAT',
   unknown: 'ข้อมูลไม่เพียงพอที่จะระบุว่าสื่อผ่าน RTPengine หรือไม่',
+}
+export function routeLabel(k: Route) {
+  return routes[k][0]
 }
 export function MediaRouteHelp() {
   return (
@@ -59,7 +105,7 @@ export function MediaRouteHelp() {
       >
         <h3 className="font-semibold">Media Route · เส้นทางเสียงและวิดีโอ</h3>
         <dl lang="th" className="divide-y">
-          {(['direct', 'pbx', 'relay', 'unknown'] as const).map((k) => (
+          {keys.map((k) => (
             <div
               key={k}
               className="grid grid-cols-[6.25rem_1fr] items-start gap-2 py-2 last:pb-0"
@@ -87,6 +133,7 @@ export function MediaRouteHelp() {
   )
 }
 export function routeKey(m?: Profile): Route {
+  if (m?.evidence && keys.includes(m.evidence.route)) return m.evidence.route
   if (m?.Actual === 'direct' || m?.Actual === 'relay') return m.Actual
   return m?.Requested === 'direct PBX' ? 'pbx' : 'unknown'
 }
@@ -118,9 +165,12 @@ export function RouteCell({ media: m }: { media?: Profile }) {
       </span>
       <div className="text-[11px] text-muted-foreground">
         {m?.Configured && m.Configured + ' · '}
-        {key === 'pbx'
-          ? 'Configured'
-          : (reason?.[0] ?? (key === 'unknown' ? 'No report' : ''))}
+        {m?.evidence?.code && 'SIP ' + m.evidence.code + ' · '}
+        {m?.evidence?.confidence
+          ? [m.evidence.confidence, reason?.[0]].filter(Boolean).join(' · ')
+          : key === 'pbx'
+            ? 'Configured'
+            : (reason?.[0] ?? (key === 'unknown' ? 'No report' : ''))}
       </div>
     </div>
   )
@@ -163,7 +213,10 @@ export function LiveRoutes() {
       try {
         if (document.hidden) return
         const sessions = await fetchActiveSessions()
-        const totals = { direct: 0, relay: 0, pbx: 0, unknown: 0 }
+        const totals = Object.fromEntries(keys.map((k) => [k, 0])) as Record<
+          Route,
+          number
+        >
         for (const s of sessions) totals[routeKey(s.media)]++
         if (!done) {
           set(totals)
@@ -201,20 +254,25 @@ export function LiveRoutes() {
         </span>
       </div>
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-        {keys.map((k) => (
-          <div
-            key={k}
-            className={
-              'flex items-center justify-between rounded-md px-3 py-2 text-xs font-medium ' +
-              routes[k][1]
-            }
-          >
-            {routes[k][0]}
-            <strong className="text-lg tabular-nums">
-              {counts?.[k] ?? '—'}
-            </strong>
-          </div>
-        ))}
+        {keys
+          .filter(
+            (k) =>
+              ['direct', 'pbx', 'relay', 'unknown'].includes(k) || counts?.[k],
+          )
+          .map((k) => (
+            <div
+              key={k}
+              className={
+                'flex items-center justify-between rounded-md px-3 py-2 text-xs font-medium ' +
+                routes[k][1]
+              }
+            >
+              {routes[k][0]}
+              <strong className="text-lg tabular-nums">
+                {counts?.[k] ?? '—'}
+              </strong>
+            </div>
+          ))}
       </div>
       {counts && (
         <div className="mt-3 flex max-h-36 flex-wrap items-center gap-3 overflow-auto text-xs">

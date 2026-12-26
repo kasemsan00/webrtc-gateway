@@ -1128,10 +1128,32 @@ func buildListSessionsQueries(params SessionListParams) (countSQL, dataSQL strin
 	case "any":
 		where += " AND " + issueSQL
 	}
+	source := "call_sessions"
 	if params.MediaRoute != "" {
-		where += fmt.Sprintf(" AND COALESCE((SELECT CASE WHEN p.actual IN ('direct','relay') THEN p.actual WHEN p.requested='direct PBX' THEN 'pbx' ELSE 'unknown' END FROM sip_call_profiles p WHERE p.session_id=cs.session_id),'unknown')=$%d", argIdx)
-		args = append(args, params.MediaRoute)
-		argIdx++
+		source = "k2_route_listing"
+		// Missing evidence is Detecting on a live call. Restrict pending rows
+		// before parsing SDP so a busy gateway pays nothing for live calls
+		// when filtering the history of unresolved or failed attempts.
+		guard := ""
+		switch params.MediaRoute {
+		case "unknown", "nomedia":
+			guard = "cs.ended_at IS NOT NULL AND "
+		case "detecting":
+			guard = "cs.ended_at IS NULL AND "
+		}
+		if len(params.LiveRoutes) > 0 && guard == "" {
+			// The ended arm retains its indexed equality. Share one local snapshot
+			// across both queries. Do not let a cached result override a closed call.
+			source = fmt.Sprintf(`(SELECT * FROM k2_route_listing WHERE ended_at IS NOT NULL AND filter_route=$%[1]d
+     UNION ALL SELECT * FROM k2_route_listing WHERE ended_at IS NULL AND media_rev=0
+      AND COALESCE($%[2]d::jsonb->>session_id,filter_route)=$%[1]d)`, argIdx, argIdx+1)
+			args = append(args, params.MediaRoute, params.LiveRoutes)
+			argIdx += 2
+		} else {
+			where += fmt.Sprintf(" AND "+guard+"cs.filter_route=$%d", argIdx)
+			args = append(args, params.MediaRoute)
+			argIdx++
+		}
 	}
 	if params.SessionID != "" {
 		where += fmt.Sprintf(" AND cs.session_id = $%d", argIdx)
@@ -1181,11 +1203,11 @@ func buildListSessionsQueries(params SessionListParams) (countSQL, dataSQL strin
 	if params.Search != "" {
 		countSQL = `
 		SELECT COUNT(*)
-		FROM call_sessions cs` + trunkJoin + where
+		FROM ` + source + ` cs` + trunkJoin + where
 	} else {
 		countSQL = `
 		SELECT COUNT(*)
-		FROM call_sessions cs
+		FROM ` + source + ` cs
 		` + where
 	}
 	countArgs = append([]interface{}{}, args...)
@@ -1199,7 +1221,7 @@ func buildListSessionsQueries(params SessionListParams) (countSQL, dataSQL strin
 		       cs.sip_opus_pt, COALESCE(cs.audio_profile,''), COALESCE(cs.video_profile,''), COALESCE(cs.video_rejected, false),
 		       COALESCE(cs.auth_mode,''), cs.trunk_id, COALESCE(cs.trunk_name,''), COALESCE(cs.sip_username,''),
 		       COALESCE(NULLIF(cs.meta,'null'::jsonb),'{}'::jsonb) || jsonb_build_object('outcome',`+outcomeSQL+`)
-		FROM call_sessions cs%s%s
+		FROM `+source+` cs%s%s
 		ORDER BY cs.created_at DESC,cs.session_id
 		LIMIT $%d OFFSET $%d
 	`, trunkJoin, where, argIdx, argIdx+1)

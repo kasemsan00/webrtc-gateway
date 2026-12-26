@@ -1,4 +1,5 @@
 import { RiQuestionLine } from '@remixicon/react'
+import { RttGuide } from './ice-rtt'
 import {
   Popover,
   PopoverContent,
@@ -74,12 +75,16 @@ export function MetricHelp({ name }: { name: string }) {
         aria-label={name}
         side="top"
         collisionPadding={12}
-        className="z-[120] w-80 max-w-[calc(100vw-2rem)] gap-1.5"
+        className="z-[120] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto w-80 max-w-[calc(100vw-2rem)] gap-1.5"
       >
         <strong>{name}</strong>
-        <p lang="th" className="text-sm leading-relaxed">
-          {hints[name]}
-        </p>
+        {name === 'ICE RTT' ? (
+          <RttGuide />
+        ) : (
+          <p lang="th" className="text-sm leading-relaxed">
+            {hints[name]}
+          </p>
+        )}
       </PopoverContent>
     </Popover>
   )

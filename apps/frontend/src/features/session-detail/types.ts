@@ -1,3 +1,4 @@
+import type { Profile } from '@/components/MediaRoute'
 import type { Evidence } from '@/features/incidents/model'
 import type { ClientInfo } from '@/components/ClientBadge'
 
@@ -82,6 +83,7 @@ export interface SessionStatsListResponse {
 }
 
 export interface SessionOverview extends ClientInfo {
+  media?: Profile
   evidence?: Evidence
   sessionId: string
   createdAt?: string

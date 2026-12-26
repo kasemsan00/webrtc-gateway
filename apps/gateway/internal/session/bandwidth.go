@@ -196,8 +196,15 @@ func (s *Session) paceVideo(size int) bool {
 	p := &s.pacing
 	rate := int(p.rate.Load())
 	now := time.Now()
-	if rate == 0 || now.UnixNano() > p.expires.Load() || !s.bandwidth.load().Pacing || s.ctx == nil {
+	if rate == 0 || now.UnixNano() > p.expires.Load() {
 		return true
+	}
+	// A nil store uses the default bandwidth policy.
+	if !s.bandwidth.load().Pacing || s.ctx == nil {
+		return true
+	}
+	if s.ctx.Err() != nil {
+		return false
 	}
 	wait := p.reserve(now, size, rate)
 	p.packets.Add(1)
@@ -208,7 +215,7 @@ func (s *Session) paceVideo(size int) bool {
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return true
+		return s.ctx.Err() == nil
 	case <-s.ctx.Done():
 		return false
 	}

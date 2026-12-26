@@ -59,14 +59,17 @@ func (s *Server) handleCallProfile(w http.ResponseWriter, r *http.Request) {
 	if !s.mediaAccess(w, r) {
 		return
 	}
-	var d policy.Detail
-	d.ID = r.URL.Query().Get("sessionId")
-	err := s.MediaPolicies.DB.QueryRow(r.Context(), "SELECT configured,audio,video,requested,actual,reason FROM sip_call_profiles WHERE session_id=$1", d.ID).Scan(&d.Configured, &d.Audio, &d.Video, &d.Requested, &d.Actual, &d.Reason)
-	if err != nil && err != pgx.ErrNoRows {
+	id := r.URL.Query().Get("sessionId")
+	rows := s.sessionProfiles(r, []string{id})
+	if rows == nil {
 		s.respondError(w, 503, "History unavailable")
 		return
 	}
-	s.respondJSON(w, 200, d)
+	if d := rows[id]; d != nil {
+		s.respondJSON(w, 200, d)
+		return
+	}
+	s.respondJSON(w, 200, policy.Detail{ID: id})
 }
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 	if !s.mediaAccess(w, r) {

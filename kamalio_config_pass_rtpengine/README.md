@@ -12,6 +12,25 @@ TCP และ UDP กำหนดการส่ง SIP เท่านั้น
 
 ทุกบัญชีใช้กฎเดียวกันตาม Media Routing ของ Gateway โดยไม่ต้องกำหนดรายชื่อผู้ใช้ใน Kamailio
 
+## Asterisk 22 PJSIP และ Direct RTP ที่มีทั้ง AVP กับ AVPF
+
+ใน K2 Auto ที่เลือก Direct RTP ให้ตรวจโปรไฟล์ของ offer ที่ส่งถึง Asterisk และ endpoint ที่ PJSIP เลือกจริง หาก endpoint บังคับ AVPF แล้วได้ข้อเสนอ AVP อาจได้ 488 ก่อนตกลง codec ตรวจ [วิธีพิสูจน์และผลโทรจริงบน dev-text](../docs/gateway/sip488-kamailio-2026-12-26/README.md) ก่อนเปลี่ยนค่า 488 เพียงอย่างเดียวบอกสาเหตุไม่ได้
+
+สำหรับขาที่รับ plain RTP จาก Kamailio ภายในที่เชื่อถือได้และต้องรองรับทั้งสองโปรไฟล์ ให้ตรวจ `pjsip show identify kamailio-identify` และ `pjsip show endpoint kamailio` ที่ dev-text ต้นทางจำกัดไว้ที่ 127.0.0.1 และใช้ media_encryption=no ค่า `use_avpf=yes` ยังคงเป็นค่าเริ่มต้นของ offer ที่ Asterisk สร้างเอง เพิ่ม `media_use_received_transport=yes` เฉพาะในส่วน endpoint `[kamailio](+)` ของ pjsip_custom.conf เพื่อให้ answer ตาม transport ของ offer ที่เข้ามา
+
+ตัวเลือกนี้เปลี่ยนการตรวจ media transport รวมถึงการตรวจความเข้ากันได้ด้าน encryption ในเส้นทางปกติ ใช้เฉพาะ endpoint ที่ประเมินข้อกำหนดการเข้ารหัสและต้นทางเรียบร้อย ห้ามนำตัวอย่างไปตั้งทั้งระบบหรือใช้เป็นค่าเริ่มต้นสำหรับ SRTP, WebRTC หรือ chan_sip ดู [เอกสาร PJSIP](https://docs.asterisk.org/Asterisk_22_Documentation/API_Documentation/Module_Configuration/res_pjsip/#media_use_received_transport) และ [ซอร์ส Asterisk 22.10.1](https://github.com/asterisk/asterisk/blob/22.10.1/res/res_pjsip_sdp_rtp.c#L1453-L1460)
+
+สคริปต์นี้สร้างไฟล์ใหม่สำหรับตรวจ diff รันจากโฟลเดอร์นี้ในพื้นที่ส่วนตัวที่มีสำเนาไฟล์ custom เดิม สคริปต์ตรวจเฉพาะข้อความในไฟล์ จึงยังต้องตรวจค่าที่มีผลจริงจาก Asterisk โดยเฉพาะ identify และการเข้ารหัส
+
+```sh
+umask 077
+python3 -B -m unittest test_pjsip_received_transport
+python3 -B pjsip_received_transport.py pjsip_custom.before pjsip_custom.proposed
+diff -u pjsip_custom.before pjsip_custom.proposed
+```
+
+ตรวจว่า diff เพิ่มเพียงบรรทัดดังกล่าว สำรองต้นฉบับอีกครั้งก่อนติดตั้ง คง inode เดิมหากใช้ single-file bind mount ตรวจเนื้อหาใน container ก่อน reload เมื่อไม่มีสาย ใช้ `module reload res_pjsip.so` ตรวจ effective endpoint ทั้งขา Kamailio และขา Agent ทดสอบ REGISTER ใหม่ จากนั้นตรวจ INVITE, 200, audio/video และ Media Route ของแต่ละขา หากต้องย้อน ให้ตรวจว่าต้นฉบับที่ใช้งานยังตรงกับไฟล์ที่เพิ่งติดตั้งแล้วคืนสำเนาและ reload ใหม่ การแก้เฉพาะ PJSIP นี้ไม่ต้อง restart Kamailio
+
 ## วิธีใช้บนเครื่องที่มี G44 แล้ว
 
 เปิด shell จากโฟลเดอร์ที่มี README ตรวจว่า `ROOT` ตรงกับ bind mount ของเครื่อง คำสั่งตรวจ syntax นี้ใช้ image ของ dev-text

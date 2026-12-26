@@ -1,0 +1,62 @@
+--- a/res/res_musiconhold.c
++++ b/res/res_musiconhold.c
+@@ -73,4 +73,5 @@
+ #include "asterisk/time.h"
+ #include "asterisk/poll-compat.h"
++#include "queue_video.h"
+ 
+ #define INITIAL_NUM_FILES   8
+@@ -128,4 +129,5 @@
+ 
+ struct moh_files_state {
++	struct queue_video wait_video;
+ 	/*! Holds a reference to the MOH class. */
+ 	struct mohclass *class;
+@@ -292,4 +294,5 @@
+ 
+ 	state = ast_channel_music_state(chan);
++	qv_stop(chan, &state->wait_video);
+ 
+ 	if (ast_channel_stream(chan)) {
+@@ -436,4 +439,5 @@
+ 	struct moh_files_state *state = ast_channel_music_state(chan);
+ 	struct ast_frame *f = NULL;
++	int check_video = state->wait_video.active;
+ 	int res = 0;
+ 
+@@ -467,4 +471,23 @@
+ 		}
+ 	}
++	/* An optional video write must never interrupt audio or the queue. */
++	if (check_video) {
++		struct qv_frame video = {0};
++		int ready;
++
++		ast_channel_lock(chan);
++		state = ast_channel_music_state(chan);
++		ready = state && state == data && qv_claim(chan, &state->wait_video, &video);
++		ast_channel_unlock(chan);
++		if (ready && qv_write(chan, &video) < 0) {
++			ast_channel_lock(chan);
++			state = ast_channel_music_state(chan);
++			if (state && state == data && state->wait_video.active) {
++				qv_stop(chan, &state->wait_video);
++				ast_log(LOG_WARNING, "Queue video unavailable on %s, continuing audio\n", ast_channel_name(chan));
++			}
++			ast_channel_unlock(chan);
++		}
++	}
+ 	return res;
+ }
+@@ -483,4 +506,5 @@
+ 			return NULL;
+ 		}
++		qv_stop(chan, &state->wait_video);
+ 		if (state->class) {
+ 			mohclass_unref(state->class, "Uh Oh. Restarting MOH with an active class");
+@@ -508,4 +532,5 @@
+ 	state->save_total = class->total_files;
+ 
++	qv_start(chan, &state->wait_video);
+ 	moh_post_start(chan, class->name);
+ 
