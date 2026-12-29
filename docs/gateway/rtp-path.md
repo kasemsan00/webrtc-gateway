@@ -35,7 +35,25 @@ In **Configuration → Video bandwidth → RTP path monitoring**, save the share
 | Sample every N ticks | 1 | 0 disables path samples. Values 1 to 60 multiply the existing DB_STATS_INTERVAL_MS tick, normally 5000 ms with a minimum of 1000 ms. |
 | Detail retention · days | 0 | 0 follows the parent statistics lifetime. Values 1 to 730 also expire older path details, including previously recorded details. |
 
-Monitoring requires database statistics. Linux overflow reporting is enabled at socket setup, so calls already active when monitoring is first enabled may lack this metric. For lower storage cost set the sample multiplier to 2 or 3. This reduces snapshot frequency and chart resolution while retaining packet accounting. A short call may have fewer than two samples.
+Monitoring requires database statistics. Linux overflow reporting is enabled at socket setup, so calls already active when monitoring is first enabled may lack this metric. For lower storage cost set the sample multiplier to 2 or 3. This reduces the full diagnostic snapshot frequency. The stored graph has its own interval. A short call may have fewer than two samples.
+
+### Graph history
+
+Apply Goose migration `202612290001_graph_history.sql` before starting the updated gateway. Open **Settings → Video bandwidth → Graph history** and save the shared policy. Existing policies inherit these defaults.
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| Graph interval · s | 1 | Record one point every 1 to 10 seconds, or set 0 to pause new points. Live SSE and full diagnostics keep their independent timers. |
+| Full resolution · days | 30 | Keep original points for this many days. |
+| Older points · s | 15 | Combine older samples into complete UTC time buckets. This interval must be at least as long as the graph interval. |
+| Total graph retention · days | 90 | Includes the full-resolution period. Set both day limits to 30 to expire data after 30 days without downsampling. |
+| Full diagnostics · days | 30 | Expire full call_stats records written after migration. Existing evidence and other tables keep their previous policies. |
+
+The graph sampler reads cumulative bytes and frames, ICE RTT, media gap flags and compressed path counters. Each tick writes one PostgreSQL COPY batch across sessions. A failed batch is logged and skipped. Path monitoring off also suppresses the path in graph history. Positive detail retention can remove the path sooner than the rest of a point.
+
+Every 30 seconds a bounded maintenance job expires records and combines older points. It keeps the last counters, timestamp and path gauges per bucket, sums the count of samples with gaps, and stores minimum, mean and maximum observed RTT. Rates use counter differences and elapsed time. Individual spikes in jitter or bitrate cannot be recovered after aggregation. Shortening retention affects existing managed records. Increasing it cannot undo cleanup.
+
+After hangup the two media charts read `GET /api/sessions/{sessionId}/graph` in descending pages of 1,000 points using an exclusive millisecond `before` cursor. Earlier and later windows show up to 4,000 points at once. Older calls without graph records fall back to the available diagnostic samples. Queue video and route analysis still use full diagnostics.
 
 The gateway keeps fixed per-session counters and bounded sequence masks. It stores no RTP payloads for this feature. The existing collector adds an optional rtpPath object to call_stats.data using the same write and query paths. The browser computes rates. There is no additional per-session timer or chart polling. A shorter retention period adds database work. Each enabled node attempts at most 2,000 expired rows per 30 seconds, skipping locked rows and removing only the rtpPath key. Expiry can lag under load. Treat stored media addresses as session diagnostics.
 
