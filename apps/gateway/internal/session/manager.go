@@ -15,6 +15,7 @@ type SIPKeyframeINFOSender func(sess *Session, reason string)
 
 // Manager manages multiple concurrent sessions
 type Manager struct {
+	flows           flowWindow
 	bandwidth       bandwidthStore
 	sessions        map[string]*Session
 	config          *config.Config
@@ -53,6 +54,7 @@ func (m *Manager) Close() error {
 	if m == nil {
 		return nil
 	}
+	m.flows.close()
 	m.mu.Lock()
 	mux := m.iceMux
 	m.iceMux = nil
@@ -213,6 +215,9 @@ func (m *Manager) DeleteSession(id string) {
 	}
 	delete(m.sessions, id)
 	m.mu.Unlock()
+
+	// Removal under m.mu makes this the sole rollup, even for concurrent BYEs.
+	m.flows.finish(session, time.Now())
 
 	// Signal all session goroutines to stop (calls cancel() internally)
 	session.SetState(StateEnded)

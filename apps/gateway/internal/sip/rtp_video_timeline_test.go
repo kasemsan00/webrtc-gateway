@@ -99,7 +99,7 @@ func newTimelineHarness(t *testing.T, sess *session.Session, now *time.Time) *ti
 	t.Helper()
 	h := &timelineHarness{}
 	h.n = session.NewH264AccessUnitNormalizer(session.H264AccessUnitNormalizerConfig{}, func(au session.NormalizedH264AccessUnit) {
-		result := writeNormalizedVideoAccessUnit(sess, au, *now, func([]byte) (int, error) { return 1, nil })
+		result := writeNormalizedVideoAccessUnit(sess, au, *now, func(b []byte) (int, error) { return len(b), nil })
 		if result.emitted {
 			h.aus = append(h.aus, au)
 		}

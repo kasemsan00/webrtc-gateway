@@ -442,6 +442,8 @@ func (s *Session) SetRemoteVideoSSRC(ssrc uint32) {
 // IMPORTANT: Call this when starting a new call on an existing session
 func (s *Session) ResetMediaState() {
 	s.queueVideo.Store(nil)
+	s.path.asteriskSDP.Store(nil)
+	s.path.route.Store(0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.MediaEpoch != ^uint64(0) {
@@ -467,6 +469,7 @@ func (s *Session) ResetMediaState() {
 	s.wakeFirstVideoLocked()
 	s.sipVideoDestReadyAt = time.Time{}
 	s.bridgedPeerAnsweredAt = time.Time{}
+	s.videoInfo = videoInfoState{}
 	s.PendingBrowserKeyframeRequest = false
 	s.PendingBrowserKeyframeRequestAt = time.Time{}
 	s.PendingBrowserKeyframeRequestEpoch = 0

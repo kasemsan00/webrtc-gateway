@@ -63,6 +63,11 @@ function makeStats(
   }
 }
 
+const mockGraph = vi.fn()
+vi.mock('@/lib/http-client', () => ({
+  resolveGatewayApiBaseUrl: () => '/api',
+  fetchJson: (...args: Array<unknown>) => mockGraph(...args),
+}))
 const mockFetchSessionEvents = vi.fn()
 const mockFetchSessionStats = vi.fn()
 const mockFetchClientDiagnosticSessionEvents = vi.fn()
@@ -142,6 +147,7 @@ vi.mock(
 beforeEach(() => {
   recordedLines.length = 0
   recordedYAxes.length = 0
+  mockGraph.mockReset().mockResolvedValue({ items: [], more: false })
   mockFetchSessionEvents.mockReset()
   mockFetchSessionStats.mockReset()
   mockFetchClientDiagnosticSessionEvents.mockReset()
@@ -282,6 +288,26 @@ describe('CaseReview chart unit toggle and fullscreen dialog', () => {
     videoRejected: false,
   }
 
+  it('renders stored RTT ranges when detailed stats have expired', async () => {
+    mockFetchSessionStats.mockResolvedValue({ items: [], total: 0 })
+    mockGraph.mockResolvedValue({
+      items: [30000, 15000].map((time) => ({
+        time,
+        step: 15,
+        bytes: [time, 0, 0, 0],
+        rtt: 85,
+        min: 30,
+        max: 850,
+        samples: 15,
+        gaps: 0,
+      })),
+      more: false,
+    })
+    render(<CaseReview overview={overview} />)
+    await screen.findByText(/Graph history · 15 s · 2 points/)
+    expect(recordedLines.some((l) => l.name === 'Peak RTT')).toBe(true)
+    expect(recordedLines.some((l) => l.name === 'Minimum RTT')).toBe(true)
+  })
   it('computes bitrate series in both kbps and Mbps', () => {
     const samples = [
       { time: 0, p: makePulse([0, 0, 0, 0], 20) },

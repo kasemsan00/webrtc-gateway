@@ -787,16 +787,18 @@ func TestNotifyIncomingCall_PushPathTimesOutNoAnswer(t *testing.T) {
 
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if sipMaker.rejectCount == 1 {
+		// Deletion follows the asynchronous rejection and synchronizes both
+		// observations through the session manager lock.
+		if _, pending := mgr.GetSession(incomingSess.ID); !pending {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if sipMaker.rejectCount != 1 || sipMaker.lastReject != "no_answer" {
-		t.Fatalf("expected no_answer timeout reject once, got count=%d reason=%q", sipMaker.rejectCount, sipMaker.lastReject)
-	}
 	if _, ok := mgr.GetSession(incomingSess.ID); ok {
 		t.Fatalf("expected timed out incoming session deleted")
+	}
+	if sipMaker.rejectCount != 1 || sipMaker.lastReject != "no_answer" {
+		t.Fatalf("expected no_answer timeout reject once, got count=%d reason=%q", sipMaker.rejectCount, sipMaker.lastReject)
 	}
 }
 

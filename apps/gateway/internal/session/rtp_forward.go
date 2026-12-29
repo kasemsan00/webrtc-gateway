@@ -84,7 +84,12 @@ func (s *Session) forwardRTPToAsteriskFromWithAudioRED(track rtpByteReader, kind
 }
 
 func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind string, redDecoder audioREDDecoder, trackMime string) {
+	measuredAtReader := false
 	if kind == "video" {
+		if trackMime == "" || NormalizeVideoCodecName(trackMime) == VideoCodecH264 {
+			track = &queueIDRReader{rtpByteReader: track, sess: s}
+			measuredAtReader = true
+		}
 		defer s.flushUplinkPicture()
 	}
 	buffer := make([]byte, s.RTPBufferSize)
@@ -144,7 +149,9 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 		if arrival.IsZero() {
 			arrival = time.Now()
 		}
-		s.noteBrowserIngress(kind == "video", buffer[:n], arrival)
+		if !measuredAtReader {
+			s.noteBrowserIngress(kind == "video", buffer[:n], arrival)
+		}
 		if kind == "video" && recent.duplicate(s, packet, "camera") {
 			continue
 		}
@@ -771,6 +778,7 @@ func (s *Session) forwardRTPToAsteriskFromWithOptions(track rtpByteReader, kind 
 			if videoForward {
 				s.sendUplinkVideoAt(conn, destAddr, outBuf, isKeyframe, packet.Header.Timestamp, packetCount, readAt)
 			} else if _, err = conn.WriteToUDP(outBuf, destAddr); err == nil {
+				s.notePairedAudioFrom(outBuf, arrival)
 				s.noteSIPWrite(false, outBuf, destAddr)
 			} else {
 				s.liveMedia.sipWriteErrors.Add(1)

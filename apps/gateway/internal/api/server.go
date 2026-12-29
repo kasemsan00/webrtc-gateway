@@ -131,6 +131,7 @@ type SIPCallMaker interface {
 type WSClient struct {
 	lastMessage, lastPong time.Time
 	fastDialV1            bool // protected by Server.mu
+	answerIceV1           bool // immutable per desktop socket
 	screenRecoveryV1      bool // per device socket, protected by Server.mu
 	desktopKey            [32]byte
 
@@ -165,6 +166,13 @@ func (c *WSClient) isAgentPresence() bool {
 
 // WSMessage represents a WebSocket message
 type WSMessage struct {
+	ObserveFrameV1 bool                      `json:"observeFrameV1,omitempty"`
+	ClientPlayout  *session.RendererSnapshot `json:"clientPlayout,omitempty"`
+	FrameProbe     *session.FrameProbe       `json:"frameProbe,omitempty"`
+	FrameReceipt   *session.FrameReceipt     `json:"frameReceipt,omitempty"`
+	// Optional cumulative same-element intervals, including validated cadence.
+	LiveFrames       *session.LiveFrames  `json:"liveFrames,omitempty"`
+	ClientAudio      *session.ClientAudio `json:"clientAudio,omitempty"`
 	ClientPlatform   string               `json:"clientPlatform,omitempty"`
 	ClientVersion    string               `json:"clientVersion,omitempty"`
 	ClientOS         string               `json:"clientOS,omitempty"`
@@ -408,6 +416,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.startStatsCollector(ctx)
 	s.startQueueNumbers(ctx)
 	s.startBandwidth(ctx)
+	s.startGraphHistory(ctx)
 	s.startRouteSummaries(ctx)
 	s.startChatImageStore(ctx)
 	router := s.newRouter()
@@ -498,7 +507,9 @@ func (s *Server) newRouter() *mux.Router {
 		api.HandleFunc("/dtmf/{sessionId}", s.handleDTMF).Methods("POST", "OPTIONS")
 		api.HandleFunc("/switch", s.handleSwitch).Methods("POST", "OPTIONS")
 		api.HandleFunc("/sessions/history", s.handleListSessionHistory).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/flow-summary", s.handleFlowSummary).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/live", s.handleLiveWatch).Methods("GET", "OPTIONS")
+		api.HandleFunc("/sessions/{sessionId}/graph", s.handleSessionGraph).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/changes", s.handleWatchChanges).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/overview", s.handleGetSessionOverview).Methods("GET", "OPTIONS")
 		api.HandleFunc("/sessions/{sessionId}/events", s.handleListSessionEvents).Methods("GET", "OPTIONS")

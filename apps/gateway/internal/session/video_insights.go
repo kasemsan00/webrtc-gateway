@@ -9,12 +9,14 @@ import (
 
 // Client fields are optional. No device labels, addresses, SDP or arbitrary maps.
 type ClientVideo struct {
-	Platform      string   `json:"platform,omitempty"`
-	TxKeys        *float64 `json:"TxKeys,omitempty"`
-	Policy        string   `json:"policy"`
-	Encoder       string   `json:"encoder,omitempty"`
-	Decoder       string   `json:"decoder,omitempty"`
-	Limit         string   `json:"limit,omitempty"`
+	Window        *EncoderWindow `json:"encoderWindow,omitempty"`
+	Platform      string         `json:"platform,omitempty"`
+	TxKeys        *float64       `json:"TxKeys,omitempty"`
+	Received      *float64       `json:"Received,omitempty"`
+	Policy        string         `json:"policy"`
+	Encoder       string         `json:"encoder,omitempty"`
+	Decoder       string         `json:"decoder,omitempty"`
+	Limit         string         `json:"limit,omitempty"`
 	Capture       *float64
 	Encoded       *float64
 	Decoded       *float64
@@ -47,6 +49,7 @@ type ClientSample struct {
 }
 type KeyMetric struct{ Sent, Responses, LastMs, TotalMs int64 }
 type videoInsights struct {
+	accept                                                                               atomic.Int64
 	mu                                                                                   sync.Mutex
 	client                                                                               *ClientSample
 	keys                                                                                 map[string]KeyMetric
@@ -94,7 +97,7 @@ func (h *latencyBins) snapshot() [4]uint64 {
 	return result
 }
 func (s *Session) RecordClientVideo(v ClientVideo, now time.Time) bool {
-	if v.Platform != "" && v.Platform != "android" {
+	if v.Platform != "" && v.Platform != "android" && v.Platform != "ios" && v.Platform != "browser" {
 		return false
 	}
 	switch v.Policy {
@@ -113,6 +116,9 @@ func (s *Session) RecordClientVideo(v ClientVideo, now time.Time) bool {
 	if m.client != nil && now.UnixMilli()-m.client.At < 750 {
 		return false
 	}
+	s.observeReceiverInterval(m.client, v, now.UnixMilli())
+	// Store only the validated aggregates, never retain a raw window.
+	v.Window = nil
 	m.client = &ClientSample{now.UnixMilli(), v}
 	return true
 }
@@ -152,12 +158,15 @@ func (s *Session) VideoStage(stage string) {
 	m := &s.insights
 	now := time.Now().UnixMilli()
 	switch stage {
+	case "accept":
+		m.accept.CompareAndSwap(0, now)
 	case "offer":
 		m.offer.CompareAndSwap(0, now)
 	case "invite":
 		m.invite.CompareAndSwap(0, now)
 	case "ok":
 		m.ok.CompareAndSwap(0, now)
+		s.observeAnswer(now)
 	case "connected":
 		m.connected.CompareAndSwap(0, now)
 	}

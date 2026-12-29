@@ -12,6 +12,7 @@ import {
   fetchSessionEvents,
   fetchSessionStats,
 } from '../services/session-detail-api'
+import { useGraphHistory } from './graph-history'
 import { rttLevel } from './ice-rtt'
 import { MetricHelp } from './metric-help'
 import { combineSamples, useLiveSession } from './live-session'
@@ -19,6 +20,7 @@ import { RouteRecoveryPanel } from './route-recovery-panel'
 import { recoveryFromStats, recoveryWindows } from './route-recovery'
 import { RouteDiagnostics, routeEvents } from './route-diagnostics'
 import { RTPPathPanel } from './rtp-path-panel'
+import { CallFlow } from './call-flow'
 import {
   BitrateUnitToggle,
   ChartTooltipContent,
@@ -52,7 +54,7 @@ export function formatCaseReviewTooltipValue(
   entry: ChartTooltipEntry,
   unit: BitrateUnit,
 ): string {
-  return entry.dataKey === 'rtt'
+  return ['rtt', 'min', 'max'].includes(String(entry.dataKey))
     ? `${value} ms`
     : formatBitrateValue(value, unit)
 }
@@ -89,19 +91,34 @@ function sample(row: SessionStats): Array<Sample> {
     : []
 }
 
-export function bitrate(samples: Array<Sample>, unit: BitrateUnit = 'kbps') {
-  return samples.map(({ time, p }, i) => {
+type ChartSample = {
+  time: number
+  p: Pick<Pulse, 'bytes' | 'rtt'>
+  path?: unknown
+  min?: number
+  max?: number
+  step?: number
+}
+export function bitrate(
+  samples: ReadonlyArray<ChartSample>,
+  unit: BitrateUnit = 'kbps',
+) {
+  return samples.map(({ time, p, min, max, step }, i) => {
     const prev = i > 0 ? samples[i - 1] : undefined
     const rate = (k: number) => {
       if (!prev) return null
       const dt = time - prev.time
       const delta = p.bytes[k] - prev.p.bytes[k]
+      if (step && prev.step && dt > 1600 * Math.max(step, prev.step))
+        return null
       if (dt <= 0 || dt > 60000 || delta < 0) return null
       const kbps = Math.round((delta * 80) / dt) / 10
       return convertBitrate(kbps, unit)
     }
     return {
       time,
+      min,
+      max,
       rtt:
         p.rtt != null && Number.isFinite(p.rtt) && p.rtt >= 0
           ? p.rtt
@@ -371,9 +388,18 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
   const gaps = issues(e)
   const first = rows.find((r) => r.alert)
   const button = 'rounded-md border bg-background px-2.5 py-1 hover:bg-muted'
+  const graph = useGraphHistory(id, o.endedAt, reload)
+  const stored = graph.history?.samples
+  const useStored = stored && (stored.length > 1 || !info?.samples.length)
+  const chartSamples = useStored ? stored : info?.samples
+  const range = useMemo(
+    () => Array.from(new Set(stored?.map((x) => x.step))),
+    [stored],
+  )
+  const rolled = stored?.some((x) => x.min != null)
   const chartData = useMemo(
-    () => bitrate(info?.samples ?? [], unit),
-    [info?.samples, unit],
+    () => bitrate(chartSamples ?? [], unit),
+    [chartSamples, unit],
   )
   const gradientId =
     'ice' + useId().replace(/:/g, '') + (chartFullscreen ? 'full' : 'inline')
@@ -540,6 +566,26 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
             />
           }
         />
+        {rolled && (chart === 'all' || chart === 'rtt') && (
+          <>
+            <Line
+              yAxisId="rtt"
+              dataKey="max"
+              name="Peak RTT"
+              stroke="#dc2626"
+              dot={false}
+              isAnimationActive={false}
+            />
+            <Line
+              yAxisId="rtt"
+              dataKey="min"
+              name="Minimum RTT"
+              stroke="#16a34a"
+              dot={false}
+              isAnimationActive={false}
+            />
+          </>
+        )}
         {chart === 'all' ? (
           <>
             <Line
@@ -784,6 +830,7 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         numbers and SIP identities.
       </p>
       {live.bar}
+      {info && <CallFlow samples={info.samples} />}
       <RouteDiagnostics
         media={o.media}
         path={live.enabled ? info?.samples.at(-1)?.path : undefined}
@@ -795,7 +842,34 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
           setFocus(ms)
         }}
       />
-      {(info?.samples.length ?? 0) > 1 ? (
+      {o.endedAt && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {graph.failed ? (
+            'Graph history unavailable · showing available diagnostics'
+          ) : useStored ? (
+            <span>
+              Graph history · {range.join(' / ')} s ·{' '}
+              {stored.length.toLocaleString()} points
+              {rolled && ' · Mean RTT with minimum and peak'}
+            </span>
+          ) : graph.history ? (
+            'Using available diagnostic samples'
+          ) : (
+            'Loading graph history…'
+          )}
+          {graph.older && (
+            <button type="button" className={button} onClick={graph.older}>
+              Earlier points
+            </button>
+          )}
+          {graph.newer && (
+            <button type="button" className={button} onClick={graph.newer}>
+              Later points
+            </button>
+          )}
+        </div>
+      )}
+      {(chartSamples?.length ?? 0) > 1 ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <strong className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -833,10 +907,11 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
           {indicator} Bitrate requires two comparable RTP samples.
         </p>
       )}
-      {info && (
+      {chartSamples && (
         <RTPPathPanel
           key={live.follow}
-          samples={info.samples}
+          samples={chartSamples}
+          diagnostics={info?.samples}
           onFocus={setFocus}
         />
       )}

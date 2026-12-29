@@ -49,6 +49,22 @@ func (s *Server) RequestSIPVideoKeyframeINFO(sess *session.Session, reason strin
 }
 
 func (s *Server) sendSwitchVideoInfoFIR(sess *session.Session, reason string) {
+	if reason = sess.TakeReadyVideoINFO(reason, time.Now()); reason == "" {
+		return
+	}
+	s.writeVideoInfo(sess, reason)
+}
+
+func (s *Server) flushVideoInfo(sess *session.Session) {
+	if reason := sess.TakeReadyVideoINFO("", time.Now()); reason != "" {
+		go s.writeVideoInfo(sess, reason)
+	}
+}
+
+func (s *Server) writeVideoInfo(sess *session.Session, reason string) {
+	if sess.GetState() != session.StateActive {
+		return
+	}
 	err := s.SendInfoToSession(sess, switchVideoPictureFastUpdate, "application/media_control+xml")
 	if err != nil {
 		fmt.Printf("[%s] switch_video_info_fir_failed trigger=%s err=%v\n", sess.ID, reason, err)

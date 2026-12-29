@@ -164,6 +164,7 @@ func (s *Server) handleWebSocketConn(w http.ResponseWriter, r *http.Request, pub
 
 	client := &WSClient{
 		clientInfo:      requestClientInfo(r),
+		answerIceV1:     agentOnly && r.URL.Query().Get("answerIceV1") == "1",
 		legacyNative:    agentOnly && r.UserAgent() == "" && r.Header.Get("Origin") == "",
 		conn:            conn,
 		clientID:        uuid.NewString(),

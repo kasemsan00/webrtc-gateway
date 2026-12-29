@@ -32,9 +32,11 @@ const format = (n: number | null) =>
   n == null ? '—' : n.toLocaleString('en-US', { maximumFractionDigits: 2 })
 export function RTPPathPanel({
   samples,
+  diagnostics = samples,
   onFocus,
 }: {
   samples: ReadonlyArray<PathSample>
+  diagnostics?: ReadonlyArray<PathSample>
   onFocus: (time: number) => void
 }) {
   const [video, setVideo] = useState(true)
@@ -119,7 +121,9 @@ export function RTPPathPanel({
               ? 'Direct PBX (Asterisk)'
               : point.route === 'direct'
                 ? 'Direct RTP'
-                : 'No route report'}{' '}
+                : point.asteriskSDP
+                  ? 'RTP ↔ Asterisk SDP'
+                  : 'No route report'}{' '}
           · SIP {down ? 'source' : 'target'}{' '}
           <code className="text-foreground break-all">{point.peer || '—'}</code>{' '}
           <MetricHelp name="SIP peer" />
@@ -143,7 +147,7 @@ export function RTPPathPanel({
           </button>
         )}
       </div>
-      {video && down && <QueueVideoChart samples={samples} />}
+      {video && down && <QueueVideoChart samples={diagnostics} />}
       <div className="rounded-lg border divide-y">
         {metrics.map(([name, unit, a, b], j) => (
           <div

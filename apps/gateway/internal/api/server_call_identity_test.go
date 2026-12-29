@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 )
 
 type stubSIPCallMaker struct {
+	mu            sync.Mutex
 	makeCallCount int
 	lastDest      string
 	lastFrom      string
@@ -21,6 +23,8 @@ type stubSIPCallMaker struct {
 }
 
 func (s *stubSIPCallMaker) MakeCall(destination, from string, sess *session.Session) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.makeCallCount++
 	s.lastDest = destination
 	s.lastFrom = from
@@ -50,14 +54,17 @@ func (s *stubSIPCallMaker) TriggerSwitchMessage(body, callerURI string) error {
 
 func waitForMakeCallCount(t *testing.T, maker *stubSIPCallMaker, want int) {
 	t.Helper()
+	// The call runs asynchronously. Observe the count and the identity
+	// fields together only after the stub has published all of them.
+	count := func() int { maker.mu.Lock(); defer maker.mu.Unlock(); return maker.makeCallCount }
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if maker.makeCallCount == want {
+		if count() == want {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected MakeCall count %d, got %d", want, maker.makeCallCount)
+	t.Fatalf("expected MakeCall count %d, got %d", want, count())
 }
 
 func TestHandleWSCallRejectsPublicIdentityChange(t *testing.T) {

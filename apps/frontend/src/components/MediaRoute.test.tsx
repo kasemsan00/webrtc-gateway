@@ -12,6 +12,33 @@ const media = {
   Reason: 'profile_mismatch',
 }
 describe('K2 route reports', () => {
+  it('requires a symmetric match for each reported Asterisk track', () => {
+    const matched = {
+      route: 'matched',
+      confidence: 'Observed',
+      same: true,
+    } as const
+    const renderCell = (videoSame: boolean, asterisk = true) =>
+      renderToStaticMarkup(
+        <RouteCell
+          media={{
+            ...media,
+            Actual: '',
+            Reason: '',
+            evidence: {
+              route: 'matched',
+              asterisk,
+              audio: matched,
+              video: { ...matched, same: videoSame },
+            },
+          }}
+        />,
+      )
+    expect(renderCell(true)).toContain('RTP ↔ Asterisk SDP')
+    expect(renderCell(true)).not.toContain('Direct RTP')
+    expect(renderCell(false)).toContain('RTP matches SDP')
+    expect(renderCell(true, false)).not.toContain('RTP ↔ Asterisk SDP')
+  })
   it('distinguishes the configured profile from the actual result', () => {
     const html = renderToStaticMarkup(<RouteCell media={media} />)
     for (const value of [

@@ -10,6 +10,7 @@ import (
 // heldUplinkVideo is one WebRTC→SIP packet waiting to learn whether it is
 // the last slice of its RTP timestamp.
 type heldUplinkVideo struct {
+	prefix      *heldUplinkVideo // paired queue's first SPS travels with its PPS
 	readAt      time.Time
 	conn        *net.UDPConn
 	addr        net.UDPAddr
@@ -186,10 +187,9 @@ func (s *Session) maybeLogFIRIDRSlice(payload []byte, ts uint32, marker bool) {
 }
 
 // sendUplinkVideo writes one WebRTC→SIP video datagram to the SIP video
-// socket. The only hold is uplinkPictureHold: the previous packet is written
-// as soon as this one shows whether it ended its picture, so the marker bit
-// is right. There is no queue, pacing, or IDR delay. data is copied because
-// the WebRTC read buffer is reused.
+// socket. Hold the previous packet for its correct marker. On the first
+// paired queue picture an adjacent SPS can travel with its PPS. Copy
+// data because the WebRTC read buffer is reused.
 func (s *Session) sendUplinkVideo(conn *net.UDPConn, addr *net.UDPAddr, data []byte, keyframe bool, rtpTS uint32, packetCount int) {
 	s.sendUplinkVideoAt(conn, addr, data, keyframe, rtpTS, packetCount, time.Time{})
 }
@@ -208,6 +208,11 @@ func (s *Session) sendUplinkVideoAt(conn *net.UDPConn, addr *net.UDPAddr, data [
 	browserEnded := rtpHasMarker(next.data)
 	s.uplinkPictureMu.Lock()
 	prev, ok := s.uplinkPicture.push(next)
+	if ok && !browserEnded && s.keepCameraHeaders(prev, next) {
+		header := prev
+		s.uplinkPicture.pkt.prefix = &header
+		ok = false
+	}
 	var last heldUplinkVideo
 	lastOK := false
 	if browserEnded {
@@ -224,6 +229,13 @@ func (s *Session) sendUplinkVideoAt(conn *net.UDPConn, addr *net.UDPAddr, data [
 
 // deliverUplinkVideo writes a released packet straight to the SIP socket.
 func (s *Session) deliverUplinkVideo(pkt heldUplinkVideo) {
+	if pkt.prefix != nil {
+		s.writeUplinkPacket(*pkt.prefix)
+	}
+	s.writeUplinkPacket(pkt)
+}
+
+func (s *Session) writeUplinkPacket(pkt heldUplinkVideo) {
 	payload := rtpPayload(pkt.data)
 	nonH264 := s.IsNonH264Video()
 	keyframe := pkt.keyframe
@@ -249,11 +261,17 @@ func (s *Session) deliverUplinkVideo(pkt heldUplinkVideo) {
 	s.noteSIPWrite(true, pkt.data, &pkt.addr)
 	s.liveMedia.sipWritten.record(pkt.marker)
 	if !nonH264 {
-		s.observeUplinkParameterSets(pkt.data, payload, pkt.rtpTS, pkt.marker, keyframe, time.Now())
+		s.noteQueueCameraSlice(payload)
+		now := time.Now()
+		s.noteCameraParameterProof(payload, pkt.rtpTS, pkt.marker, now)
+		s.observeUplinkParameterSets(pkt.data, payload, pkt.rtpTS, pkt.marker, keyframe, now)
 	}
 	if keyframe {
 		s.RecordUplinkKeyframe()
 		if pkt.marker {
+			if !nonH264 {
+				s.noteQueueCameraIDR(time.Now())
+			}
 			fmt.Printf("[%s] 🔑 KEYFRAME (Forwarded) detected in video packet #%d → Asterisk\n", s.ID, pkt.packetCount)
 		}
 	}

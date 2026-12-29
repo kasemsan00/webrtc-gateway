@@ -1147,6 +1147,8 @@ func (s *Server) handleACK(req *sip.Request, _ sip.ServerTransaction) {
 	if sess.CompleteAnsweredDialogTags(callID, local, remote) {
 		s.logDialogSnapshot(context.Background(), sess)
 	}
+	sess.MarkVideoACK(callID, local, remote)
+	s.flushVideoInfo(sess)
 }
 
 // handleOPTIONS handles OPTIONS requests (keep-alive / availability check)
@@ -1447,6 +1449,7 @@ func (s *Server) handleSwitchMessage(body string, callerURI string) {
 		if gateActivation.Outcome == session.SwitchVideoGateActivationRejected {
 			return
 		}
+		sess.QueueSignal()
 		if gateActivation.Outcome == session.SwitchVideoGateActivationSameStream {
 			s.relayBridgedKeyframe(sess, "switch")
 			s.maybeSendSwitchVideoInfoFIR(sess, "switch")

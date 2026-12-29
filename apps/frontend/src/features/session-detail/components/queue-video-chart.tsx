@@ -11,9 +11,57 @@ import {
 } from 'recharts'
 import { isPath } from './rtp-path'
 import { MetricHelp } from './metric-help'
+import { validBridge } from './media-evidence'
+import { validDetails } from './playout-data'
+import type { Bridge } from './media-evidence'
+import type { FlowDetails, Reserve } from './playout-data'
 import type { PathSample } from './rtp-path'
 
-type QueueSample = {
+type OpusClock = {
+  packets: number
+  secondGapMs?: number
+  firstMs: number
+  peakGapMs: number
+  gapAtMs: number
+  peakStepMs: number
+  fastPackets: number
+  gaps: number
+}
+
+export type QueueSample = FlowDetails & {
+  state?: 'direct' | 'unknown' | 'waiting-video' | 'switching' | 'agent-live'
+  evidence?: string
+  sourceChange?: string
+  peerView?: boolean
+  answerMs?: number
+  idrReadyMs?: number
+  deliveredMs?: number
+  lastPromptMs?: number
+  lastPromptRtpMs?: number
+  promptFrames?: number
+  audioPaced?: number
+  rejectedAUs?: number
+  cameraRequests?: number
+  incompleteIDR?: number
+  cameraAssemblyMs?: number
+  cameraTimeouts?: number
+  promptPackets?: number
+  promptMarkers?: number
+  promptLongestGapMs?: number
+  cameraDuplicates?: number
+  cameraReordered?: number
+  deferredRequests?: number
+  firstRequestMs?: number
+  firstCameraIdrMs?: number
+  nextCameraIdrMs?: number
+  audioTiming?: {
+    bridge?: Bridge
+    in: OpusClock
+    out: OpusClock
+    leadMs: number
+    peakPackets: number
+    reserve?: Reserve
+  }
   firstMs: number
   clockChecked?: boolean
   correctedHz?: number
@@ -26,17 +74,80 @@ type QueueSample = {
 type Point = { time: number; waiting: number | null; agent: number | null }
 const count = (x: unknown): x is number =>
   typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
-function parseQueue(raw: unknown): QueueSample | undefined {
+function validClock(v: OpusClock | undefined) {
+  return (
+    !!v &&
+    (v.secondGapMs === undefined || count(v.secondGapMs)) &&
+    [
+      v.packets,
+      v.firstMs,
+      v.peakGapMs,
+      v.gapAtMs,
+      v.peakStepMs,
+      v.fastPackets,
+      v.gaps,
+    ].every(count)
+  )
+}
+export function parseQueue(raw: unknown): QueueSample | undefined {
   if (!raw || typeof raw !== 'object') return
   const v = raw as Partial<QueueSample>
   if (
+    !validDetails(v, v.audioTiming?.reserve) ||
     !count(v.firstMs) ||
-    !v.firstMs ||
+    (!v.firstMs && !v.state) ||
     !count(v.waitingBytes) ||
     !count(v.agentBytes)
   )
     return
   if (v.agentMs != null && (!count(v.agentMs) || v.agentMs < v.firstMs)) return
+  if (
+    (v.state != null &&
+      ![
+        'direct',
+        'unknown',
+        'waiting-video',
+        'switching',
+        'agent-live',
+      ].includes(v.state)) ||
+    (v.peerView != null && typeof v.peerView !== 'boolean') ||
+    (v.evidence != null && typeof v.evidence !== 'string') ||
+    (v.sourceChange != null && typeof v.sourceChange !== 'string') ||
+    [
+      v.answerMs,
+      v.idrReadyMs,
+      v.deliveredMs,
+      v.lastPromptMs,
+      v.lastPromptRtpMs,
+      v.promptFrames,
+      v.audioPaced,
+      v.rejectedAUs,
+      v.cameraRequests,
+      v.incompleteIDR,
+      v.cameraAssemblyMs,
+      v.cameraTimeouts,
+      v.promptPackets,
+      v.promptMarkers,
+      v.promptLongestGapMs,
+      v.cameraDuplicates,
+      v.cameraReordered,
+      v.deferredRequests,
+      v.firstRequestMs,
+      v.firstCameraIdrMs,
+      v.nextCameraIdrMs,
+    ].some((x) => x != null && !count(x)) ||
+    (v.audioTiming != null &&
+      (!validBridge(v.audioTiming.bridge) ||
+        !validClock(v.audioTiming.in) ||
+        !validClock(v.audioTiming.out) ||
+        !count(v.audioTiming.leadMs) ||
+        !count(v.audioTiming.peakPackets))) ||
+    (v.idrReadyMs != null && (!v.agentMs || v.idrReadyMs < v.agentMs)) ||
+    (v.deliveredMs != null &&
+      (!v.idrReadyMs || v.deliveredMs < v.idrReadyMs)) ||
+    (v.state === 'agent-live' && !v.deliveredMs)
+  )
+    return
   if (
     (v.clockChecked != null && typeof v.clockChecked !== 'boolean') ||
     (v.correctedHz != null && ![1000, 8000].includes(v.correctedHz)) ||
@@ -54,8 +165,17 @@ export function queueSeries(samples: ReadonlyArray<PathSample>) {
   const rows: Array<Point> = []
   for (const sample of samples) {
     if (!Number.isFinite(sample.time) || !isPath(sample.path)) continue
-    const q = parseQueue((sample.path as { queueVideo?: unknown }).queueVideo)
-    if (!q || q.firstMs > sample.time || sample.path.step <= 0) continue
+    const q = parseQueue(sample.path.queueVideo)
+    if (
+      !q ||
+      !q.firstMs ||
+      q.peerView ||
+      q.state === 'direct' ||
+      q.state === 'unknown' ||
+      q.firstMs > sample.time ||
+      sample.path.step <= 0
+    )
+      continue
     const time = sample.time,
       step = sample.path.step
     if (prev && time <= prev.time) continue
@@ -125,9 +245,9 @@ export function QueueVideoChart({
         <span className="text-muted-foreground">SIP ingress · kbps</span>
         {last.agentMs != null && (
           <span className="ml-auto tabular-nums">
-            Switched at {at(last.agentMs)} ·{' '}
+            New RTP source at {at(last.agentMs)} ·{' '}
             {((last.agentMs - last.firstMs) / 1000).toFixed(2)} s after first
-            frame
+            packet
           </span>
         )}
       </div>
@@ -139,7 +259,9 @@ export function QueueVideoChart({
           ┅ Agent {live == null ? '—' : Math.round(live)}
         </span>
         <span className="text-muted-foreground">
-          Source change estimated from RTP
+          {last.state
+            ? 'Source change at Gateway ingress'
+            : 'Source change estimated from RTP'}
         </span>
       </div>
       {last.clockChecked && (

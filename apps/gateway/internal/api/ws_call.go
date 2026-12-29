@@ -56,6 +56,7 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 	}
 
 	sess.VideoStage("offer")
+	started := time.Now()
 	ctx := context.Background()
 	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
@@ -70,9 +71,12 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		Name:      "ws_offer_received",
 	})
 
+	queued := time.Now()
 	// Associate client with session
 	s.bindClientSession(client, sess.ID)
+	bound := time.Now()
 	s.notifyWSClientChanged("updated", client)
+	notified := time.Now()
 
 	// Best-effort: cache H.264 SPS/PPS from Offer SDP (if present) so SIP SDP can include sprop-parameter-sets.
 	if sps, pps, ok := session.ExtractH264SpropParameterSets(msg.SDP); ok {
@@ -85,6 +89,7 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		SDP:  msg.SDP,
 	}
 
+	setting := time.Now()
 	if err := sess.PeerConnection.SetRemoteDescription(offer); err != nil {
 		s.logEvent(&logstore.Event{
 			Timestamp: time.Now(),
@@ -96,12 +101,14 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to set offer: %v", err))
 		return
 	}
+	applied := time.Now()
 	if flushed := sess.FlushPendingRemoteICE(); flushed > 0 {
 		log.Printf("[%s] 🧊 Flushed %d queued remote ICE candidates after offer SetRemoteDescription", sess.ID, flushed)
 	}
 
+	remoteReady := time.Now()
 	s.logEvent(&logstore.Event{
-		Timestamp: time.Now(),
+		Timestamp: remoteReady,
 		SessionID: sess.ID,
 		Category:  "ws",
 		Name:      "webrtc_set_remote_description_ok",
@@ -138,24 +145,34 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		candidates = sess.PrepareFastDial(msg.Destination)
 	}
 
+	var pickup *session.AnswerICE
+	if !fast && s.canTrickleAnswer(client, msg) {
+		pickup = sess.PrepareAnswerICE(sess.PeerConnection, client.clientID)
+	}
 	// Set local description
 	if err := sess.PeerConnection.SetLocalDescription(answer); err != nil {
+		if pickup != nil {
+			sess.EndAnswerICE(pickup)
+		}
 		s.sendWSError(client, sess.ID, fmt.Sprintf("Failed to set local description: %v", err))
 		return
 	}
 
+	localReady := time.Now()
 	// Wait for ICE gathering with deployment-aware early return and bounded timeout.
 	if !fast {
 		gatherTimeout := s.effectiveOfferICEGatherTimeout()
-		if !session.WaitForOfferICEGatheringComplete(ctx, sess.PeerConnection, s.effectiveOfferICEHasNAT1To1(), s.effectiveOfferICEHasTURN(), gatherTimeout) {
+		if !session.WaitForOfferICEGatheringComplete(ctx, sess.PeerConnection, s.effectiveOfferICEHasNAT1To1(), s.effectiveOfferICEHasTURN(), gatherTimeout, pickup) {
 			log.Printf("[%s] ⏱️ [WS Offer] ICE gathering wait reached %s; sending answer with candidates gathered so far", sess.ID, gatherTimeout)
 		}
 	}
+	gathered := time.Now()
 	// Use the pre-gather SDP when trickling, to avoid duplicating candidates.
 	answerSDP := answer.SDP
 	if !fast {
 		answerSDP = sess.PeerConnection.LocalDescription().SDP
 	}
+	early := sess.ArmAnswerICE(pickup, answerSDP)
 	// Send answer with video configuration
 	response := WSMessage{
 		Type:       "answer",
@@ -168,17 +185,40 @@ func (s *Server) handleWSoffer(client *WSClient, msg WSMessage) {
 		go s.sendInitialICE(client, sess, candidates)
 	}
 
+	// Reuse the existing signaling event for slow offers. These monotonic
+	// durations contain no SDP or endpoint data, and add no log records.
+	sent := time.Now()
+	var timings map[string]interface{}
+	incoming := msg.SessionID != "" && sess.GetState() == session.StateIncoming
+	if incoming {
+		sess.NoteIncomingOffer(sent.Sub(started), applied.Sub(setting), gathered.Sub(localReady), early)
+	}
+	if (incoming || sent.Sub(started) >= 20*time.Millisecond) && sess.PathEnabled() {
+		timings = map[string]interface{}{
+			"payloadUs":   queued.Sub(started).Microseconds(),
+			"bindUs":      bound.Sub(queued).Microseconds(),
+			"notifyUs":    notified.Sub(bound).Microseconds(),
+			"inspectUs":   setting.Sub(notified).Microseconds(),
+			"setRemoteUs": applied.Sub(setting).Microseconds(),
+			"flushUs":     remoteReady.Sub(applied).Microseconds(),
+			"answerUs":    localReady.Sub(remoteReady).Microseconds(),
+			"gatherUs":    gathered.Sub(localReady).Microseconds(),
+			"earlyAnswer": early, "trickleOptIn": pickup != nil,
+			"enqueueUs": sent.Sub(gathered).Microseconds(),
+		}
+	}
 	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
 		SessionID:   sess.ID,
-		Timestamp:   time.Now(),
+		Timestamp:   sent,
 		Kind:        "webrtc_sdp_answer",
 		ContentType: "application/sdp",
 		BodyText:    response.SDP,
 	}, &logstore.Event{
-		Timestamp: time.Now(),
+		Timestamp: sent,
 		SessionID: sess.ID,
 		Category:  "ws",
 		Name:      "ws_answer_sent",
+		Data:      timings,
 	})
 
 	// An incoming session may be negotiated in place by a multi-call client. Keep

@@ -179,6 +179,18 @@ func (s *Session) prepareWebRTCFeedbackLocked(kind string, force bool, authority
 }
 
 func (s *Session) prepareWebRTCFeedbackLockedWithBypass(kind string, force, bypassThrottle bool, authority *switchFeedbackAuthority) webRTCFeedbackSnapshot {
+	shot := s.prepareCameraFeedbackLocked(kind, force, bypassThrottle, authority)
+	// Multiple independent startup, loss and SIP refresh requests often
+	// arrive before the PBX can forward the first IDR. Let the queue worker
+	// own that short interval. Never postpone RTP or consume a throttle slot.
+	if shot.ready && authority == nil && (s.reserveQueueCameraFeedback(time.Now()) || s.reserveDirectCameraFeedbackLocked()) {
+		shot.ready = false
+		shot.throttled = true
+	}
+	return shot
+}
+
+func (s *Session) prepareCameraFeedbackLocked(kind string, force, bypassThrottle bool, authority *switchFeedbackAuthority) webRTCFeedbackSnapshot {
 	snapshot := webRTCFeedbackSnapshot{authorized: s.feedbackAuthorityLocked(authority), kind: kind}
 	if !snapshot.authorized {
 		return snapshot

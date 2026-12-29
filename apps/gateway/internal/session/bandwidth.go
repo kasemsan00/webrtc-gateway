@@ -8,37 +8,42 @@ import (
 
 // BandwidthPolicy is an immutable snapshot shared by all calls on this gateway.
 type BandwidthPolicy struct {
-	LiveSeconds       int   `json:"liveSeconds"`
-	LiveLimit         int   `json:"liveLimit"`
-	PathEvery         int   `json:"pathEvery"`
-	PathRetentionDays int   `json:"pathRetentionDays"`
-	AgentMotion       bool  `json:"agentMotion"`
-	AgentFPS          int   `json:"agentFps"`
-	AgentHeight       int   `json:"agentHeight"`
-	Revision          int64 `json:"revision"`
-	ABR               bool  `json:"abr"`
-	Pacing            bool  `json:"pacing"`
-	AdaptiveRTX       bool  `json:"adaptiveRtx"`
-	RecoverIDR        bool  `json:"recoverIdr"`
-	FastRecovery      bool  `json:"fastRecovery"`
-	MinKbps           int   `json:"minKbps"`
-	MaxKbps           int   `json:"maxKbps"`
-	AudioKbps         int   `json:"audioKbps"`
-	RepairPercent     int   `json:"repairPercent"`
-	RepairKbps        int   `json:"repairKbps"`
-	RetryMS           int   `json:"retryMs"`
-	AgeMS             int   `json:"ageMs"`
-	Retries           int   `json:"retries"`
-	Burst             int   `json:"burst"`
-	LossPercent       int   `json:"lossPercent"`
-	SeverePercent     int   `json:"severePercent"`
-	CleanReports      int   `json:"cleanReports"`
-	GrowthPercent     int   `json:"growthPercent"`
-	TimeoutSeconds    int   `json:"timeoutSeconds"`
+	GraphSeconds       int   `json:"graphSeconds"`
+	GraphFineDays      int   `json:"graphFineDays"`
+	GraphRollupSeconds int   `json:"graphRollupSeconds"`
+	GraphDays          int   `json:"graphDays"`
+	DiagnosticsDays    int   `json:"diagnosticsDays"`
+	LiveSeconds        int   `json:"liveSeconds"`
+	LiveLimit          int   `json:"liveLimit"`
+	PathEvery          int   `json:"pathEvery"`
+	PathRetentionDays  int   `json:"pathRetentionDays"`
+	AgentMotion        bool  `json:"agentMotion"`
+	AgentFPS           int   `json:"agentFps"`
+	AgentHeight        int   `json:"agentHeight"`
+	Revision           int64 `json:"revision"`
+	ABR                bool  `json:"abr"`
+	Pacing             bool  `json:"pacing"`
+	AdaptiveRTX        bool  `json:"adaptiveRtx"`
+	RecoverIDR         bool  `json:"recoverIdr"`
+	FastRecovery       bool  `json:"fastRecovery"`
+	MinKbps            int   `json:"minKbps"`
+	MaxKbps            int   `json:"maxKbps"`
+	AudioKbps          int   `json:"audioKbps"`
+	RepairPercent      int   `json:"repairPercent"`
+	RepairKbps         int   `json:"repairKbps"`
+	RetryMS            int   `json:"retryMs"`
+	AgeMS              int   `json:"ageMs"`
+	Retries            int   `json:"retries"`
+	Burst              int   `json:"burst"`
+	LossPercent        int   `json:"lossPercent"`
+	SeverePercent      int   `json:"severePercent"`
+	CleanReports       int   `json:"cleanReports"`
+	GrowthPercent      int   `json:"growthPercent"`
+	TimeoutSeconds     int   `json:"timeoutSeconds"`
 }
 
 func DefaultBandwidth() BandwidthPolicy {
-	return BandwidthPolicy{LiveSeconds: 1, LiveLimit: 100, PathEvery: 1, AgentMotion: true, AgentFPS: 30, AgentHeight: 720, ABR: true,
+	return BandwidthPolicy{GraphSeconds: 1, GraphFineDays: 30, GraphRollupSeconds: 15, GraphDays: 90, DiagnosticsDays: 30, LiveSeconds: 1, LiveLimit: 100, PathEvery: 1, AgentMotion: true, AgentFPS: 30, AgentHeight: 720, ABR: true,
 		Pacing:         true,
 		AdaptiveRTX:    true,
 		RecoverIDR:     true,
@@ -61,7 +66,9 @@ func DefaultBandwidth() BandwidthPolicy {
 }
 func (p BandwidthPolicy) Valid() bool {
 	in := func(v, lo, hi int) bool { return v >= lo && v <= hi }
-	return in(p.LiveSeconds, 0, 10) && in(p.LiveLimit, 1, 500) && in(p.PathEvery, 0, 60) && in(p.PathRetentionDays, 0, 730) && (p.AgentFPS == 15 || p.AgentFPS == 20 || p.AgentFPS == 24 || p.AgentFPS == 30) && (p.AgentHeight == 360 || p.AgentHeight == 540 || p.AgentHeight == 720 || p.AgentHeight == 1080) && p.Revision >= 0 &&
+	return in(p.GraphSeconds, 0, 10) && in(p.GraphFineDays, 1, 730) &&
+		in(p.GraphDays, p.GraphFineDays, 730) && in(p.GraphRollupSeconds, max(1, p.GraphSeconds), 60) &&
+		in(p.DiagnosticsDays, 1, 730) && in(p.LiveSeconds, 0, 10) && in(p.LiveLimit, 1, 500) && in(p.PathEvery, 0, 60) && in(p.PathRetentionDays, 0, 730) && (p.AgentFPS == 15 || p.AgentFPS == 20 || p.AgentFPS == 24 || p.AgentFPS == 30) && (p.AgentHeight == 360 || p.AgentHeight == 540 || p.AgentHeight == 720 || p.AgentHeight == 1080) && p.Revision >= 0 &&
 		in(p.MinKbps, 96, 2000) &&
 		in(p.MaxKbps, p.MinKbps, 10000) &&
 		in(p.AudioKbps, 32, 256) &&

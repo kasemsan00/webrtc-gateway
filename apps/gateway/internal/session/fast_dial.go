@@ -29,6 +29,9 @@ func (s *Session) ConfirmDial(destination string) bool {
 func (s *Session) forwardInitialICE(pc *webrtc.PeerConnection, c *webrtc.ICECandidate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if a := s.answerICE; a != nil && pc == s.PeerConnection && pc == a.peer {
+		a.observe(c)
+	}
 	if s.initialTrickle == nil || s.PeerConnection != pc {
 		return
 	}

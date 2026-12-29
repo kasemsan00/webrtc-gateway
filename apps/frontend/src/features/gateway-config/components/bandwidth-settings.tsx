@@ -33,6 +33,11 @@ const fields = [
   ['pathRetentionDays', 'Detail retention · days', 0, 730],
   ['liveSeconds', 'Minimum update interval · s', 0, 10],
   ['liveLimit', 'Maximum live viewers', 1, 500],
+  ['graphSeconds', 'Graph interval · s', 0, 10],
+  ['graphFineDays', 'Full resolution · days', 1, 730],
+  ['graphRollupSeconds', 'Older points · s', 1, 60],
+  ['graphDays', 'Total graph retention · days', 1, 730],
+  ['diagnosticsDays', 'Full diagnostics · days', 1, 730],
 ] as const
 const switches = [
   ['abr', 'Adapt agent bitrate'],
@@ -82,6 +87,8 @@ export function validPolicy(p: Policy | null | undefined) {
     fields.every(
       ([k, , lo, hi]) => Number.isInteger(p[k]) && p[k] >= lo && p[k] <= hi,
     ) &&
+    p.graphFineDays <= p.graphDays &&
+    p.graphSeconds <= p.graphRollupSeconds &&
     p.minKbps <= p.maxKbps &&
     p.lossPercent < p.severePercent &&
     p.retryMs <= p.ageMs
@@ -336,11 +343,17 @@ export function BandwidthSettings() {
                 </label>
               ))}
             </div>
+            <p className="text-xs text-muted-foreground">
+              Pace video packets also smooths early live H.264 frames in paired
+              calls. The Gateway schedules up to 16 ms for early delta frames
+              and sends keyframes without this extra wait.
+            </p>
             {[
               'Adaptive bitrate and audio',
               'Video retransmission',
               'RTP path monitoring',
               'Live session monitoring',
+              'Graph history',
             ].map((name, i) => (
               <section key={name}>
                 <h3 className="mb-2 font-semibold">{name}</h3>
@@ -350,6 +363,31 @@ export function BandwidthSettings() {
                     per user. Limits apply per gateway. Stored sampling stays
                     unchanged.
                   </p>
+                )}
+                {i === 4 && (
+                  <div className="mb-2 space-y-1 text-xs text-muted-foreground">
+                    <p>
+                      Applies to stored RTP and ICE charts. Set the interval to
+                      0 to stop recording. Live updates and the full diagnostics
+                      timer are independent.
+                    </p>
+                    {validPolicy(draft) && draft.graphSeconds > 0 && (
+                      <p className="text-foreground">
+                        Every {draft.graphSeconds} s for {draft.graphFineDays}{' '}
+                        days
+                        {draft.graphFineDays < draft.graphDays
+                          ? `, then every ${draft.graphRollupSeconds} s until day ${draft.graphDays}`
+                          : ' without downsampling'}
+                        .
+                      </p>
+                    )}
+                    <p>
+                      Set both day limits equal to skip downsampling. Shortening
+                      retention permanently removes older points and full
+                      diagnostics recorded since this upgrade. Increasing it
+                      cannot restore lost detail.
+                    </p>
+                  </div>
                 )}
                 {i === 2 && (
                   <p className="mb-2 text-xs text-muted-foreground">
@@ -362,15 +400,15 @@ export function BandwidthSettings() {
                           (draft.pathEvery * data.statsIntervalMs) / 1000 +
                           ' s.'
                         : 'Uses the call stats timer.'}{' '}
-                    Set ticks to 0 to stop sampling. Retention 0 follows the
-                    parent stats record. A positive value removes only RTP path
-                    details older than this many days, including existing
-                    history.
+                    Set ticks to 0 to stop RTP path sampling in diagnostics and
+                    graphs. Retention 0 follows each parent record. A positive
+                    value removes only RTP path details older than this many
+                    days, including existing history.
                   </p>
                 )}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   {fields
-                    .slice([0, 8, 14, 16][i], [8, 14, 16, 18][i])
+                    .slice([0, 8, 14, 16, 18][i], [8, 14, 16, 18, 23][i])
                     .map(([k, label, min, max]) => (
                       <label key={k} className="text-xs grid gap-1">
                         {label}
@@ -396,7 +434,8 @@ export function BandwidthSettings() {
             {!validPolicy(draft) && (
               <p role="alert" className="text-destructive">
                 Check the allowed ranges, maximum bitrate, loss thresholds and
-                retry interval.
+                retry interval. Graph retention must cover the full-resolution
+                period and older points cannot be more frequent than new points.
               </p>
             )}
           </fieldset>

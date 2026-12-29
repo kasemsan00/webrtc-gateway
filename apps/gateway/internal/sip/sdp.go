@@ -617,7 +617,9 @@ func (s *Server) updateAsteriskEndpointsFromMidCallOffer(sdpBody []byte, sess *s
 	if sess == nil || len(sdpBody) == 0 {
 		return
 	}
-	ipStr, audioPort, videoPort, _ := parseSDPMediaEndpoints(strings.Split(string(sdpBody), "\n"))
+	lines := strings.Split(string(sdpBody), "\n")
+	sess.SetAsteriskPathHint(asteriskSDPTrackHints(lines))
+	ipStr, audioPort, videoPort, _ := parseSDPMediaEndpoints(lines)
 	ip := net.ParseIP(strings.TrimSpace(ipStr))
 	if sess.UpdateAsteriskEndpointsFromOffer(ip, audioPort, videoPort) {
 		fmt.Printf("[%s] sip_midcall_media_moved ip=%s audio=%d video=%d\n", sess.ID, ip, audioPort, videoPort)
@@ -638,6 +640,7 @@ func seedSIPVideoSPSPPSFromSDP(sdpBody []byte, sess *session.Session, source str
 func (s *Server) parseAsteriskSDPAndSetEndpoints(sdpBody []byte, sess *session.Session) {
 	sdpStr := string(sdpBody)
 	lines := strings.Split(sdpStr, "\n")
+	sess.SetAsteriskPathHint(asteriskSDPTrackHints(lines))
 
 	seedSIPVideoSPSPPSFromSDP(sdpBody, sess, "sip-sdp")
 

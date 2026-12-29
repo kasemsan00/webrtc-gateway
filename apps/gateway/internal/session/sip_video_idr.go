@@ -26,6 +26,7 @@ type sipVideoIDRCache struct {
 	sourceTS   uint32
 	packets    []*rtp.Packet
 	delivered  bool
+	decodable  bool
 	replays    int
 	lastReplay time.Time
 }
@@ -52,6 +53,15 @@ func (s *Session) RememberSIPVideoIDR(au NormalizedH264AccessUnit, delivered boo
 		sourceTS:   au.SourceTimestamp,
 		packets:    cloned,
 		delivered:  delivered,
+		decodable:  au.ParameterSetsReady,
+	}
+	// The SIP writer is the only owner of AU order. A successful Direct
+	// IDR after DTLS can be replayed only while it is still the current
+	// reference picture. The first subsequent delta retires this cache.
+	if q := s.queueVideo.Load(); q != nil {
+		q.retireDirectIDR.Store(delivered && au.ParameterSetsReady &&
+			s.insights.connected.Load() != 0 && s.SwitchGeneration == 0 && au.Generation == 0 &&
+			s.State == StateActive && q.peerView != nil && q.peerView.evidence.Load() == flowDirect)
 	}
 	if !delivered {
 		s.sipVideoIDRReplayPending = true
@@ -65,6 +75,24 @@ func (s *Session) RememberSIPVideoIDR(au NormalizedH264AccessUnit, delivered boo
 	}
 }
 
+// Replaying just the old IDR after a P-frame resets the decoder's reference
+// picture without replaying the dependent frames. The next P-frame would be
+// applied to the wrong picture until the next IDR. Cancel a queued retry too.
+// Pre-DTLS, undelivered, queue and renegotiation caches keep their old rules.
+func (s *Session) retireDirectReference(q *queueTrace, ts uint32) {
+	if !q.retireDirectIDR.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.sipVideoIDR
+	if s.queueVideo.Load() != q || c == nil || !c.delivered || len(c.packets) == 0 ||
+		c.packets[0].Timestamp == ts || s.SwitchGeneration != 0 {
+		return
+	}
+	s.clearSIPVideoIDRCacheLocked()
+}
+
 // RequestSIPVideoIDRReplay queues a decoder-facing replay of the cached IDR.
 // Returns true when a write is pending. This does not send RTCP to Asterisk.
 func (s *Session) RequestSIPVideoIDRReplay(reason string) bool {
@@ -75,6 +103,11 @@ func (s *Session) RequestSIPVideoIDRReplay(reason string) bool {
 	}
 	alreadyQueued := s.sipVideoIDRReplayPending
 	s.sipVideoIDRReplayPending = true
+	if !alreadyQueued && reason == "browser-pli" {
+		if leg := s.earlyDirectReplayLocked(time.Now()); leg != nil {
+			leg.earlyPLI.CompareAndSwap(0, time.Now().UnixMilli())
+		}
+	}
 	s.wakeSIPVideoIDRReplayLocked()
 	if !alreadyQueued {
 		fmt.Printf("[%s] sip_video_idr_replay_queued reason=%s generation=%d delivered=%v\n",
@@ -168,6 +201,7 @@ func (s *Session) WritePendingSIPVideoIDR(write func([]byte) (int, error)) (bool
 		return false, ""
 	}
 
+	ready := time.Now()
 	for _, packet := range packets {
 		data, err := packet.Marshal()
 		if err != nil {
@@ -176,7 +210,7 @@ func (s *Session) WritePendingSIPVideoIDR(write func([]byte) (int, error)) (bool
 				s.ID, packet.SequenceNumber, err)
 			return false, ""
 		}
-		if _, err := write(data); err != nil {
+		if n, err := write(data); err != nil || n != len(data) {
 			s.markSIPVideoIDRWriteResult(false)
 			fmt.Printf("[%s] sip_video_idr_replay_error stage=track seq=%d error=%v\n",
 				s.ID, packet.SequenceNumber, err)
@@ -185,6 +219,9 @@ func (s *Session) WritePendingSIPVideoIDR(write func([]byte) (int, error)) (bool
 		s.CacheVideoRTPPacket(packet.SequenceNumber, data)
 	}
 	s.markSIPVideoIDRWriteResult(true)
+	if cache.decodable && rewriter != nil {
+		s.notePicture(packets[len(packets)-1].Timestamp, true, true, ready, time.Now())
+	}
 	fmt.Printf("[%s] sip_video_idr_replay reason=%s packets=%d generation=%d\n",
 		s.ID, reason, len(packets), cache.generation)
 	return true, reason
@@ -215,9 +252,20 @@ func (s *Session) canQueueSIPVideoIDRReplayLocked(now time.Time, reason string) 
 	if s.shouldSkipSIPVideoIDRReplayLocked(now) {
 		return false
 	}
+	// The delayed ICE timer can fire between an IDR and the next picture.
+	// Skip this speculative retry when a paired Direct leg has already
+	// written a complete picture after connection. Explicit feedback still
+	// works until the reference advances.
+	if reason == "ice-startup-retry" {
+		if q := s.queueVideo.Load(); q != nil && q.retireDirectIDR.Load() {
+			return false
+		}
+		reason = "ice-connected"
+	}
 	if s.sipVideoIDR.delivered && !s.LastKeyframe.IsZero() &&
 		now.Sub(s.LastKeyframe) < sipVideoIDRFreshReplayMinAge &&
-		reason != "ice-connected" && reason != "renegotiated-ice-connected" {
+		reason != "ice-connected" && reason != "renegotiated-ice-connected" &&
+		!(reason == "browser-pli" && s.earlyDirectReplayLocked(now) != nil) {
 		return false
 	}
 	if s.hasPendingSIPVideoIDRWriteLocked() && !s.sipVideoIDR.delivered {
@@ -230,6 +278,27 @@ func (s *Session) canQueueSIPVideoIDRReplayLocked(now time.Time, reason string) 
 		return false
 	}
 	return true
+}
+
+// The first local write can precede DTLS readiness. One explicit RTCP PLI
+// from a paired Direct receiver can advance the existing 150 ms startup
+// replay. No extra timer, upstream request, or override of switch/age caps.
+func (s *Session) earlyDirectReplayLocked(now time.Time) *legTiming {
+	view := s.queueVideo.Load()
+	c := s.sipVideoIDR
+	if view == nil || view.peerView == nil || view.peerView.evidence.Load() != flowDirect || view.leg == nil ||
+		view.peerView.matched.Load() != view.leg || view.leg.earlyPLI.Load() != 0 ||
+		c == nil || len(c.packets) == 0 || c.packets[0] == nil || !c.decodable || c.replays != 0 || !c.delivered || c.generation != 0 || s.SwitchGeneration != 0 ||
+		s.sipVideoIDRReplayRewriter == nil || s.State != StateActive || s.LastKeyframe.IsZero() {
+		return nil
+	}
+	p := view.leg.firstPicture.Load()
+	age := now.Sub(s.LastKeyframe)
+	if p == nil || p.shown.Load() != nil || age < 20*time.Millisecond || age > 150*time.Millisecond ||
+		view.leg.ok.Load() == 0 || now.UnixMilli()-view.leg.ok.Load() > 220 || p.frame[0] != c.packets[0].Timestamp {
+		return nil
+	}
+	return view.leg
 }
 
 func (s *Session) shouldSkipSIPVideoIDRReplayLocked(now time.Time) bool {
@@ -273,6 +342,9 @@ func (s *Session) ensureSIPVideoIDRReplayNotifyLocked() {
 }
 
 func (s *Session) clearSIPVideoIDRCacheLocked() {
+	if q := s.queueVideo.Load(); q != nil {
+		q.retireDirectIDR.Store(false)
+	}
 	s.sipVideoIDR = nil
 	s.sipVideoIDRReplayPending = false
 }

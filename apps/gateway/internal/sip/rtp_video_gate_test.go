@@ -42,9 +42,9 @@ func TestWriteNormalizedVideoAccessUnitCommitsGateAfterAllPackets(t *testing.T) 
 
 	writes := 0
 	packets := session.MinSwitchVideoGateIDRPackets
-	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(3, true, true, packets), now.Add(time.Second), func([]byte) (int, error) {
+	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(3, true, true, packets), now.Add(time.Second), func(b []byte) (int, error) {
 		writes++
-		return 1, nil
+		return len(b), nil
 	})
 
 	if !result.emitted || writes != packets {
@@ -64,12 +64,12 @@ func TestWriteNormalizedVideoAccessUnitAbortsReservationOnWriteFailure(t *testin
 	sess.StartSwitchVideoGate(4, now, "test")
 
 	writes := 0
-	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(4, true, true, 6), now.Add(time.Second), func([]byte) (int, error) {
+	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(4, true, true, 6), now.Add(time.Second), func(b []byte) (int, error) {
 		writes++
 		if writes == 2 {
 			return 0, errors.New("track failed")
 		}
-		return 1, nil
+		return len(b), nil
 	})
 
 	if result.emitted || writes != 2 || !sess.IsSwitchVideoGateActive() || sess.SwitchVideoGateReleasing {
@@ -77,9 +77,9 @@ func TestWriteNormalizedVideoAccessUnitAbortsReservationOnWriteFailure(t *testin
 	}
 
 	writes = 0
-	if writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(4, false, true, 1), now.Add(2*time.Second), func([]byte) (int, error) {
+	if writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(4, false, true, 1), now.Add(2*time.Second), func(b []byte) (int, error) {
 		writes++
-		return 1, nil
+		return len(b), nil
 	}).emitted || writes != 0 {
 		t.Fatalf("P-frame passed after failed IDR: writes=%d", writes)
 	}
@@ -122,14 +122,14 @@ func TestWriteNormalizedVideoAccessUnitRejectsStaleGenerationAfterRelease(t *tes
 	now := time.Unix(300, 0)
 	sess := &session.Session{ID: "gate-stale", VideoAUNormalizeEnabled: true, SwitchGeneration: 5}
 	sess.StartSwitchVideoGate(5, now, "test")
-	if !writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(5, true, true, session.MinSwitchVideoGateIDRPackets), now, func([]byte) (int, error) { return 1, nil }).gateReleased {
+	if !writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(5, true, true, session.MinSwitchVideoGateIDRPackets), now, func(b []byte) (int, error) { return len(b), nil }).gateReleased {
 		t.Fatal("expected generation 5 release")
 	}
 
 	writes := 0
-	if writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(4, true, true, 1), now, func([]byte) (int, error) {
+	if writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(4, true, true, 1), now, func(b []byte) (int, error) {
 		writes++
-		return 1, nil
+		return len(b), nil
 	}).emitted || writes != 0 {
 		t.Fatalf("stale generation passed after release: writes=%d", writes)
 	}
@@ -198,9 +198,9 @@ func TestWriteNormalizedVideoAccessUnitAcceptsSmallCompleteIDR(t *testing.T) {
 	}
 
 	writes := 0
-	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, true, true, 6), now.Add(7*time.Millisecond), func([]byte) (int, error) {
+	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, true, true, 6), now.Add(7*time.Millisecond), func(b []byte) (int, error) {
 		writes++
-		return 1, nil
+		return len(b), nil
 	})
 	if !result.emitted || !result.gateReleased || writes != 6 {
 		t.Fatalf("small complete IDR: emitted=%v released=%v writes=%d", result.emitted, result.gateReleased, writes)
@@ -215,9 +215,9 @@ func TestWriteNormalizedVideoAccessUnitHoldsUndersizedIDR(t *testing.T) {
 	}
 
 	writes := 0
-	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, true, true, 5), now.Add(75*time.Millisecond), func([]byte) (int, error) {
+	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, true, true, 5), now.Add(75*time.Millisecond), func(b []byte) (int, error) {
 		writes++
-		return 1, nil
+		return len(b), nil
 	})
 	if result.emitted || result.gateReleased || writes != 0 || !sess.IsSwitchVideoGateActive() {
 		t.Fatalf("tiny IDR hold: emitted=%v released=%v writes=%d active=%v",
@@ -229,16 +229,16 @@ func TestWriteNormalizedVideoAccessUnitHoldsUndersizedIDR(t *testing.T) {
 	}
 
 	pWrites := 0
-	pframe := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, false, true, 4), now.Add(200*time.Millisecond), func([]byte) (int, error) {
+	pframe := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, false, true, 4), now.Add(200*time.Millisecond), func(b []byte) (int, error) {
 		pWrites++
-		return 1, nil
+		return len(b), nil
 	})
 	if pframe.emitted || pWrites != 0 {
 		t.Fatalf("P-frame passed while holding: emitted=%v writes=%d", pframe.emitted, pWrites)
 	}
 
-	full := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, true, true, 24), now.Add(400*time.Millisecond), func([]byte) (int, error) {
-		return 1, nil
+	full := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(1, true, true, 24), now.Add(400*time.Millisecond), func(b []byte) (int, error) {
+		return len(b), nil
 	})
 	if !full.emitted || !full.gateReleased {
 		t.Fatalf("full IDR did not release gate: %+v", full)
@@ -247,7 +247,7 @@ func TestWriteNormalizedVideoAccessUnitHoldsUndersizedIDR(t *testing.T) {
 
 func TestWriteNormalizedVideoAccessUnitCachesIDRAfterTrackWriteFailure(t *testing.T) {
 	sess := &session.Session{ID: "idr-write-fail", VideoAUNormalizeEnabled: true}
-	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(0, true, true, 2), time.Now(), func([]byte) (int, error) {
+	result := writeNormalizedVideoAccessUnit(sess, normalizedVideoAU(0, true, true, 2), time.Now(), func(b []byte) (int, error) {
 		return 0, errors.New("DTLS transport has not started yet")
 	})
 	if result.emitted {

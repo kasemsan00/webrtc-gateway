@@ -64,6 +64,7 @@ func (s *Session) drainSenderRTCP(sender *webrtc.RTPSender, pc *webrtc.PeerConne
 				s.mu.RLock()
 				if s.PeerConnection == pc {
 					s.notePathReports(2, rr.Reports, r.SSRC, 48000)
+					s.noteReceiverAudioJitter(r.Jitter)
 					if adapt {
 						s.pacing.audio.Store(&audioFeedback{time.Now(), time.Duration(r.Jitter) * time.Second / 48000, r.FractionLost})
 					}

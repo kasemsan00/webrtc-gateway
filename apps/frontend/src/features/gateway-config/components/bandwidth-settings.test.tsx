@@ -41,6 +41,11 @@ const policy = {
   liveLimit: 100,
   pathEvery: 1,
   pathRetentionDays: 0,
+  graphSeconds: 1,
+  graphFineDays: 30,
+  graphRollupSeconds: 15,
+  graphDays: 90,
+  diagnosticsDays: 30,
   lossPercent: 5,
   severePercent: 15,
   cleanReports: 3,
@@ -91,9 +96,16 @@ it('shows the live call and validates limits before applying the current revisio
   screen.getByLabelText('Sample every N ticks')
   const min = await screen.findByLabelText('Minimum video · kbps')
   const save = screen.getByText('Save & apply')
+  screen.getByText(/Every 1 s for 30 days, then every 15 s until day 90/)
+  const days = screen.getByLabelText('Total graph retention · days')
+  fireEvent.change(days, { target: { value: '20' } })
+  expect(save.hasAttribute('disabled')).toBe(true)
+  fireEvent.change(days, { target: { value: '30' } })
+  screen.getByText(/without downsampling/)
   fireEvent.change(min, { target: { value: '10' } })
   expect(save.hasAttribute('disabled')).toBe(true)
   fireEvent.click(screen.getByText('Restore defaults'))
+  fireEvent.change(days, { target: { value: '30' } })
   fireEvent.change(screen.getByLabelText(/Agent frame rate ceiling/), {
     target: { value: '24' },
   })
@@ -105,7 +117,7 @@ it('shows the live call and validates limits before applying the current revisio
     expect.stringContaining('/config/bandwidth'),
     expect.objectContaining({
       method: 'PUT',
-      body: JSON.stringify({ ...policy, agentFps: 24 }),
+      body: JSON.stringify({ ...policy, graphDays: 30, agentFps: 24 }),
     }),
   )
 })

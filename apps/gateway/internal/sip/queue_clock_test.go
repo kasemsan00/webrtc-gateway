@@ -55,7 +55,7 @@ func TestQueueClockIdentification(t *testing.T) {
 		start := time.Now().Add(-4 * time.Second)
 		q := newVideoQueue(128)
 		sess := &session.Session{}
-		sess.ObserveQueueVideo()
+		sess.WatchCallFlow(false, true, true)
 		q.prompt = &promptVideo{continuous: true, timing: promptTiming{report: sess.NoteQueueClock}}
 		origin := uint32(0xffffff50)
 		var last uint32
@@ -68,7 +68,7 @@ func TestQueueClockIdentification(t *testing.T) {
 					nal = 7
 				}
 				p := handoffFrame(at, raw, 9, nal, part == 1)
-				sess.NoteSIPIngress(true, p.data, nil, at)
+				sess.NoteFlowPacket(len(p.data), at)
 				q.push(p, true)
 				p, ok, _ := q.pop(func(time.Time) bool { return false })
 				if !ok {

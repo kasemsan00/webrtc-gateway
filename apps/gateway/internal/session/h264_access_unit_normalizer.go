@@ -31,6 +31,7 @@ const (
 // H264AccessUnitNormalizerConfig bounds memory and latency while an H.264
 // access unit is assembled from reordered RTP packets.
 type H264AccessUnitNormalizerConfig struct {
+	DropSession    *Session // optional, atomics only on discarded AUs
 	MobileRecovery func() bool
 	MaxPackets     int
 	MaxBytes       int
@@ -44,12 +45,15 @@ type H264AccessUnitNormalizerConfig struct {
 // NormalizedH264AccessUnit is emitted only after the source marker and H.264
 // fragmentation have proved that the whole access unit is present.
 type NormalizedH264AccessUnit struct {
-	Packets               []*rtp.Packet
-	IsIDR                 bool
-	InjectedParameterSets bool
-	ParameterSetsReady    bool
-	Generation            int
-	SourceTimestamp       uint32
+	// Earliest and latest actual ingress of this complete AU, even if the
+	// marker preceded a reordered slice. A zero time is an untimed source.
+	FirstIngress, LastIngress time.Time
+	Packets                   []*rtp.Packet
+	IsIDR                     bool
+	InjectedParameterSets     bool
+	ParameterSetsReady        bool
+	Generation                int
+	SourceTimestamp           uint32
 	// Discontinuity is set when this access unit's outbound timestamp did not
 	// follow the previous source delta. Nil on a continuous frame.
 	Discontinuity *H264TimestampDiscontinuity
@@ -93,17 +97,18 @@ type H264AccessUnitNormalizer struct {
 	emit   func(NormalizedH264AccessUnit)
 	now    func() time.Time
 
-	haveAU      bool
-	sourceTS    uint32
-	startedAt   time.Time
-	packets     []*rtp.Packet
-	bytes       int
-	invalid     bool
-	overflow    bool
-	haveLastSeq bool
-	lastSeq     uint16
-	fuOpen      bool
-	fuNALType   uint8
+	haveAU                    bool
+	sourceTS                  uint32
+	startedAt                 time.Time
+	firstIngress, lastIngress time.Time
+	packets                   []*rtp.Packet
+	bytes                     int
+	invalid                   bool
+	overflow                  bool
+	haveLastSeq               bool
+	lastSeq                   uint16
+	fuOpen                    bool
+	fuNALType                 uint8
 	// prevSeq is the last packet seen across access units; boundaryGap is set
 	// when the current AU's first packet does not follow it, i.e. a packet
 	// was lost at the AU boundary (possibly this AU's first slice).
@@ -129,6 +134,8 @@ type H264AccessUnitNormalizer struct {
 	generation                       int
 	forceParameterSetPrefixRemaining int
 
+	fault             auReason
+	seen              int
 	droppedIncomplete uint64
 	droppedOverflow   uint64
 	emitted           uint64
@@ -181,32 +188,54 @@ func (n *H264AccessUnitNormalizer) SetParameterSets(sps, pps []byte) {
 // Push accepts packets after sequence reordering. Emission is synchronous, but
 // the callback runs without the normalizer lock held.
 func (n *H264AccessUnitNormalizer) Push(packet *rtp.Packet) {
+	n.PushAt(packet, time.Time{})
+}
+
+func (n *H264AccessUnitNormalizer) PushAt(packet *rtp.Packet, arrived time.Time) {
 	if packet == nil || len(packet.Payload) == 0 {
 		return
 	}
 
 	var result *NormalizedH264AccessUnit
 	n.mu.Lock()
-	n.pushLocked(packet, &result)
+	n.pushLocked(packet, arrived, &result)
 	n.mu.Unlock()
 	if result != nil && n.emit != nil {
 		n.emit(*result)
 	}
 }
 
-func (n *H264AccessUnitNormalizer) pushLocked(packet *rtp.Packet, result **NormalizedH264AccessUnit) {
+func (n *H264AccessUnitNormalizer) pushLocked(packet *rtp.Packet, arrived time.Time, result **NormalizedH264AccessUnit) {
 	now := n.now()
 	if n.haveAU && (packet.Timestamp != n.sourceTS || now.Sub(n.startedAt) > n.config.MaxAge) {
-		n.dropCurrentLocked(false)
+		why := auIncompleteMarker
+		if packet.Timestamp == n.sourceTS {
+			why = auAge
+		}
+		n.dropCurrentLocked(why)
 	}
 	if !n.haveAU {
 		n.startLocked(packet.Timestamp, now)
+		n.firstIngress, n.lastIngress = arrived, arrived
+	} else if n.firstIngress.IsZero() || arrived.IsZero() {
+		n.firstIngress, n.lastIngress = time.Time{}, time.Time{}
+	} else {
+		if arrived.Before(n.firstIngress) {
+			n.firstIngress = arrived
+		}
+		if arrived.After(n.lastIngress) {
+			n.lastIngress = arrived
+		}
 	}
 
 	if !n.haveLastSeq {
 		n.boundaryGap = n.havePrevSeq && packet.SequenceNumber != n.prevSeq+1
 	}
+	n.seen++
 	if n.haveLastSeq && packet.SequenceNumber != n.lastSeq+1 {
+		if n.fault == auUnspecified {
+			n.fault = auGap
+		}
 		n.invalid = true
 	}
 	n.haveLastSeq = true
@@ -224,6 +253,10 @@ func (n *H264AccessUnitNormalizer) pushLocked(packet *rtp.Packet, result **Norma
 		cloned := packet.Clone()
 		n.packets = append(n.packets, cloned)
 		if !n.observePayloadLocked(cloned.Payload) {
+			n.fault = auBadPayload
+			if p := cloned.Payload; len(p) >= 3 && p[0]&31 == 28 && p[1]&128 == 0 && !n.fuOpen {
+				n.fault = auOrphanFragment
+			}
 			n.invalid = true
 		}
 	}
@@ -232,7 +265,11 @@ func (n *H264AccessUnitNormalizer) pushLocked(packet *rtp.Packet, result **Norma
 		return
 	}
 	if n.invalid || n.fuOpen || len(n.packets) == 0 || n.missingFirstSliceLocked() {
-		n.dropCurrentLocked(n.overflow)
+		why := auFirstSlice
+		if n.fuOpen {
+			why = auFragmentOpen
+		}
+		n.dropCurrentLocked(why)
 		return
 	}
 
@@ -310,6 +347,7 @@ func (n *H264AccessUnitNormalizer) observePayloadLocked(payload []byte) bool {
 func (n *H264AccessUnitNormalizer) finishLocked() NormalizedH264AccessUnit {
 	packets := n.packets
 	sourceTimestamp := n.sourceTS
+	first, last := n.firstIngress, n.lastIngress
 	hasSPS, hasPPS, isIDR := inspectAccessUnit(packets)
 	n.cachedSPS = updateCachedNALFromPackets(n.cachedSPS, packets, 7)
 	n.cachedPPS = updateCachedNALFromPackets(n.cachedPPS, packets, 8)
@@ -326,7 +364,7 @@ func (n *H264AccessUnitNormalizer) finishLocked() NormalizedH264AccessUnit {
 	// only after the switch video gate accepts the access unit.
 	n.resetCurrentLocked()
 	return NormalizedH264AccessUnit{
-		Packets: packets, IsIDR: isIDR, InjectedParameterSets: injected,
+		FirstIngress: first, LastIngress: last, Packets: packets, IsIDR: isIDR, InjectedParameterSets: injected,
 		ParameterSetsReady: parameterSetsReady, Generation: n.generation, SourceTimestamp: sourceTimestamp,
 	}
 }
@@ -450,9 +488,10 @@ func (n *H264AccessUnitNormalizer) applyOutboundRTPLocked(packets []*rtp.Packet,
 	}
 }
 
-func (n *H264AccessUnitNormalizer) dropCurrentLocked(overflow bool) {
+func (n *H264AccessUnitNormalizer) dropCurrentLocked(why auReason) {
 	if n.haveAU {
-		if overflow {
+		n.noteDiscard(why)
+		if n.overflow {
 			n.droppedOverflow++
 		} else {
 			n.droppedIncomplete++
@@ -462,6 +501,7 @@ func (n *H264AccessUnitNormalizer) dropCurrentLocked(overflow bool) {
 }
 
 func (n *H264AccessUnitNormalizer) resetCurrentLocked() {
+	n.fault, n.seen = auUnspecified, 0
 	n.haveAU = false
 	n.packets = nil
 	n.bytes = 0
@@ -486,7 +526,7 @@ func (n *H264AccessUnitNormalizer) Stats() H264AccessUnitNormalizerStats {
 func (n *H264AccessUnitNormalizer) Drain() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.dropCurrentLocked(false)
+	n.dropCurrentLocked(auClose)
 }
 
 // RewriteForReplay assigns a new continuous outbound sequence and timestamp to
@@ -537,7 +577,7 @@ func (n *H264AccessUnitNormalizer) ResetForSwitch(generation int) {
 func (n *H264AccessUnitNormalizer) ResetForStreamSwitch(generation int, reason string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.dropCurrentLocked(false)
+	n.dropCurrentLocked(auSwitch)
 	n.cachedSPS = nil
 	n.cachedPPS = nil
 	n.generation = generation

@@ -207,6 +207,9 @@ func captureStandardLogs(t *testing.T, fn func()) string {
 	log.SetPrefix("")
 
 	fn()
+	// Detach the buffer under log.Logger's lock before reading it. Push
+	// delivery can continue on its worker after the test callback returns.
+	log.SetOutput(prevWriter)
 	return buf.String()
 }
 

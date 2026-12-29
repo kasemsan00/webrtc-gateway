@@ -43,6 +43,46 @@ func handoffAudio(seq uint16, ts, ssrc uint32) *rtp.Packet {
 	return &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: seq, Timestamp: ts, SSRC: ssrc}, Payload: []byte{0xf8, 0xff, 0xfe}}
 }
 
+func TestQueueHandoffMatchedOpusSkipsPendingPromptWithStableClock(t *testing.T) {
+	for _, matched := range []bool{false, true} {
+		a := newPromptAudio()
+		a.auto = &session.Session{}
+		start := time.Now()
+		// Keep a continuous SSRC and clock across the bridge, including sequence wrap.
+		first := uint16(65534)
+		sent := 0
+		send := func(b []byte) bool {
+			t.Helper()
+			if b[12] != 0xf8 || len(b) < 14 || b[13] != byte(10+sent) ||
+				binary.BigEndian.Uint16(b[2:]) != first+uint16(sent) ||
+				binary.BigEndian.Uint32(b[4:]) != uint32(sent+1)*opusStep {
+				t.Fatal("live audio continuity or stale prompt", sent)
+			}
+			sent++
+			return true
+		}
+		for i := 0; i < 4; i++ {
+			p := handoffAudio(first+uint16(i), uint32(i+1)*opusStep, 1)
+			if i >= 2 {
+				p.Payload = append([]byte{0xf8, byte(8 + i)}, make([]byte, 36)...)
+				a.agentOpus = matched
+			}
+			data, _ := p.Marshal()
+			if a.ring != nil {
+				if !a.forwardOpus(data, p, true, start.Add(time.Duration(i)*time.Millisecond), send) {
+					t.Fatal("unexpected write failure")
+				}
+			} else {
+				a.mapLive(data, p)
+				send(data)
+			}
+		}
+		if matched && (sent != 2 || a.ring != nil) || !matched && (sent != 0 || a.ring == nil || a.ring.size != 4) {
+			t.Fatalf("matched=%v sent=%d", matched, sent)
+		}
+	}
+}
+
 func TestQueueHandoffAudio(t *testing.T) {
 	for _, ssrc := range []uint32{1, 2} {
 		a := newPromptAudio()
@@ -302,7 +342,10 @@ func TestQueueHandoffUDPReader(t *testing.T) {
 	sess := &session.Session{ID: "prompt-udp", AudioTrack: track, State: session.StateActive}
 	sess.SetSIPOpusPT(107)
 	done := make(chan struct{})
-	go func() { defer close(done); srv.handleAudioRTPPacketsForSession(conn, sess, true) }()
+	go func() {
+		defer close(done)
+		srv.handleAudioRTPPacketsForSession(conn, sess, queueHandoffOptions{paceAudio: true})
+	}()
 	defer func() {
 		sess.SetState(session.StateEnded)
 		conn.Close()

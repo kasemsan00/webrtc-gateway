@@ -66,6 +66,8 @@ type Session struct {
 	fastDialDestination        string
 	fastDialCommitted          bool
 	initialTrickle             chan webrtc.ICECandidateInit
+	answerICE                  *AnswerICE // under mu
+	offerTiming                atomic.Pointer[OfferTiming]
 	ID                         string                 `json:"id"`
 	PeerConnection             *webrtc.PeerConnection `json:"-"`
 	AudioTrack                 AudioEgressTrack       `json:"-"`
@@ -233,6 +235,7 @@ type Session struct {
 	sipRTCPFBMinInterval                  time.Duration        `json:"-"`
 	sipRTCPFBGuard                        time.Duration        `json:"-"`
 	sipKeyframeINFO                       func(reason string)  `json:"-"`
+	videoInfo                             videoInfoState
 	uplinkVideoPacketSeen                 bool                 `json:"-"`
 	lastUplinkPacketMarker                bool                 `json:"-"`
 	lastUplinkPacketAt                    time.Time            `json:"-"`
@@ -1114,7 +1117,11 @@ func (s *Session) attachInitialPeerConnectionCallbacks(peerConnection *webrtc.Pe
 				if s.GetState() == StateEnded {
 					return
 				}
-				s.RequestSIPVideoIDRReplay("ice-connected")
+				if sendImmediateFIR {
+					s.RequestSIPVideoIDRReplay("ice-connected")
+				} else {
+					s.RequestSIPVideoIDRReplay("ice-startup-retry")
+				}
 				s.SendFIRToAsterisk()
 				time.Sleep(250 * time.Millisecond)
 				if s.GetState() == StateEnded {

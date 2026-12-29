@@ -199,6 +199,7 @@ func buildGatewaySettingEngine(iceCfg config.WebRTCICEConfig, mux *iceMuxSet, lo
 		return se, err
 	}
 
+	configureICENet(&se)
 	if resolved.interfaceFilter != nil {
 		se.SetInterfaceFilter(resolved.interfaceFilter)
 	}
