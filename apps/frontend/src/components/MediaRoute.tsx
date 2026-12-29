@@ -67,7 +67,7 @@ const meanings: Record<Route, string> = {
   nomedia: 'สายจบด้วยข้อผิดพลาดและไม่มีหลักฐานสื่อที่เก็บไว้',
   detecting: 'สายยังทำงานอยู่ รอข้อมูล SDP หรือ RTP',
   matched:
-    'พบ IP และพอร์ต RTP ตรงกับ SDP ตรวจสอบขารับและส่งแยกกัน ยังสรุปการผ่าน Relay ไม่ได้',
+    'พบ IP และพอร์ต RTP ตรงกับ SDP อย่างน้อยหนึ่งทิศทาง ถ้า SDP ระบุ Asterisk และตรงทั้งขารับและส่งของทุกสื่อที่ตรวจพบ จะแสดง RTP ↔ Asterisk SDP การตรงกันยังยืนยันการข้าม Relay ไม่ได้',
   peer: 'พบปลายทาง RTP แต่ยังระบุบทบาทไม่ได้',
   pbxsdp: 'SDP ระบุชื่อ Asterisk แต่ไม่มีข้อมูล RTP ยืนยัน',
   sdp: 'พบเฉพาะปลายทางใน SDP',
@@ -140,6 +140,14 @@ export function routeKey(m?: Profile): Route {
 export function RouteCell({ media: m }: { media?: Profile }) {
   const key = routeKey(m)
   const [label, style] = routes[key]
+  const e = m?.evidence
+  const matchedAsterisk =
+    key === 'matched' &&
+    e?.asterisk === true &&
+    !!(e.audio || e.video) &&
+    [e.audio, e.video].every(
+      (track) => !track || (track.route === 'matched' && track.same === true),
+    )
   const reason = routeReason(m?.Reason)
   return (
     <div
@@ -161,7 +169,7 @@ export function RouteCell({ media: m }: { media?: Profile }) {
       <span
         className={'inline-flex rounded-md px-2 text-xs font-semibold ' + style}
       >
-        {label}
+        {matchedAsterisk ? 'RTP ↔ Asterisk SDP' : label}
       </span>
       <div className="text-[11px] text-muted-foreground">
         {m?.Configured && m.Configured + ' · '}

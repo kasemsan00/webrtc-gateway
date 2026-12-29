@@ -336,6 +336,11 @@ export function BandwidthSettings() {
                 </label>
               ))}
             </div>
+            <p className="text-xs text-muted-foreground">
+              Pace video packets also smooths early live H.264 frames in paired
+              calls. The Gateway schedules up to 16 ms for early delta frames
+              and sends keyframes without this extra wait.
+            </p>
             {[
               'Adaptive bitrate and audio',
               'Video retransmission',

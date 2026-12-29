@@ -16,6 +16,7 @@ import (
 func (s *Server) sendWSMessage(client *WSClient, msg WSMessage) {
 	if msg.SessionID != "" && (msg.Type == "answer" || msg.Type == "state") && (client.agentOnly || client.agentDeviceOnly) {
 		msg.VideoMetricsV1 = true
+		msg.ObserveFrameV1 = true
 	}
 	data, err := json.Marshal(msg)
 	if err != nil {

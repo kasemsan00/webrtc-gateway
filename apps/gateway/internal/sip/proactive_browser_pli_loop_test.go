@@ -2,9 +2,12 @@ package sip
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,8 +18,34 @@ import (
 	"webrtc-sip-gateway/internal/session"
 )
 
-func captureStdoutForTest(t *testing.T, fn func()) string {
+// Other tests can still have Pion feedback writers running. Run the two
+// log assertions in isolated test processes so no live writer can race
+// with a process-wide stdout replacement. No SIP services are started.
+func runLogTestInChild(t *testing.T) bool {
 	t.Helper()
+	const key = "GATEWAY_TEST_LOG_OWNER"
+	if os.Getenv(key) == t.Name() {
+		return false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.timeout=10s")
+	cmd.Env = append(os.Environ(), key+"="+t.Name())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated log assertion: %v\n%s", err, out)
+	}
+	return true
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	if os.Getenv("GATEWAY_TEST_LOG_OWNER") != t.Name() {
+		t.Fatal("log capture requires isolated test")
+	}
 	orig := os.Stdout
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -42,6 +71,9 @@ func captureStdoutForTest(t *testing.T, fn func()) string {
 }
 
 func TestStartProactiveBrowserPLIBacksOffWithoutBurningThrottleWhenNotReady(t *testing.T) {
+	if runLogTestInChild(t) {
+		return
+	}
 	srv := &Server{}
 	sess := &session.Session{ID: "pli-backoff-test"}
 
@@ -52,7 +84,7 @@ func TestStartProactiveBrowserPLIBacksOffWithoutBurningThrottleWhenNotReady(t *t
 	})
 
 	done := make(chan struct{})
-	out := captureStdoutForTest(t, func() {
+	out := captureStdout(t, func() {
 		go func() {
 			defer close(done)
 			srv.startProactiveBrowserPLIForSession(sess)

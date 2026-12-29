@@ -32,5 +32,5 @@ func sipVideoTimestampJumped(havePrev bool, prev, next uint32) bool {
 	if !havePrev {
 		return false
 	}
-	return next-prev > sipVideoTimestampJumpThreshold
+	return sipVideoTimestampFar(prev, next)
 }

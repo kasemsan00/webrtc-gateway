@@ -510,6 +510,13 @@ func (s *Server) NotifyIncomingCall(sessionID, from, to string, trunkID int64) {
 		return
 	}
 	hasVideo := s.incomingSessionHasVideo(sessionID)
+	if hasVideo && s.sessionMgr != nil {
+		if incoming, ok := s.sessionMgr.GetSession(sessionID); ok {
+			if peer := s.findBridgedPublicSession(incoming); peer != nil {
+				peer.NoteBridgeOffer(incoming)
+			}
+		}
+	}
 	hasVideoValue := strconv.FormatBool(hasVideo)
 	targetIDs := s.incomingTargetTrunkIDs(trunkID)
 
@@ -787,6 +794,7 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 	log.Printf("📞 Transferring SIP data from session %s to WebRTC session %s", incomingSess.ID, webrtcSess.ID)
 
 	// Transfer SIP transaction and request to WebRTC session (thread-safe)
+	webrtcSess.VideoStage("accept")
 	webrtcSess.CopyIncomingInviteFrom(incomingSess)
 	_, from, to, sipCallID := incomingSess.GetCallInfo()
 	webrtcSess.SetCallInfo("inbound", from, to, sipCallID)
@@ -820,6 +828,13 @@ func (s *Server) handleWSAccept(client *WSClient, msg WSMessage) {
 		return
 	}
 
+	// At this point the winning desktop has applied the answer, bound
+	// this exact engine and successfully accepted the SIP transaction.
+	if incomingSess == callSession && client.answerIceV1 {
+		if pending := callSession.TakeAnswerICE(client.clientID); pending != nil {
+			go s.sendGatheredICE(client, callSession, pending.Candidates(), pending)
+		}
+	}
 	s.upsertSessionDirectory(ctx, callSession.ID)
 	if incomingSessionID != callSession.ID {
 		s.sessionMgr.DeleteSession(incomingSessionID)
@@ -905,6 +920,7 @@ func (s *Server) kickBridgedCallerUplinkOnAccept(agentSess *session.Session) {
 	if !peer.MarkBridgedPeerAnswered() {
 		return
 	}
+	peer.NoteBridgeAnswer(agentSess, time.Now())
 	log.Printf("[%s] 📈 bridged_peer_answered kicking caller uplink keyframe session=%s", agentSess.ID, peer.ID)
 	peer.KickUplinkKeyframeForSIPDecoder("bridged-peer-answered")
 	if restarter, ok := s.sipMaker.(periodicPLIRestarter); ok {

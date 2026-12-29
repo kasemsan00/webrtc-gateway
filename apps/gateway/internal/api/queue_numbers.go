@@ -14,8 +14,9 @@ import (
 )
 
 type queueSettings struct {
-	Revision int64             `json:"revision"`
-	Rules    []sip.QueueNumber `json:"rules"`
+	Revision int64              `json:"revision"`
+	Rules    []sip.QueueNumber  `json:"rules"`
+	Controls *sip.QueueControls `json:"controls"`
 }
 
 func (s *Server) queueGateway() *sip.Server {
@@ -29,14 +30,18 @@ func (s *Server) queueGateway() *sip.Server {
 func (s *Server) readQueues(ctx context.Context, gw *sip.Server, after int64) (queueSettings, error) {
 	var cfg queueSettings
 	var raw []byte
-	err := s.logStore.GetDB().QueryRow(ctx, "SELECT revision,rules FROM gateway_queue_numbers WHERE singleton AND revision > $1", after).Scan(&cfg.Revision, &raw)
+	var c sip.QueueControls
+	err := s.logStore.GetDB().QueryRow(ctx, `SELECT revision,rules,detection,video_timing,adaptive_audio,agent_keyframe,monitor
+		FROM gateway_queue_numbers WHERE singleton AND revision > $1`, after).
+		Scan(&cfg.Revision, &raw, &c.Detection, &c.VideoTiming, &c.AdaptiveAudio, &c.AgentKeyframe, &c.Monitor)
 	if err != nil {
 		return cfg, err
 	}
 	if err = json.Unmarshal(raw, &cfg.Rules); err != nil {
 		return cfg, err
 	}
-	policy, err := sip.NewQueuePolicy(cfg.Revision, cfg.Rules)
+	cfg.Controls = &c
+	policy, err := sip.NewQueuePolicyWithControls(cfg.Revision, cfg.Rules, c)
 	if err == nil {
 		gw.PublishQueuePolicy(policy)
 	}
@@ -94,20 +99,34 @@ func (s *Server) handleQueueNumbers(w http.ResponseWriter, r *http.Request) {
 			s.respondError(w, 400, "Invalid queue settings")
 			return
 		}
-		policy, invalid := sip.NewQueuePolicy(cfg.Revision+1, cfg.Rules)
+		// A list-only request from an older web client must not silently turn
+		// off auto-detection. The revision check below protects both fields.
+		if cfg.Controls == nil {
+			current, readErr := s.readQueues(ctx, gw, 0)
+			if readErr != nil {
+				s.respondError(w, 503, "Queue storage unavailable")
+				return
+			}
+			cfg.Controls = current.Controls
+		}
+		c := *cfg.Controls
+		policy, invalid := sip.NewQueuePolicyWithControls(cfg.Revision+1, cfg.Rules, c)
 		if invalid != nil {
 			s.respondError(w, 400, invalid.Error())
 			return
 		}
 		raw, _ := json.Marshal(cfg.Rules)
-		err = s.logStore.GetDB().QueryRow(ctx, "UPDATE gateway_queue_numbers SET rules=$1,revision=revision+1 WHERE singleton AND revision=$2 RETURNING revision", raw, cfg.Revision).Scan(&cfg.Revision)
+		err = s.logStore.GetDB().QueryRow(ctx, `UPDATE gateway_queue_numbers
+			SET rules=$1,revision=revision+1,detection=$3,video_timing=$4,adaptive_audio=$5,agent_keyframe=$6,monitor=$7
+			WHERE singleton AND revision=$2 RETURNING revision`, raw, cfg.Revision, c.Detection, c.VideoTiming,
+			c.AdaptiveAudio, c.AgentKeyframe, c.Monitor).Scan(&cfg.Revision)
 		if errors.Is(err, pgx.ErrNoRows) {
 			s.respondError(w, 409, "Queue numbers changed. Reload and review.")
 			return
 		}
 		if err == nil {
 			gw.PublishQueuePolicy(policy)
-			log.Printf("Admin updated queue numbers revision=%d count=%d", cfg.Revision, len(cfg.Rules))
+			log.Printf("Admin updated queue video revision=%d mode=%s saved=%d", cfg.Revision, c.Detection, len(cfg.Rules))
 		}
 	} else {
 		cfg, err = s.readQueues(ctx, gw, 0)

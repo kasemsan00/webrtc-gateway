@@ -51,7 +51,22 @@ func (s *Server) handleWSMessage(client *WSClient, message []byte) {
 	case "video_metrics":
 		if client != nil && (client.agentOnly || client.agentDeviceOnly) && msg.ClientVideo != nil && s.clientOwnsSession(client, msg.SessionID) {
 			if sess, ok := s.sessionMgr.GetSession(msg.SessionID); ok {
-				sess.RecordClientVideo(*msg.ClientVideo, time.Now())
+				now := time.Now()
+				video := *msg.ClientVideo
+				if !msg.ObserveFrameV1 {
+					video.Window = nil
+				}
+				if sess.RecordClientVideo(video, now) {
+					sess.RecordRenderer(msg.ClientVideo.Platform, msg.ClientPlayout)
+					if probe := sess.RecordPlayout(msg.ObserveFrameV1, msg.FrameReceipt, msg.ClientAudio, now); probe != nil {
+						s.sendWSMessage(client, WSMessage{Type: "video_metrics", SessionID: msg.SessionID, FrameProbe: probe})
+					}
+					// Validate liveFrames (including optional cadence) only after a
+					// matching receipt. Standalone or unsolicited reports cannot drive media.
+					if msg.ObserveFrameV1 && msg.LiveFrames != nil {
+						sess.RecordLiveFrames(msg.LiveFrames, now)
+					}
+				}
 			}
 		}
 	case "offer":

@@ -177,6 +177,15 @@ func runAPIMode(ctx context.Context, cfg *config.Config, unicastAddress string, 
 
 	// Create session manager
 	sessionMgr := session.NewManager(cfg)
+	// A generated instance ID changes on restart. Persist statistics only
+	// when this instance has a stable key and a specific release.
+	flowInstance := ""
+	if cfg.Gateway.SingleInstance {
+		flowInstance = "single-instance"
+	} else if os.Getenv("GATEWAY_INSTANCE_ID") != "" {
+		flowInstance = cfg.Gateway.InstanceID
+	}
+	sessionMgr.RetainFlowSummary(logger.GetLogDir(), flowInstance, buildinfo.Version)
 	defer func() {
 		if err := sessionMgr.Close(); err != nil {
 			log.Printf("⚠️ Warning: failed to close session manager: %v", err)

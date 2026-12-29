@@ -31,13 +31,8 @@ func (h *k2VideoHistory) duplicate(s *Session, packet *rtp.Packet, stream string
 	if !s.k2VideoRecovery.Load() || len(packet.Payload) == 0 {
 		return false
 	}
-	if h.recent == nil {
-		h.recent = new([128]videoPacketID)
-	}
 	id := videoPacketID{ssrc: packet.SSRC, timestamp: packet.Timestamp, seq: packet.SequenceNumber, pt: packet.PayloadType, present: true}
-	slot := &h.recent[int(id.seq)%len(h.recent)]
-	if *slot != id {
-		*slot = id
+	if !h.seen(id) {
 		return false
 	}
 	if !h.reported {
@@ -45,4 +40,16 @@ func (h *k2VideoHistory) duplicate(s *Session, packet *rtp.Packet, stream string
 		h.reported = true
 	}
 	return true
+}
+
+func (h *k2VideoHistory) seen(id videoPacketID) bool {
+	if h.recent == nil {
+		h.recent = new([128]videoPacketID)
+	}
+	slot := &h.recent[int(id.seq)%len(h.recent)]
+	if *slot == id {
+		return true
+	}
+	*slot = id
+	return false
 }

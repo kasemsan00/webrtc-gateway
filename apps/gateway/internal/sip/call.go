@@ -146,10 +146,13 @@ func (s *Server) makeCall(destination, from string, sess *session.Session) error
 
 	remoteSDP := webrtcRemoteSDP(sess)
 	includeVideo := session.ShouldPrimeVideoForSIPOffer(remoteSDP)
-	// Snapshot the exact outbound destination before starting either reader.
+	// Snapshot policy once. Automatic detection is independent of the dial string.
 	handoff := s.queueHandoffFor(destination)
-	if includeVideo && handoff.continuous {
-		sess.ObserveQueueVideo()
+	if includeVideo && (handoff.automatic || handoff.continuous || handoff.stretchVideo) {
+		sess.WatchCallFlow(handoff.automatic, !handoff.noMonitor, !handoff.noKeyframe)
+		sess.SetQueueAudioPacing(handoff.automatic && handoff.paceAudio)
+	} else if handoff.automatic {
+		handoff = queueHandoffOptions{}
 	}
 	rtpPort, err := s.startRTPListenerForSession(sess, handoff)
 	if err != nil {
@@ -334,6 +337,9 @@ func (s *Server) awaitOutboundInvite(
 				continue
 
 			case res.IsProvisional():
+				if res.StatusCode == 182 {
+					sess.NoteSIPQueued()
+				}
 				// 100 Trying, 181 forwarded, 182 queued, 199 early dialog
 				// terminated: keep waiting for the final response.
 				continue
@@ -946,6 +952,8 @@ func (s *Server) acceptCall(sess *session.Session) error {
 		} else {
 			return fmt.Errorf("failed to send 200 OK: %w", err)
 		}
+	} else {
+		sess.VideoStage("ok")
 	}
 
 	s.storePayloadAndLogEvent(ctx, &logstore.PayloadRecord{
@@ -993,6 +1001,7 @@ func (s *Server) acceptCall(sess *session.Session) error {
 
 	// Update session state
 	sess.UpdateState(session.StateActive)
+	s.flushVideoInfo(sess)
 	s.notifySessionStateChange(sess, session.StateActive)
 	sess.StartVideoRecoveryBurst("sip-accept-ok")
 	s.logEvent(&logstore.Event{
@@ -1589,9 +1598,9 @@ func (s *Server) createBYERequest(sess *session.Session) (*sip.Request, error) {
 }
 
 // sendAckForInvite creates and sends an ACK request for a 200 OK response to INVITE
-func (s *Server) sendAckForInvite(inviteReq *sip.Request, res *sip.Response) {
+func (s *Server) sendAckForInvite(inviteReq *sip.Request, res *sip.Response) bool {
 	ackReq := s.buildAckForInvite(inviteReq, res)
-	s.sendBuiltAck(ackReq, ackReq.Recipient)
+	return s.sendBuiltAck(ackReq, ackReq.Recipient)
 }
 
 // buildAckForInvite builds the ACK for a 2xx to inviteReq. It travels along the
@@ -1689,15 +1698,17 @@ func inDialogRequest(req *sip.Request) bool {
 	return ok && tag != ""
 }
 
-func (s *Server) sendBuiltAck(ackReq *sip.Request, recipient sip.Uri) {
+func (s *Server) sendBuiltAck(ackReq *sip.Request, recipient sip.Uri) bool {
 	if s.sipClient == nil {
 		fmt.Printf("ACK not sent: sipClient is nil (Request-URI: %s)\n", recipient.String())
-		return
+		return false
 	}
 	if err := s.sipClient.WriteRequest(ackReq); err != nil {
 		fmt.Printf("Error sending ACK: %v\n", err)
+		return false
 	} else {
 		fmt.Printf("ACK sent successfully (Request-URI: %s)\n", recipient.String())
+		return true
 	}
 }
 
@@ -1713,7 +1724,7 @@ func (s *Server) completeOutboundInvite200(
 	dialogCSeq int,
 	authenticated bool,
 ) error {
-	s.sendAckForInvite(inviteReq, res)
+	acked := s.sendAckForInvite(inviteReq, res)
 	callIDValue := ""
 	if callID := inviteReq.CallID(); callID != nil {
 		callIDValue = callID.Value()
@@ -1771,6 +1782,10 @@ func (s *Server) completeOutboundInvite200(
 	}
 
 	sess.UpdateState(session.StateActive)
+	if acked {
+		sess.MarkVideoACK(callIDValue, "", "")
+	}
+	s.flushVideoInfo(sess)
 	s.notifySessionStateChange(sess, session.StateActive)
 	sess.StartVideoRecoveryBurst("sip-200-ok")
 	if authenticated {
@@ -1864,7 +1879,10 @@ func (s *Server) handleUnhandledSIPResponse(res *sip.Response) {
 		inviteReq = dialogReq
 	}
 	fmt.Printf("[%s] ACK retransmit for unhandled INVITE 200\n", sess.ID)
-	s.sendAckForInvite(inviteReq, res)
+	if s.sendAckForInvite(inviteReq, res) {
+		sess.MarkVideoACK(callIDValue, "", "")
+		s.flushVideoInfo(sess)
+	}
 }
 
 // trySendCancel sends a best-effort SIP CANCEL for an in-progress INVITE.

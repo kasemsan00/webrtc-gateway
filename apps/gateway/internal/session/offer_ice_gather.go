@@ -96,6 +96,7 @@ func WaitForOfferICEGatheringComplete(
 	hasNAT1To1 bool,
 	hasTURN bool,
 	timeout time.Duration,
+	incoming ...*AnswerICE,
 ) bool {
 	if pc == nil {
 		return false
@@ -120,6 +121,7 @@ func WaitForOfferICEGatheringComplete(
 		offerICEGatherPollInterval,
 		offerICENAT1To1TURNGatherGrace,
 		offerICEDefaultGatherGrace,
+		incoming...,
 	)
 }
 
@@ -133,6 +135,7 @@ func waitForOfferICEGathering(
 	pollInterval time.Duration,
 	nat1To1TurnGrace time.Duration,
 	defaultGrace time.Duration,
+	incoming ...*AnswerICE,
 ) bool {
 	if readLocalSDP == nil {
 		return false
@@ -165,8 +168,16 @@ func waitForOfferICEGathering(
 		}
 	}()
 
+	var changed <-chan struct{}
+	if len(incoming) == 1 && incoming[0] != nil {
+		changed = incoming[0].ready
+	}
 	evaluateSDP := func() bool {
-		summary := summarizeOfferICECandidates(readLocalSDP())
+		sdp := readLocalSDP()
+		if changed != nil && earlyAnswerCandidate(sdp) {
+			return true
+		}
+		summary := summarizeOfferICECandidates(sdp)
 		switch {
 		case hasNAT1To1:
 			if summary.hasRelay {
@@ -214,6 +225,10 @@ func waitForOfferICEGathering(
 			return false
 		case <-graceCh:
 			return true
+		case <-changed:
+			if evaluateSDP() {
+				return true
+			}
 		case <-ticker.C:
 			if evaluateSDP() {
 				return true

@@ -39,23 +39,27 @@ type pathRR struct {
 	jitter float64
 }
 type mediaPath struct {
-	rx         [4]pathStream
-	tx         [2]pathSender
-	reports    [4]atomic.Pointer[pathRR]
-	overflow   [2]atomic.Uint64
-	available  [2]atomic.Bool
-	epoch      atomic.Uint64
-	route      atomic.Uint32
-	queuePeak  atomic.Int64
-	queueDepth atomic.Int64
-	queueDelay atomic.Int64
-	next       atomic.Int64
-	interval   atomic.Int64
-	disabled   bool
+	rx          [4]pathStream
+	tx          [2]pathSender
+	reports     [4]atomic.Pointer[pathRR]
+	overflow    [2]atomic.Uint64
+	available   [2]atomic.Bool
+	epoch       atomic.Uint64
+	route       atomic.Uint32
+	asteriskSDP atomic.Pointer[asteriskPath]
+	queuePeak   atomic.Int64
+	queueDepth  atomic.Int64
+	queueDelay  atomic.Int64
+	next        atomic.Int64
+	interval    atomic.Int64
+	disabled    bool
 	// Only touched by the periodic sampler and terminal log snapshots.
 	// Packet processing and live viewers never acquire this lock.
 	sampleMu           sync.Mutex
 	lastPeer, lastDest [2]string
+	lastFlow           string
+	lastProgress       flowProgress
+	lastRoute          string
 	finalized          bool
 }
 type PathSnapshot struct {
@@ -67,6 +71,7 @@ type PathSnapshot struct {
 	Peer        [2]string           `json:"peer"`
 	Destination [2]string           `json:"dest"`
 	Route       string              `json:"route"`
+	AsteriskSDP bool                `json:"asteriskSDP,omitempty"`
 	Overflow    [2]*uint64          `json:"udp"`
 	Queue       [4]int64            `json:"q"` // depth, peak, max dequeue ms, cumulative evictions
 	Errors      [2]uint64           `json:"errors"`
@@ -100,6 +105,56 @@ func (s *Session) SetPathRoute(actual, requested string) {
 	}
 	s.path.route.Store(mode)
 }
+
+// An SDP fingerprint is a diagnostic hint only. Never use it to set the
+// SIP address, approve a bypass, negotiate a profile, or send feedback.
+type asteriskPath struct {
+	announced [2]string
+	rx, tx    [2]uint64
+}
+
+// Require fresh observations in both directions after every new peer SDP.
+// Only the periodic sampler compares endpoints. No extra work on RTP writes.
+func (s *Session) SetAsteriskPathHint(ep [2]netip.AddrPort) {
+	p := &s.path
+	if !s.PathEnabled() || ep == [2]netip.AddrPort{} {
+		p.asteriskSDP.Store(nil)
+		return
+	}
+	var a asteriskPath
+	for i, v := range ep {
+		if v.IsValid() {
+			a.announced[i] = v.String()
+		}
+		r := &p.rx[i]
+		r.mu.Lock()
+		a.rx[i] = r.totals[1]
+		r.mu.Unlock()
+		a.tx[i] = p.tx[i].bytes.Load()
+	}
+	p.asteriskSDP.Store(&a)
+}
+
+func (a *asteriskPath) matches(out *PathSnapshot) bool {
+	if a == nil || out.Route != "unknown" {
+		return false
+	}
+	seen := false
+	for i, ep := range a.announced {
+		in, outgoing := out.RX[i][1] > a.rx[i], out.TX[i] > a.tx[i]
+		if ep == "" {
+			if in || outgoing {
+				return false
+			}
+			continue
+		}
+		if !in || !outgoing || out.Peer[i] != ep || out.Destination[i] != ep {
+			return false
+		}
+		seen = true
+	}
+	return seen
+}
 func pathClock(video bool, pt byte) uint32 {
 	if video {
 		return 90000
@@ -120,13 +175,14 @@ func (s *Session) NoteSIPIngress(video bool, data []byte, addr *net.UDPAddr, now
 	i := 0
 	if video {
 		i = 1
-		if q := s.queueVideo.Load(); q != nil {
-			q.packet(data, now)
-		}
 	}
 	if !s.PathEnabled() {
 		return
 	}
+	if video {
+		s.observeFirstRTP(now)
+	}
+	s.notePromptWire(video, data, addr.AddrPort(), now)
 	s.path.rx[i].observe(data, addr.AddrPort(), now, pathClock(video, data[1]), s.path.epoch.Load())
 }
 func (s *Session) noteBrowserIngress(video bool, data []byte, now time.Time) {
@@ -296,6 +352,11 @@ func (s *Session) SamplePath(now time.Time, step time.Duration) *PathSnapshot {
 	out := s.readPath(now, step, true)
 	if out != nil {
 		p.lastPeer, p.lastDest = out.Peer, out.Destination
+		p.lastRoute = out.Route
+		if out.QueueVideo != nil {
+			p.lastFlow = out.QueueVideo.State
+			p.lastProgress = progress(out.QueueVideo)
+		}
 	}
 	return out
 }
@@ -318,7 +379,10 @@ func (s *Session) FinalPath(now time.Time) *PathSnapshot {
 		step = max(time.Millisecond, now.Sub(s.CreatedAt))
 	}
 	out := s.readPath(now, step, false)
-	if out == nil || (out.Peer == p.lastPeer && out.Destination == p.lastDest) {
+	// Preserve a handoff between samples even on a relay that keeps
+	// both endpoints unchanged. At most one existing terminal sample.
+	if out == nil || (out.Peer == p.lastPeer && out.Destination == p.lastDest && out.Route == p.lastRoute &&
+		(out.QueueVideo == nil || (out.QueueVideo.State == p.lastFlow && progress(out.QueueVideo) == p.lastProgress))) {
 		return nil
 	}
 	return out
@@ -333,7 +397,7 @@ func (s *Session) LivePath(now time.Time, step time.Duration) *PathSnapshot {
 }
 func (s *Session) readPath(now time.Time, step time.Duration, record bool) *PathSnapshot {
 	p := &s.path
-	out := &PathSnapshot{QueueVideo: s.queueSnapshot(), StepMS: step.Milliseconds(), Route: [...]string{"unknown", "relay", "direct", "direct PBX"}[p.route.Load()]}
+	out := &PathSnapshot{QueueVideo: s.queueSnapshotAt(now), StepMS: step.Milliseconds(), Route: [...]string{"unknown", "relay", "direct", "direct PBX"}[p.route.Load()]}
 	anyMedia := false
 	for i := range p.rx {
 		r := &p.rx[i]
@@ -371,6 +435,9 @@ func (s *Session) readPath(now time.Time, step time.Duration, record bool) *Path
 	}
 	if !anyMedia && out.TX == [2]uint64{} {
 		return nil
+	}
+	if p.asteriskSDP.Load().matches(out) {
+		out.Route, out.AsteriskSDP = "matched", true
 	}
 	peak, delay := p.queuePeak.Load(), p.queueDelay.Load()
 	if record {

@@ -1,35 +1,16 @@
 package sip
 
 import (
-	"bytes"
-	"io"
-	"os"
 	"strings"
 	"testing"
 
 	"webrtc-sip-gateway/internal/config"
 )
 
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	original := os.Stdout
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = writer
-	defer func() { os.Stdout = original }()
-
-	fn()
-	writer.Close()
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, reader); err != nil {
-		t.Fatal(err)
-	}
-	return buf.String()
-}
-
 func TestTrunkRoutineCycleLogsRequireDebugFlag(t *testing.T) {
+	if runLogTestInChild(t) {
+		return
+	}
 	tm := &TrunkManager{cfg: &config.Config{}}
 	out := captureStdout(t, func() {
 		tm.logTrunkInfoOrDebug(false, "📞 [TrunkManager] Acquired lease for trunk %d (until %s)\n", 7, "until")

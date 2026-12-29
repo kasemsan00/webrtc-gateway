@@ -297,6 +297,9 @@ func (s *Session) runSwitchKeyframeBurst(gen uint64) {
 	}
 	start := time.Now()
 	for i, at := range SwitchKeyframePLISchedule() {
+		if i == 1 && s.firstDirectPicturePending(time.Now()) {
+			at = 150 * time.Millisecond
+		}
 		if at > 0 {
 			timer := time.NewTimer(time.Until(start.Add(at)))
 			select {

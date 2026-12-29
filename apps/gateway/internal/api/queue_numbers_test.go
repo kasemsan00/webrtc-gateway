@@ -63,6 +63,14 @@ func TestQueueNumbersPostgres(t *testing.T) {
 	if _, err = db.Exec(ctx, strings.Replace(up, "CREATE TABLE", "CREATE TEMP TABLE", 1)); err != nil {
 		t.Fatal(err)
 	}
+	raw, err = os.ReadFile("../../migrations/202612270001_queue_detection.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, _, _ = strings.Cut(string(raw), "-- +goose Down")
+	if _, err = db.Exec(ctx, up); err != nil {
+		t.Fatal(err)
+	}
 	gw := &sip.Server{}
 	s := &Server{sipMaker: gw, adminPassword: "local-only", logStore: queueTestDB{db: db}}
 	call := func(body string, status int) queueSettings {
@@ -84,7 +92,7 @@ func TestQueueNumbersPostgres(t *testing.T) {
 		}
 		return q
 	}
-	if q := call("", 200); q.Revision != 1 || len(q.Rules) != 0 {
+	if q := call("", 200); q.Revision != 1 || len(q.Rules) != 0 || q.Controls == nil || q.Controls.Detection != "automatic" || !q.Controls.AgentKeyframe || !q.Controls.AdaptiveAudio || !q.Controls.VideoTiming || !q.Controls.Monitor {
 		t.Fatal(q)
 	}
 	for _, r := range []string{"null", `[{"number":"*","mode":"single"}]`, `[{"number":"001","mode":"single"},{"number":"001","mode":"continuous"}]`, `[{"number":"123","mode":"other"}]`} {
@@ -103,6 +111,14 @@ func TestQueueNumbersPostgres(t *testing.T) {
 	}
 	call(`{"revision":2,"rules":[]}`, 200)
 	if q := call("", 200); q.Revision != 3 || len(q.Rules) != 0 {
+		t.Fatal(q)
+	}
+	call(`{"revision":3,"rules":[],"controls":{"detection":"wildcard"}}`, 400)
+	call(`{"revision":3,"rules":[],"controls":{"detection":"disabled","typo":true}}`, 400)
+	call(`{"revision":3,"rules":[],"controls":{"detection":"manual","agentKeyframe":true,"monitor":true,"videoTiming":false,"adaptiveAudio":false}}`, 200)
+	call(`{"revision":3,"rules":[],"controls":{"detection":"disabled"}}`, 409)
+	call(`{"revision":4,"rules":[]}`, 200)
+	if q := call("", 200); q.Revision != 5 || q.Controls.Detection != "manual" || q.Controls.VideoTiming || q.Controls.AdaptiveAudio || !q.Controls.AgentKeyframe || !q.Controls.Monitor {
 		t.Fatal(q)
 	}
 }

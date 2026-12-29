@@ -4,6 +4,7 @@ export type PathSample = {
   path?: unknown
 }
 export type PathData = {
+  queueVideo?: unknown
   rx: Array<Array<number>>
   tx: Array<number>
   j: Array<number | null>
@@ -11,6 +12,7 @@ export type PathData = {
   peer: Array<string>
   dest: Array<string>
   route: string
+  asteriskSDP?: boolean
   udp: Array<number | null>
   q: Array<number>
   errors: Array<number>
@@ -96,6 +98,7 @@ export function pathSeries(
       resets: delta(6),
       peer: down ? v.peer[m] : v.dest[m],
       route: v.route,
+      asteriskSDP: v.asteriskSDP === true && v.route === 'matched',
       drops:
         contiguous && down && video ? Math.max(0, v.q[3] - old.q[3]) : null,
       delay: down && video ? v.q[2] : null,

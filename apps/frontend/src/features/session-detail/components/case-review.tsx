@@ -19,6 +19,7 @@ import { RouteRecoveryPanel } from './route-recovery-panel'
 import { recoveryFromStats, recoveryWindows } from './route-recovery'
 import { RouteDiagnostics, routeEvents } from './route-diagnostics'
 import { RTPPathPanel } from './rtp-path-panel'
+import { CallFlow } from './call-flow'
 import {
   BitrateUnitToggle,
   ChartTooltipContent,
@@ -784,6 +785,7 @@ export function CaseReview({ overview: o }: { overview: SessionOverview }) {
         numbers and SIP identities.
       </p>
       {live.bar}
+      {info && <CallFlow samples={info.samples} />}
       <RouteDiagnostics
         media={o.media}
         path={live.enabled ? info?.samples.at(-1)?.path : undefined}
