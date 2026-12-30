@@ -34,7 +34,8 @@ func TestGraphPolicy(t *testing.T) {
 	}
 }
 
-func TestGraphHistory(t *testing.T) {
+func graphTestDB(t *testing.T) (*pgxpool.Pool, func(string), string) {
+	t.Helper()
 	dsn := os.Getenv("MEDIA_TEST_DSN")
 	if dsn == "" {
 		t.Skip("set MEDIA_TEST_DSN to a disposable PostgreSQL instance")
@@ -50,7 +51,7 @@ func TestGraphHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(db.Close)
 	exec := func(q string) {
 		t.Helper()
 		if _, err := db.Exec(ctx, q); err != nil {
@@ -58,8 +59,11 @@ func TestGraphHistory(t *testing.T) {
 		}
 	}
 	exec("CREATE SCHEMA " + schema)
-	defer exec("DROP SCHEMA " + schema + " CASCADE")
-	exec("CREATE TABLE call_stats (id bigserial primary key,ts timestamptz); INSERT INTO call_stats(ts) VALUES(now()-interval '40 days')")
+	t.Cleanup(func() { exec("DROP SCHEMA " + schema + " CASCADE") })
+	exec(`CREATE TABLE call_stats (id bigserial primary key,ts timestamptz,session_id text,data jsonb);
+	CREATE INDEX stats_session ON call_stats(session_id,ts DESC);
+	CREATE INDEX stats_path ON call_stats(ts) WHERE data ? 'rtpPath';
+	INSERT INTO call_stats(ts) VALUES(now()-interval '40 days')`)
 	sql, err := os.ReadFile("../../migrations/202612290001_graph_history.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +71,12 @@ func TestGraphHistory(t *testing.T) {
 	up, down, _ := strings.Cut(string(sql), "-- +goose Down")
 	exec(up)
 	exec("CREATE TABLE gateway_bandwidth_policy (singleton boolean,revision bigint,settings jsonb); INSERT INTO gateway_bandwidth_policy VALUES(true,1,'{\"liveSeconds\":2}')")
+	return db, exec, down
+}
+
+func TestGraphHistory(t *testing.T) {
+	ctx := context.Background()
+	db, exec, down := graphTestDB(t)
 	cfgGateway := &config.Config{DB: config.DBConfig{Enable: true, StatsIntervalMS: 5000}}
 	manager := session.NewManager(cfgGateway)
 	defer manager.Close()

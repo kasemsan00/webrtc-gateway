@@ -13,13 +13,6 @@ import (
 	"webrtc-sip-gateway/internal/session"
 )
 
-// Preserve all other call evidence. Bound the scan with a partial index.
-const expirePathSQL = `WITH expired AS (
- SELECT id FROM call_stats WHERE data ? 'rtpPath' AND ts < now() - $1::int * interval '1 day'
- ORDER BY ts LIMIT 2000 FOR UPDATE SKIP LOCKED
-)
-UPDATE call_stats c SET data=c.data-'rtpPath' FROM expired e WHERE c.id=e.id`
-
 func (s *Server) readBandwidth(ctx context.Context) (session.BandwidthPolicy, error) {
 	p := session.DefaultBandwidth()
 	var rev int64
@@ -59,21 +52,10 @@ func (s *Server) startBandwidth(ctx context.Context) {
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
-		cleanup := time.NewTicker(30 * time.Second)
-		defer cleanup.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-cleanup.C:
-				if days := s.sessionMgr.Bandwidth().PathRetentionDays; days > 0 {
-					work, cancel := context.WithTimeout(ctx, 2*time.Second)
-					_, err := s.logStore.GetDB().Exec(work, expirePathSQL, days)
-					cancel()
-					if err != nil && ctx.Err() == nil {
-						log.Print("RTP path retention batch failed")
-					}
-				}
 			case <-ticker.C:
 				_ = refresh()
 			}

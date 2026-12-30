@@ -76,9 +76,7 @@ func (s *Server) startGraphHistory(ctx context.Context) {
 			if p.Revision == 0 {
 				return
 			}
-			work, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			if err := maintainGraph(work, db, p); err != nil && ctx.Err() == nil {
+			if err := maintainGraph(ctx, db, p); err != nil && ctx.Err() == nil {
 				log.Printf("Graph maintenance failed: %v", err)
 			}
 		}, nil)
@@ -136,58 +134,6 @@ func unpackPath(data []byte, step int) (*session.PathSnapshot, error) {
 	}
 	path.StepMS = int64(step) * 1000
 	return &path, nil
-}
-
-// Process complete time buckets only. Use the final cumulative counters so
-// byte/packet deltas include the whole interval. Preserve RTT peaks and gaps.
-const rollGraphSQL = `WITH boundary AS (
- SELECT least(floor(extract(epoch FROM max(ts))/$2::int)+1,
- floor(extract(epoch FROM now()-$1::int*interval '1 day')/$2::int))*$2::int AS cutoff
- FROM (SELECT ts FROM call_graph WHERE NOT rolled AND ts<now()-$1::int*interval '1 day' ORDER BY ts LIMIT 2000) oldest
-), input AS MATERIALIZED (
- SELECT session_id,ts,rtt,gaps,floor(extract(epoch from ts)/$2::int) AS bucket
- FROM call_graph WHERE NOT rolled AND ts<to_timestamp((SELECT cutoff::double precision FROM boundary))
-), groups AS (
- SELECT session_id,bucket,max(ts) AS last_ts,avg(rtt) AS mean,min(rtt) AS low,max(rtt) AS high,
- sum(gaps) AS gaps,count(*) AS n FROM input GROUP BY session_id,bucket
-), collapsed AS (
- UPDATE call_graph g SET step=$2::int,rolled=true,rtt=a.mean,rtt_min=a.low,rtt_max=a.high,
- gaps=a.gaps,samples=a.n FROM groups a WHERE g.session_id=a.session_id AND g.ts=a.last_ts
-)
-DELETE FROM call_graph g USING input i,groups a
- WHERE i.session_id=a.session_id AND i.bucket=a.bucket AND i.ts<a.last_ts
- AND g.session_id=i.session_id AND g.ts=i.ts`
-
-func maintainGraph(ctx context.Context, db *pgxpool.Pool, p session.BandwidthPolicy) error {
-	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
-		var ok bool
-		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(2819173501)").Scan(&ok); err != nil || !ok {
-			return err
-		}
-		// A second gateway may still be polling an older retention policy.
-		if err := tx.QueryRow(ctx, "SELECT revision=$1 FROM gateway_bandwidth_policy WHERE singleton FOR SHARE", p.Revision).Scan(&ok); err != nil || !ok {
-			return err
-		}
-		for _, q := range []struct {
-			sql  string
-			days int
-		}{
-			{`DELETE FROM call_stats WHERE id IN (SELECT id FROM call_stats WHERE managed_history AND ts<now()-$1::int*interval '1 day' ORDER BY ts LIMIT 2000)`, p.DiagnosticsDays},
-			{`DELETE FROM call_graph WHERE ctid IN (SELECT ctid FROM call_graph WHERE ts<now()-$1::int*interval '1 day' ORDER BY ts LIMIT 2000)`, p.GraphDays},
-			{`UPDATE call_graph SET path=NULL WHERE ctid IN (SELECT ctid FROM call_graph WHERE path IS NOT NULL AND ts<now()-$1::int*interval '1 day' ORDER BY ts LIMIT 2000)`, p.PathRetentionDays},
-		} {
-			if q.days > 0 {
-				if _, err := tx.Exec(ctx, q.sql, q.days); err != nil {
-					return err
-				}
-			}
-		}
-		if p.GraphFineDays == p.GraphDays {
-			return nil
-		}
-		_, err := tx.Exec(ctx, rollGraphSQL, p.GraphFineDays, p.GraphRollupSeconds)
-		return err
-	})
 }
 
 type graphPoint struct {
